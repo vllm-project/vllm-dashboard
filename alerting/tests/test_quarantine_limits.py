@@ -1093,3 +1093,84 @@ def test_a_resolve_waiting_on_a_reading_still_holds_a_cap_slot() -> None:
         [decision("host-2")], {"pool-a": 4}, [episode("host-1", "resolve_requested")]
     )
     assert opened(result) == {"host-2": ("held", "pool_cap")}
+
+
+def node_scan(
+    decisions: list[QuarantineDecision],
+    nodes: int,
+    *,
+    idle: tuple[int, ...] = (),
+    read_age: timedelta = timedelta(seconds=30),
+    serving: bool | None = False,
+    open_episodes: list[InfraAlertEpisode] = [],
+) -> InfraScanPlan:
+    """One live scan of a pool of `nodes` Kubernetes nodes (node-1..), where
+    the `idle` ones last reported `serving` (cordoned or NotReady when False)
+    in a reading `read_age` old; the others report they can take jobs."""
+    return plan_infra_scan(
+        now=NOW,
+        thresholds={},
+        expected_hosts=frozenset(),
+        latest_reports={},
+        disk_mounts=[],
+        gpu_temperatures=[],
+        gpu_dead_memory=[],
+        gpu_counts=[],
+        states={},
+        open_episodes={(e.alert_type, e.subject_key): e for e in open_episodes},
+        quarantine_decisions=decisions,
+        quarantine_live_clusters=frozenset({"h200"}),
+        pools={f"node-{n}": ("h200", "pool-a") for n in range(1, nodes + 1)},
+        host_faults=[
+            HostFaultObservation(
+                hostname=f"node-{n}",
+                gpu_query_hung=False,
+                network_probes=None,
+                root_owned_slots=None,
+                reported_at=NOW - (read_age if n in idle else timedelta(seconds=30)),
+                serving=serving if n in idle else True,
+            )
+            for n in range(1, nodes + 1)
+        ],
+    )
+
+
+def test_nodes_a_person_cordoned_are_not_serving_hosts_of_their_pool() -> None:
+    # Four nodes, three cordoned by hand: node-1 is the last one taking jobs.
+    held = {"node-1": ("held", "last_host")}
+    assert opened(node_scan([decision("node-1")], 4, idle=(2, 3, 4))) == held
+    # A reading older than READING_MAX_AGE shrinks nothing, nor does a node
+    # that reports no conditions or reports it can take jobs.
+    out = {"node-1": ("quarantining", None)}
+    fresh, stale = timedelta(seconds=60), timedelta(seconds=61)
+    assert opened(node_scan([decision("node-1")], 4, idle=(2, 3, 4), read_age=fresh)) == held
+    assert opened(node_scan([decision("node-1")], 4, idle=(2, 3, 4), read_age=stale)) == out
+    for serving in (None, True):
+        result = node_scan([decision("node-1")], 4, idle=(2, 3, 4), serving=serving)
+        assert opened(result) == out
+
+
+def test_a_fault_on_a_hand_cordoned_node_takes_no_serving_slot() -> None:
+    # node-1 is cordoned by hand and faulty; node-2 is serving and faulty.
+    # Three nodes serve, so the cap is one: node-2 still goes.
+    result = node_scan([decision("node-1"), decision("node-2")], 4, idle=(1,))
+    assert opened(result) == {
+        "node-1": ("quarantining", None),
+        "node-2": ("quarantining", None),
+    }
+    marks = {e.subject_key: e.details.get("out_of_ci") for e in result.opened}
+    assert marks == {"node-1": True, "node-2": None}
+
+
+def test_a_node_we_cordoned_still_counts_in_its_pool_and_as_taken() -> None:
+    # node-8 is out by our quarantine, so it reports cordoned too. Eight
+    # nodes: the cap stays two with one taken, so node-1 still goes.
+    ours = episode("node-8", "quarantined")
+    result = node_scan([decision("node-1")], 8, idle=(8,), open_episodes=[ours])
+    assert opened(result) == {"node-1": ("quarantining", None)}
+    # With a second node already out, the cap of two is used up.
+    also = episode("node-7", "quarantined")
+    result = node_scan(
+        [decision("node-1")], 8, idle=(7, 8), open_episodes=[ours, also]
+    )
+    assert opened(result) == {"node-1": ("held", "pool_cap")}

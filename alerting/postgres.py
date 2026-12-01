@@ -1422,7 +1422,11 @@ class PostgresAlertStore:
                     SELECT DISTINCT ON (hostname)
                            hostname, gpu_query_hung, network_probes,
                            root_owned_slots, reported_at, docker_ok,
-                           docker_error, fabric_ok, fabric_error
+                           docker_error, fabric_ok, fabric_error,
+                           -- Only the k8s reporter sends node_conditions.
+                           (node_conditions->>'ready')::boolean
+                             AND NOT (node_conditions->>'unschedulable')::boolean
+                             AS serving
                     FROM host_snapshots
                     -- Bounded for the same reason as gpu_faults.
                     WHERE reported_at >= now() - interval '10 minutes'
@@ -1470,8 +1474,9 @@ class PostgresAlertStore:
                 docker_error=str(row[6]) if row[6] is not None else None,
                 fabric_ok=bool(row[7]) if row[7] is not None else None,
                 fabric_error=str(row[8]) if row[8] is not None else None,
-                live_gpus=int(row[9]) if row[9] is not None else None,
-                last_answered_at=row[10],
+                serving=bool(row[9]) if row[9] is not None else None,
+                live_gpus=int(row[10]) if row[10] is not None else None,
+                last_answered_at=row[11],
             )
             for row in rows
         ]

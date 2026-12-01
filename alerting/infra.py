@@ -179,6 +179,9 @@ class HostFaultObservation:
     # The newest reading whose GPU query answered, looked up within
     # HANG_UNBROKEN + READING_MAX_AGE (None: no answer in that time).
     last_answered_at: datetime | None = None
+    # Kubernetes only: whether the node can take jobs (Ready and not
+    # cordoned). None on hosts that report no node conditions.
+    serving: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1787,6 +1790,21 @@ def plan_infra_scan(
     as serving hosts: taking one out uses no pool slot and is never held as
     the last serving host (the breaker still counts it).
     """
+    # A Kubernetes node that a person cordoned, or that is NotReady, takes no
+    # jobs: like a bare-metal host without agents it is still read, but is
+    # not a serving host of its pool. Only on a fresh reading, so a silent
+    # reporter never shrinks a pool. A node we cordoned stays counted through
+    # its episode (_pool_sizes).
+    idle = {
+        reading.hostname
+        for reading in host_faults or []
+        if reading.serving is False and now - reading.reported_at <= READING_MAX_AGE
+    }
+    out_of_ci_pools = {
+        **(out_of_ci_pools or {}),
+        **{host: pool for host, pool in (pools or {}).items() if host in idle},
+    }
+    pools = {host: pool for host, pool in (pools or {}).items() if host not in idle}
     rule_decisions, rule_states = plan_trigger_rules(
         now=now,
         pools={**(out_of_ci_pools or {}), **(pools or {})},

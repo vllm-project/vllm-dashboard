@@ -456,11 +456,11 @@ def test_host_faults_read_the_fabric_health_columns() -> None:
             return Result(
                 rows=[
                     ("k8s-node-1", False, None, None, START, None, None, False,
-                     error, 7, START),
+                     error, False, 7, START),
                     ("k8s-node-2", False, None, None, START, None, None, True,
-                     None, 8, None),
+                     None, True, 8, None),
                     ("gpu-node-7", False, None, None, START, True, None, None,
-                     None, None, None),
+                     None, None, None, None),
                 ]
             )
 
@@ -473,6 +473,8 @@ def test_host_faults_read_the_fabric_health_columns() -> None:
         # Not read is None, never a pass.
         (None, None),
     ]
+    # Cordoned or NotReady, taking jobs, and a host without node conditions.
+    assert [r.serving for r in readings] == [False, True, None]
     assert [r.live_gpus for r in readings] == [7, 8, None]
     assert [r.last_answered_at for r in readings] == [START, None, None]
     [(sql, params)] = seen
@@ -480,3 +482,7 @@ def test_host_faults_read_the_fabric_health_columns() -> None:
     assert "AND gpu_query_hung IS FALSE" in sql
     assert "max(reported_at) AS last_answered_at" in sql
     assert "count(DISTINCT power_draw_w) > 1" in sql
+    assert (
+        "(node_conditions->>'ready')::boolean AND NOT "
+        "(node_conditions->>'unschedulable')::boolean AS serving"
+    ) in " ".join(sql.split())
