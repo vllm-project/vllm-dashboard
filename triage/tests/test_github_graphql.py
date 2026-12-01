@@ -468,13 +468,14 @@ def test_merge_readiness_requires_current_successful_head() -> None:
     )
     assert merge_readiness(**kwargs)["merge_ready"] is True
     assert merge_readiness(**kwargs)["merge_checked_at"] == NOW.isoformat()
-    for patch in [
+    patches: list[dict[str, Any]] = [
         {"draft": True}, {"review_decision": None}, {"review_decision": "CHANGES_REQUESTED"},
         {"mergeable": "UNKNOWN"}, {"mergeable": "CONFLICTING"}, {"checks_state": None},
         {"checks_state": "PENDING"}, {"checks_state": "FAILURE"}, {"head_sha": None},
         {"ci": None}, {"ci": {"head_sha": "old", "state": "passed"}},
         {"ci": {"head_sha": "abc", "state": "running"}},
-    ]:
+    ]
+    for patch in patches:
         assert merge_readiness(**(kwargs | patch))["merge_ready"] is False, patch
 
 
@@ -490,3 +491,54 @@ def test_aggregate_checks_are_persisted_in_prepass() -> None:
     assert prepass["head_sha"] == "abc"
     assert prepass["review_decision"] == "APPROVED"
     assert github_graphql.checks_state(None) is None
+
+
+def test_state_sweep_and_pr_status_persist_closed_items_and_follow_github(fake: Any) -> None:
+    closed_at = "2026-11-15T15:27:46Z"
+
+    def handler(query: str, v: dict[str, Any]) -> dict[str, Any]:
+        if "filterBy" in query:
+            return {"repository": {"issues": {"pageInfo": {}, "nodes": []},
+                                   "pullRequests": {"pageInfo": {}, "nodes": []}}}
+        if "pullRequest(number:" in query:
+            return {"repository": {
+                "n3": {"state": "MERGED", "isDraft": False, "mergeable": "UNKNOWN", "reviewDecision": None,
+                       "commits": checks()},
+            }}
+        return {"repository": {
+            "n65925": {"__typename": "Issue", "state": "CLOSED", "closedAt": closed_at},
+            "n65390": {"__typename": "Issue", "state": "OPEN", "closedAt": None},
+        }}
+
+    fake(handler)
+
+    class SweepStore(MemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stale = [(f"{REPO}#65925", 65925), (f"{REPO}#65390", 65390)]
+            self.marked: list[tuple[list[tuple[str, str, datetime | None]], list[str]]] = []
+            self.followed = 0
+
+        def stale_open_items(self, repo: str, *, checked_before: datetime, limit: int) -> list[tuple[str, int]]:
+            return self.stale[:limit]
+
+        def mark_item_states(
+            self, updates: list[tuple[str, str, datetime | None]], *, touched: list[str], now: datetime
+        ) -> int:
+            self.marked.append((updates, touched))
+            return len(updates)
+
+        def follow_github(self, *, now: datetime) -> tuple[int, int, int]:
+            self.followed += 1
+            return (len(self.marked), 0, 0)
+
+    store = SweepStore()
+    store.waiting = [(f"{REPO}#3", 3, {"waiting_on": "author"})]
+    IngestHandler(store=store, github=GraphQLGitHubClient("t"), config=default_config(),  # type: ignore[arg-type]
+                  clock=Clock())(ScheduledCommand("triage_ingest", NOW))
+
+    assert store.marked == [
+        ([(f"{REPO}#3", "merged", None)], []),
+        ([(f"{REPO}#65925", "closed", datetime(2026, 11, 15, 15, 27, 46, tzinfo=timezone.utc))], [f"{REPO}#65390"]),
+    ]
+    assert store.followed == 1

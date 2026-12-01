@@ -136,6 +136,10 @@ class IngestHandler:
     # Webhook queue drain (triage_webhook_queue) and optional cursor polling.
     webhook_batch_limit: int = 100
     poll_cursor: bool = True
+    # Periodic open-item state reconciliation so missed closes/merges don't stay
+    # open on dashboards indefinitely.
+    state_sweep_limit: int = 50
+    state_sweep_interval: timedelta = timedelta(hours=6)
 
     def __call__(self, command: ScheduledCommand) -> None:
         self._diffs_fetched = 0
@@ -157,22 +161,34 @@ class IngestHandler:
             newest = self._ingest_items(items, started)
             if newest is not None:
                 self.store.set_cursor(name, newest)
+        pr_closed = 0
         if self.github.reads_pr_status:
             try:
-                self._refresh_pr_status(started)
+                pr_closed = self._refresh_pr_status(started)
             except GitHubError as exc:
                 msg = f"triage: PR status not refreshed: {exc}"
                 log.warning(msg)
                 warnings.append(msg)
-        log.info("triage ingest: %d polled, %d webhook; GitHub calls %s, GraphQL points %s",
-                 len(items), webhook_ingested, getattr(self.github, "calls", "?"), getattr(self.github, "cost", "-"))
+        state_closed = 0
+        try:
+            state_closed = self._sweep_open_states(started)
+        except GitHubError as exc:
+            msg = f"triage: open state sweep failed: {exc}"
+            log.warning(msg)
+            warnings.append(msg)
+        total_closed = pr_closed + state_closed
+        if (items or webhook_ingested or total_closed) and hasattr(self.store, "follow_github"):
+            self.store.follow_github(now=started)
+        log.info("triage ingest: %d polled, %d webhook, %d state-closed; GitHub calls %s, GraphQL points %s",
+                 len(items), webhook_ingested, total_closed, getattr(self.github, "calls", "?"),
+                 getattr(self.github, "cost", "-"))
         if hasattr(self.store, "record_run"):
             self.store.record_run(
                 consumer="triage-ingest",
                 started_at=started,
                 finished_at=self.clock.now(),
                 status="warning" if warnings else "ok",
-                summary={"polled": len(items), "webhook": webhook_ingested},
+                summary={"polled": len(items), "webhook": webhook_ingested, "state_closed": total_closed},
                 warnings=warnings,
             )
 
@@ -291,22 +307,23 @@ class IngestHandler:
             known.update({str(n): login for n, login in self.github.pull_authors(self.repo, missing).items()})
         return {str(n): known[str(n)] for n in numbers if str(n) in known}
 
-    def _refresh_pr_status(self, now: datetime) -> None:
+    def _refresh_pr_status(self, now: datetime) -> int:
         """Re-read PRs held back from routing because they wait on their
         author, and open P0-P2 PRs whose CI is due a check (store.ci_due).
         A check finishing or a conflict appearing doesn't bump a PR's
         updatedAt, so the cursor wouldn't see the PR become the reviewers'
-        move. Writes only what changed."""
+        move. Writes only what changed, and persists closed/merged states."""
         rows = self.store.waiting_prs(self.repo, limit=self.status_refresh_limit)
         due = self.store.ci_due(self.repo, now=now, limit=self.ci_refresh_limit) if self.buildkite else []
         if not rows and not due:
-            return
+            return 0
         prs = {number: (item_key, prepass) for item_key, number, prepass in [*rows, *due]}
         statuses = self.github.pr_statuses(self.repo, sorted(prs))
         ci_due = {item_key for item_key, _, _ in due}
         stored_ci = self.store.pr_ci(key for key, _ in prs.values()) if self.buildkite else {}
         main = self.store.main_ci_jobs(now=now) if ci_due else None
         fetched = 0
+        closed_updates: list[tuple[str, str, datetime | None]] = []
 
         def fetch(number: int) -> dict[str, Any]:
             nonlocal fetched
@@ -316,8 +333,11 @@ class IngestHandler:
 
         for number, (item_key, prepass) in prs.items():
             status = statuses.get(number)
-            if status is None or status.state != "open":
-                continue  # closed or merged: the next ingest sees that
+            if status is None:
+                continue
+            if status.state != "open":
+                closed_updates.append((item_key, status.state, None))
+                continue
             ci = stored_ci.get(item_key)
             if item_key in ci_due and status.head_sha:
                 try:
@@ -341,9 +361,44 @@ class IngestHandler:
             ))
             if any(prepass.get(k) != v for k, v in fields.items()):
                 self.store.update_prepass(item_key, fields)
+        closed_count = 0
+        if closed_updates and hasattr(self.store, "mark_item_states"):
+            closed_count = self.store.mark_item_states(closed_updates, touched=[], now=now)
         if ci_due:
             log.info("triage: CI checked for %d PRs (%d Buildkite builds fetched; main CI %s)",
                      len(ci_due), fetched, "known" if main is not None else "unknown")
+        return closed_count
+
+    def _sweep_open_states(self, now: datetime) -> int:
+        """Re-check open assigned/P0-P2 items whose state hasn't been verified
+        recently so closes/merges missed by cursor or webhook still reconcile."""
+        if (
+            self.state_sweep_limit <= 0
+            or not hasattr(self.store, "stale_open_items")
+            or not hasattr(self.store, "mark_item_states")
+            or not hasattr(self.github, "item_states")
+        ):
+            return 0
+        stale = self.store.stale_open_items(
+            self.repo,
+            checked_before=now - self.state_sweep_interval,
+            limit=self.state_sweep_limit,
+        )
+        if not stale:
+            return 0
+        states = self.github.item_states(self.repo, [number for _, number in stale])
+        closed_updates: list[tuple[str, str, datetime | None]] = []
+        still_open: list[str] = []
+        for item_key, number in stale:
+            observed = states.get(number)
+            if observed is None:
+                continue
+            state, closed_at = observed
+            if state != "open":
+                closed_updates.append((item_key, state, closed_at))
+            else:
+                still_open.append(item_key)
+        return self.store.mark_item_states(closed_updates, touched=still_open, now=now)
 
 
 def rereads_comments(item: Item, stored: StoredItemState | None) -> bool:

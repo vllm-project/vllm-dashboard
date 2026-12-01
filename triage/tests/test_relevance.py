@@ -229,6 +229,8 @@ def test_rel_v4_prompt_requires_an_authored_component_and_requeues_everyone(monk
     assert "raises an item to medium only if it is also in a component they author" in rel.SYSTEM
     assert "where the fix belongs, not where the symptom shows up" in rel.SYSTEM
     assert "Vendor-specific backends" in rel.SYSTEM
+    assert "Radeon/RDNA" in rel.SYSTEM
+    assert "does NOT make someone high for feature, default-behavior, or architectural PRs" in rel.SYSTEM
 
 
 def test_invalidation_hash_ignores_daily_pr_churn_and_tracks_notes_and_version(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,7 +240,7 @@ def test_invalidation_hash_ignores_daily_pr_churn_and_tracks_notes_and_version(m
     assert h1 == rel.invalidation_hash("FP8 kernels", "en")
     assert rel.invalidation_hash("FP8 kernels, MoE") != h1
     assert rel.invalidation_hash("FP8 kernels", "vi") != h1
-    monkeypatch.setattr(rel, "PROMPT_VERSION", "rel-v5")
+    monkeypatch.setattr(rel, "PROMPT_VERSION", "rel-v6")
     assert rel.invalidation_hash("FP8 kernels") != h1
 
 

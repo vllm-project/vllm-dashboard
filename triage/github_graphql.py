@@ -498,6 +498,35 @@ class GraphQLGitHubClient:
         out.sort(key=lambda i: (i.updated_at, i.number))
         return out
 
+    def item_states(
+        self, repo: str, numbers: list[int]
+    ) -> dict[int, tuple[Literal["open", "closed", "merged"], datetime | None]]:
+        """Cheaply fetch current (state, closed_at) for open issues and PRs."""
+        ordered = sorted(set(numbers))
+        if not ordered:
+            return {}
+        owner, name = _split(repo)
+        out: dict[int, tuple[Literal["open", "closed", "merged"], datetime | None]] = {}
+        for start in range(0, len(ordered), STATUS_BATCH):
+            chunk = ordered[start:start + STATUS_BATCH]
+            fields = "\n".join(
+                f"n{n}: issueOrPullRequest(number: {n}) {{ __typename "
+                "... on Issue { state closedAt } "
+                "... on PullRequest { state closedAt } }}"
+                for n in chunk
+            )
+            data = self._query(
+                f"query($owner: String!, $name: String!) {{ {_RATE} "
+                f"repository(owner: $owner, name: $name) {{ {fields} }} }}",
+                {"owner": owner, "name": name},
+            )
+            repository = data.get("repository") or {}
+            for n in chunk:
+                node = repository.get(f"n{n}")
+                if isinstance(node, dict) and node.get("state"):
+                    out[n] = (_state(node), _parse_time(node.get("closedAt")))
+        return out
+
 
 def _file(node: dict[str, Any]) -> FileChange:
     return FileChange(str(node.get("path") or ""), int(node.get("additions") or 0), int(node.get("deletions") or 0))
