@@ -22,6 +22,7 @@ from alerting.pr_security import (
     BuildkiteSignalSeverity,
     HttpBuildkiteSecurityAdapter,
     HttpGitHubSecurityAdapter,
+    PostgresPRSecurityStore,
     PRHeadRecord,
     PRSecurityScanner,
     PRSecurityVerdict,
@@ -1422,6 +1423,62 @@ def test_codex_round3_regressions() -> None:
     assert live_rev is not None and live_rev.delivery_mode is DeliveryMode.LIVE
     assert promo_store.get_head("vllm-project/vime", 820, "ro820").alert_delivery_id == "pr_security:live:attack:vllm-project/vime:820:ro820"  # type: ignore[union-attr]
     assert promo_store.get_head("vllm-project/vllm", 71704, "rev704").alert_delivery_id == "pr_security:live:review:vllm-project/vllm:71704:rev704"  # type: ignore[union-attr]
+
+
+def test_postgres_pr_security_store_reuses_single_connection_and_closes_cleanly() -> None:
+    class FakeCursor:
+        def __enter__(self) -> "FakeCursor":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def execute(self, sql: str, params: object = None) -> None:
+            pass
+
+        def fetchone(self) -> None:
+            return None
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def transaction(self) -> "FakeConn":
+            return self
+
+        def __enter__(self) -> "FakeConn":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+        def close(self) -> None:
+            self.closed = True
+
+    connections: list[FakeConn] = []
+
+    def fake_connect(url: str) -> FakeConn:
+        conn = FakeConn()
+        connections.append(conn)
+        return conn
+
+    store = PostgresPRSecurityStore(database_url="postgresql://test", connect=fake_connect)
+    store.get_cursor("github:vllm-project/vllm")
+    store.is_allowlisted("vllm-project/vllm", 71000)
+    store.get_head("vllm-project/vllm", 71000, "sha1")
+    store.get_buildkite_signal("ci", 100)
+    assert len(connections) == 1
+    assert not connections[0].closed
+
+    store.close()
+    assert connections[0].closed
+    # Calling again after close transparently opens a fresh connection.
+    store.get_cursor("github:vllm-project/vllm")
+    assert len(connections) == 2
+    store.close()
 
 
 def test_full_reopen_lifecycle_author_reclose_honest_push_and_maintainer_allowlist() -> None:

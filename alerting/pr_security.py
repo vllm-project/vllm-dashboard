@@ -15,7 +15,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -2054,18 +2055,45 @@ class HttpBuildkiteSecurityAdapter:
 
 
 class PostgresPRSecurityStore:
-    """Postgres persistence adapter for the PR & Buildkite security watcher."""
+    """Postgres persistence adapter for the PR & Buildkite security watcher.
 
-    def __init__(self, *, database_url: str) -> None:
+    Reuses a single connection across all queries in one scan tick so a 2-minute
+    poll across multiple repos/pipelines does not churn Supavisor connections.
+    """
+
+    def __init__(
+        self,
+        *,
+        database_url: str,
+        connect: Callable[[str], Any] | None = None,
+    ) -> None:
         self._database_url = database_url
+        self._connect_fn = connect
+        self._conn: Any | None = None
 
-    def _connect(self) -> Any:
-        import psycopg
+    def _get_connection(self) -> Any:
+        if self._conn is None or getattr(self._conn, "closed", False):
+            if self._connect_fn is not None:
+                self._conn = self._connect_fn(self._database_url)
+            else:
+                import psycopg
 
-        return psycopg.connect(self._database_url)
+                self._conn = psycopg.connect(self._database_url)
+        return self._conn
+
+    @contextmanager
+    def _cursor(self) -> Iterator[Any]:
+        conn = self._get_connection()
+        with conn.transaction(), conn.cursor() as cur:
+            yield cur
+
+    def close(self) -> None:
+        if self._conn is not None and not getattr(self._conn, "closed", False):
+            self._conn.close()
+        self._conn = None
 
     def get_cursor(self, cursor_key: str) -> datetime | None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 "SELECT cursor_value FROM alerting_pr_security_cursors WHERE cursor_key = %s",
                 (cursor_key,),
@@ -2074,7 +2102,7 @@ class PostgresPRSecurityStore:
             return row[0].astimezone(timezone.utc) if row is not None else None
 
     def set_cursor(self, cursor_key: str, *, value: datetime, now: datetime) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO alerting_pr_security_cursors (cursor_key, cursor_value, updated_at)
@@ -2089,7 +2117,7 @@ class PostgresPRSecurityStore:
     def get_head(
         self, repo: str, pr_number: int, head_sha: str
     ) -> PRHeadRecord | None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 SELECT h.repo, h.pr_number, h.head_sha, h.base_sha, h.author,
@@ -2110,7 +2138,7 @@ class PostgresPRSecurityStore:
     def get_latest_pr_alert(
         self, repo: str, pr_number: int
     ) -> PRHeadRecord | None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 SELECT h.repo, h.pr_number, h.head_sha, h.base_sha, h.author,
@@ -2132,7 +2160,7 @@ class PostgresPRSecurityStore:
             return _row_to_head(row) if row is not None else None
 
     def get_head_by_commit(self, commit_sha: str) -> PRHeadRecord | None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 SELECT h.repo, h.pr_number, h.head_sha, h.base_sha, h.author,
@@ -2153,7 +2181,7 @@ class PostgresPRSecurityStore:
             return _row_to_head(row) if row is not None else None
 
     def save_head(self, record: PRHeadRecord, *, now: datetime) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO alerting_pr_security_heads (
@@ -2197,7 +2225,7 @@ class PostgresPRSecurityStore:
             )
 
     def is_allowlisted(self, repo: str, pr_number: int) -> bool:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 "SELECT 1 FROM alerting_pr_security_allowlist WHERE repo = %s AND pr_number = %s",
                 (repo, pr_number),
@@ -2205,7 +2233,7 @@ class PostgresPRSecurityStore:
             return cur.fetchone() is not None
 
     def list_pending_enforcement(self) -> list[PRHeadRecord]:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 SELECT h.repo, h.pr_number, h.head_sha, h.base_sha, h.author,
@@ -2226,7 +2254,7 @@ class PostgresPRSecurityStore:
     def add_allowlist(
         self, repo: str, pr_number: int, *, reopened_by: str, now: datetime
     ) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO alerting_pr_security_allowlist (repo, pr_number, reopened_by, created_at)
@@ -2239,7 +2267,7 @@ class PostgresPRSecurityStore:
     def get_buildkite_signal(
         self, pipeline_slug: str, build_number: int
     ) -> BuildkiteSignalRecord | None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 SELECT pipeline_slug, build_number, commit_sha, severity, reason,
@@ -2266,7 +2294,7 @@ class PostgresPRSecurityStore:
     def save_buildkite_signal(
         self, record: BuildkiteSignalRecord, *, now: datetime
     ) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO alerting_pr_security_buildkite_signals (

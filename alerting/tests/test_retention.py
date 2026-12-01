@@ -5,7 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from alerting.retention import RETENTION, prune_fast_failure_events
+from alerting.retention import (
+    PR_SECURITY_RETENTION,
+    RETENTION,
+    prune_fast_failure_events,
+    prune_pr_security_records,
+)
 
 NOW = datetime(2026, 8, 28, 12, 0, tzinfo=timezone.utc)
 
@@ -52,3 +57,24 @@ def test_prune_deletes_events_older_than_seven_days_inside_a_transaction() -> No
 
 def test_retention_window_is_seven_days() -> None:
     assert RETENTION == timedelta(days=7)
+
+
+def test_prune_pr_security_records_deletes_only_benign_heads_and_old_bk_signals() -> None:
+    connection = FakeConnection(rowcount=5)
+
+    heads, signals = prune_pr_security_records(connection, now=NOW)
+
+    assert (heads, signals) == (5, 5)
+    assert connection.transaction_depth == 0
+    assert PR_SECURITY_RETENTION == timedelta(days=30)
+    cutoff = NOW - timedelta(days=30)
+    assert connection.statements == [
+        (
+            "DELETE FROM alerting_pr_security_heads WHERE verdict = 'benign' AND evaluated_at < %s",
+            (cutoff,),
+        ),
+        (
+            "DELETE FROM alerting_pr_security_buildkite_signals WHERE observed_at < %s",
+            (cutoff,),
+        ),
+    ]
