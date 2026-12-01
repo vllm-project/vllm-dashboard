@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 RETENTION = timedelta(days=7)
-PR_SECURITY_RETENTION = timedelta(days=30)
+PR_SECURITY_RETENTION = timedelta(days=7)
 
 
 def prune_fast_failure_events(

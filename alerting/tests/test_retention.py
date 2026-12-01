@@ -66,8 +66,8 @@ def test_prune_pr_security_records_deletes_only_benign_heads_and_old_bk_signals(
 
     assert (heads, signals) == (5, 5)
     assert connection.transaction_depth == 0
-    assert PR_SECURITY_RETENTION == timedelta(days=30)
-    cutoff = NOW - timedelta(days=30)
+    assert PR_SECURITY_RETENTION == timedelta(days=7)
+    cutoff = NOW - timedelta(days=7)
     assert connection.statements == [
         (
             "DELETE FROM alerting_pr_security_heads WHERE verdict = 'benign' AND evaluated_at < %s",
