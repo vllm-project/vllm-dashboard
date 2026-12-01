@@ -143,6 +143,8 @@ def test_judge_raises_transient_error_on_http_failure(status: int) -> None:
         b"[]",
         json.dumps({"content": []}).encode("utf-8"),
         _ok_body("not json verdict"),
+        _ok_body('{"verdict": [], "reason": "bad"}'),
+        _ok_body('{"verdict": {"a": 1}, "reason": "bad"}'),
         _ok_body('{"verdict": "unknown", "reason": "bad"}'),
         _ok_body('{"verdict": "benign", "reason": "   "}'),
     ],

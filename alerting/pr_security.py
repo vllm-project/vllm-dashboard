@@ -902,12 +902,16 @@ class PRSecurityScanner:
         gha_runs_cancelled = 0
         allowlisted_reopens = 0
         attempted_this_tick: set[tuple[str, int, str]] = set()
+        judge_down = False
 
         for watched in self._watched_repos:
             cursor_key = f"github:{watched.repo}"
             stored_cursor = self._store.get_cursor(cursor_key)
             if stored_cursor is None:
                 since = now - timedelta(minutes=INITIAL_LOOKBACK_MINUTES)
+                # Persist initial boundary up front so a timeout/crash during
+                # first-run judging never loses the lookback window.
+                self._store.set_cursor(cursor_key, value=since, now=now)
             else:
                 since = stored_cursor - timedelta(minutes=CURSOR_OVERLAP_MINUTES)
 
@@ -953,113 +957,183 @@ class PRSecurityScanner:
                 existing = self._store.get_head(pr.repo, pr.number, pr.head_sha)
                 if existing is not None:
                     attempted_this_tick.add((pr.repo, pr.number, pr.head_sha))
-                    # Reconcile pending enforcement on a confirmed attack head:
-                    # (a) shadow -> live rollout or prior close/cancel failure,
-                    # (b) author reopened the same confirmed-attack head.
-                    if (
-                        existing.verdict is PRSecurityVerdict.CONFIRMED_ATTACK
-                        and watched.capability is RepoCapability.ENFORCE
-                        and self._delivery_mode is DeliveryMode.LIVE
-                    ):
-                        reconciled_closed = existing.closed_pr
-                        reconciled_cancelled = existing.cancelled_gha_runs
-                        reconciled_pending = existing.gha_cancel_pending
-                        did_reconcile = False
-
-                        if (reconciled_pending or pr.state == "OPEN") and changes_gha_runnable_files(pr):
-                            try:
-                                added = self._github.cancel_workflow_runs(
-                                    pr.repo, head_sha=pr.head_sha
-                                )
-                                reconciled_cancelled += added
-                                gha_runs_cancelled += added
-                                reconciled_pending = False
-                                did_reconcile = True
-                            except RuntimeError:
-                                reconciled_pending = True
-
-                        if pr.state == "OPEN":
-                            current = self._github.get_current_pr_head(
-                                pr.repo, pr_number=pr.number
+                    # Reconcile pending enforcement or shadow->live notifications
+                    # for existing Confirmed Attack / Needs Review heads.
+                    if self._delivery_mode is DeliveryMode.LIVE:
+                        is_shadow_delivery = (
+                            existing.alert_delivery_id is None
+                            or ":shadow:" in existing.alert_delivery_id
+                        )
+                        if (
+                            existing.verdict is PRSecurityVerdict.NEEDS_REVIEW
+                            and is_shadow_delivery
+                        ):
+                            live_review_id = (
+                                f"pr_security:live:review:{pr.repo}:{pr.number}:{pr.head_sha}"
                             )
-                            head_unchanged = (
-                                current is not None
-                                and current[0] == pr.head_sha
-                                and current[1] == "OPEN"
-                            )
-                            if head_unchanged:
-                                was_previously_closed = existing.closed_pr
-                                self._github.close_pr(
-                                    pr.repo,
-                                    pr_number=pr.number,
-                                    comment=NEUTRAL_CLOSE_COMMENT,
-                                )
-                                reconciled_closed = True
-                                prs_closed += 1
-                                did_reconcile = True
-                                if was_previously_closed:
-                                    self._enqueue_slack(
-                                        delivery_id=(
-                                            f"pr_security:{self._delivery_mode.value}:reclose:"
-                                            f"{pr.repo}:{pr.number}:{pr.head_sha}:{int(pr.updated_at.timestamp())}"
-                                        ),
-                                        alert_ref=pr.pr_key,
-                                        destination=self._alert_channel,
-                                        payload=render_confirmed_attack_payload(
-                                            pr,
-                                            reason=f"Reopened by author — {existing.reason}",
-                                            capability=watched.capability,
-                                            closed_pr=True,
-                                            cancelled_gha_runs=reconciled_cancelled,
-                                            red_flags=existing.red_flags,
-                                            thread_ts=existing.alert_slack_ts,
-                                        ),
-                                        now=now,
-                                    )
-                                else:
-                                    # First live close (e.g. shadow -> live transition):
-                                    # enqueue a distinct live #ci-alert notification.
-                                    self._enqueue_slack(
-                                        delivery_id=(
-                                            f"pr_security:{self._delivery_mode.value}:attack:"
-                                            f"{pr.repo}:{pr.number}:{pr.head_sha}"
-                                        ),
-                                        alert_ref=pr.pr_key,
-                                        destination=self._alert_channel,
-                                        payload=render_confirmed_attack_payload(
-                                            pr,
-                                            reason=existing.reason,
-                                            capability=watched.capability,
-                                            closed_pr=True,
-                                            cancelled_gha_runs=reconciled_cancelled,
-                                            red_flags=existing.red_flags,
-                                            thread_ts=existing.alert_slack_ts,
-                                        ),
-                                        now=now,
-                                    )
-
-                        if did_reconcile:
-                            self._store.save_head(
-                                PRHeadRecord(
-                                    repo=existing.repo,
-                                    pr_number=existing.pr_number,
-                                    head_sha=existing.head_sha,
-                                    base_sha=existing.base_sha,
-                                    author=existing.author,
-                                    author_association=existing.author_association,
-                                    risk_gate=existing.risk_gate,
-                                    verdict=existing.verdict,
+                            self._enqueue_slack(
+                                delivery_id=live_review_id,
+                                alert_ref=pr.pr_key,
+                                destination=self._review_channel,
+                                payload=render_needs_review_payload(
+                                    pr,
                                     reason=existing.reason,
                                     red_flags=existing.red_flags,
-                                    closed_pr=reconciled_closed,
-                                    cancelled_gha_runs=reconciled_cancelled,
-                                    gha_cancel_pending=reconciled_pending,
-                                    alert_slack_ts=existing.alert_slack_ts,
-                                    alert_delivery_id=existing.alert_delivery_id,
-                                    evaluated_at=existing.evaluated_at,
                                 ),
                                 now=now,
                             )
+                            self._store.save_head(
+                                PRHeadRecord(
+                                    **{
+                                        **existing.__dict__,
+                                        "alert_delivery_id": live_review_id,
+                                    }
+                                ),
+                                now=now,
+                            )
+                        elif existing.verdict is PRSecurityVerdict.CONFIRMED_ATTACK:
+                            reconciled_closed = existing.closed_pr
+                            reconciled_cancelled = existing.cancelled_gha_runs
+                            reconciled_pending = existing.gha_cancel_pending
+                            reconciled_delivery_id = existing.alert_delivery_id
+                            did_reconcile = False
+
+                            # If a PR was reopened and we could not resolve the
+                            # reopening actor's permissions (None = transient API
+                            # failure), defer enforcement until resolved.
+                            reopen_perm_unknown = (
+                                existing.closed_pr
+                                and pr.state == "OPEN"
+                                and pr.reopened_by is not None
+                                and pr.reopened_by_association is None
+                            )
+
+                            if (
+                                watched.capability is RepoCapability.ENFORCE
+                                and not reopen_perm_unknown
+                            ):
+                                if (
+                                    reconciled_pending or pr.state == "OPEN"
+                                ) and changes_gha_runnable_files(pr):
+                                    try:
+                                        added = self._github.cancel_workflow_runs(
+                                            pr.repo, head_sha=pr.head_sha
+                                        )
+                                        reconciled_cancelled += added
+                                        gha_runs_cancelled += added
+                                        reconciled_pending = False
+                                        did_reconcile = True
+                                    except RuntimeError:
+                                        reconciled_pending = True
+
+                                if pr.state == "OPEN":
+                                    current = self._github.get_current_pr_head(
+                                        pr.repo, pr_number=pr.number
+                                    )
+                                    head_unchanged = (
+                                        current is not None
+                                        and current[0] == pr.head_sha
+                                        and current[1] == "OPEN"
+                                    )
+                                    if head_unchanged:
+                                        was_previously_closed = existing.closed_pr
+                                        self._github.close_pr(
+                                            pr.repo,
+                                            pr_number=pr.number,
+                                            comment=NEUTRAL_CLOSE_COMMENT,
+                                        )
+                                        reconciled_closed = True
+                                        prs_closed += 1
+                                        did_reconcile = True
+                                        if was_previously_closed:
+                                            self._enqueue_slack(
+                                                delivery_id=(
+                                                    f"pr_security:live:reclose:"
+                                                    f"{pr.repo}:{pr.number}:{pr.head_sha}:"
+                                                    f"{int(pr.updated_at.timestamp())}"
+                                                ),
+                                                alert_ref=pr.pr_key,
+                                                destination=self._alert_channel,
+                                                payload=render_confirmed_attack_payload(
+                                                    pr,
+                                                    reason=f"Reopened by author — {existing.reason}",
+                                                    capability=watched.capability,
+                                                    closed_pr=True,
+                                                    cancelled_gha_runs=reconciled_cancelled,
+                                                    red_flags=existing.red_flags,
+                                                    thread_ts=existing.alert_slack_ts,
+                                                ),
+                                                now=now,
+                                            )
+                                        else:
+                                            live_attack_id = (
+                                                f"pr_security:live:attack:"
+                                                f"{pr.repo}:{pr.number}:{pr.head_sha}"
+                                            )
+                                            reconciled_delivery_id = live_attack_id
+                                            self._enqueue_slack(
+                                                delivery_id=live_attack_id,
+                                                alert_ref=pr.pr_key,
+                                                destination=self._alert_channel,
+                                                payload=render_confirmed_attack_payload(
+                                                    pr,
+                                                    reason=existing.reason,
+                                                    capability=watched.capability,
+                                                    closed_pr=True,
+                                                    cancelled_gha_runs=reconciled_cancelled,
+                                                    red_flags=existing.red_flags,
+                                                    thread_ts=existing.alert_slack_ts,
+                                                ),
+                                                now=now,
+                                            )
+                            elif (
+                                watched.capability is RepoCapability.ALERT_ONLY
+                                and is_shadow_delivery
+                            ):
+                                live_attack_id = (
+                                    f"pr_security:live:attack:"
+                                    f"{pr.repo}:{pr.number}:{pr.head_sha}"
+                                )
+                                reconciled_delivery_id = live_attack_id
+                                did_reconcile = True
+                                self._enqueue_slack(
+                                    delivery_id=live_attack_id,
+                                    alert_ref=pr.pr_key,
+                                    destination=self._alert_channel,
+                                    payload=render_confirmed_attack_payload(
+                                        pr,
+                                        reason=existing.reason,
+                                        capability=watched.capability,
+                                        closed_pr=False,
+                                        cancelled_gha_runs=0,
+                                        red_flags=existing.red_flags,
+                                        thread_ts=existing.alert_slack_ts,
+                                    ),
+                                    now=now,
+                                )
+
+                            if did_reconcile:
+                                self._store.save_head(
+                                    PRHeadRecord(
+                                        repo=existing.repo,
+                                        pr_number=existing.pr_number,
+                                        head_sha=existing.head_sha,
+                                        base_sha=existing.base_sha,
+                                        author=existing.author,
+                                        author_association=existing.author_association,
+                                        risk_gate=existing.risk_gate,
+                                        verdict=existing.verdict,
+                                        reason=existing.reason,
+                                        red_flags=existing.red_flags,
+                                        closed_pr=reconciled_closed,
+                                        cancelled_gha_runs=reconciled_cancelled,
+                                        gha_cancel_pending=reconciled_pending,
+                                        alert_slack_ts=existing.alert_slack_ts,
+                                        alert_delivery_id=reconciled_delivery_id,
+                                        evaluated_at=existing.evaluated_at,
+                                    ),
+                                    now=now,
+                                )
                     prs_skipped += 1
                     continue
 
@@ -1116,6 +1190,14 @@ class PRSecurityScanner:
                         prs_skipped += 1
                         continue
 
+                if judge_down:
+                    # Circuit breaker: once Anthropic is down in this tick,
+                    # hold remaining heads immediately so Buildkite scanning
+                    # still runs well inside the 10-minute systemd limit.
+                    prs_held_on_outage += 1
+                    any_held = True
+                    continue
+
                 try:
                     verdict, reason = verify_pr_head(
                         pr,
@@ -1127,6 +1209,7 @@ class PRSecurityScanner:
                 except AnthropicTransientError:
                     # Outage: hold this head for retry on the next poll; never
                     # treat an API outage as Confirmed Attack or Needs Review.
+                    judge_down = True
                     prs_held_on_outage += 1
                     any_held = True
                     continue
@@ -1199,7 +1282,8 @@ class PRSecurityScanner:
                 elif verdict is PRSecurityVerdict.NEEDS_REVIEW:
                     needs_review += 1
                     delivery_id = (
-                        f"pr_security:review:{pr.repo}:{pr.number}:{pr.head_sha}"
+                        f"pr_security:{self._delivery_mode.value}:review:"
+                        f"{pr.repo}:{pr.number}:{pr.head_sha}"
                     )
                     self._enqueue_slack(
                         delivery_id=delivery_id,
@@ -1254,6 +1338,7 @@ class PRSecurityScanner:
                 new_closed = pending.closed_pr
                 new_cancelled = pending.cancelled_gha_runs
                 new_pending_gha = pending.gha_cancel_pending
+                new_delivery_id = pending.alert_delivery_id
                 changed = False
 
                 if new_pending_gha:
@@ -1285,11 +1370,13 @@ class PRSecurityScanner:
                         new_closed = True
                         prs_closed += 1
                         changed = True
+                        live_delivery_id = (
+                            f"pr_security:live:attack:"
+                            f"{pending.repo}:{pending.pr_number}:{pending.head_sha}"
+                        )
+                        new_delivery_id = live_delivery_id
                         self._enqueue_slack(
-                            delivery_id=(
-                                f"pr_security:live:attack:"
-                                f"{pending.repo}:{pending.pr_number}:{pending.head_sha}"
-                            ),
+                            delivery_id=live_delivery_id,
                             alert_ref=f"{pending.repo}#{pending.pr_number}",
                             destination=self._alert_channel,
                             payload=headed_payload(
@@ -1325,7 +1412,7 @@ class PRSecurityScanner:
                             cancelled_gha_runs=new_cancelled,
                             gha_cancel_pending=new_pending_gha,
                             alert_slack_ts=pending.alert_slack_ts,
-                            alert_delivery_id=pending.alert_delivery_id,
+                            alert_delivery_id=new_delivery_id,
                             evaluated_at=pending.evaluated_at,
                         ),
                         now=now,
@@ -1713,12 +1800,18 @@ class HttpGitHubSecurityAdapter:
         parsed = json.loads(cmp_body)
         return bool(parsed.get("ahead_by") == 0)
 
-    def _resolve_actor_association(self, repo: str, login: str) -> str:
-        """Resolve whether a GitHub user has maintainer/write permission on `repo`."""
+    def _resolve_actor_association(self, repo: str, login: str) -> str | None:
+        """Resolve whether a GitHub user has maintainer/write permission on `repo`.
+
+        Returns None on transient non-200/non-404 failures so enforcement defers
+        instead of mistaking a maintainer reopen for an untrusted actor.
+        """
         url = f"{self._api_base}/repos/{repo}/collaborators/{quote(login)}/permission"
         status, body = self._request("GET", url)
-        if status != 200:
+        if status == 404:
             return "NONE"
+        if status != 200:
+            return None
         parsed = json.loads(body)
         permission = parsed.get("permission")
         if permission in {"admin", "maintain", "write"}:
@@ -1898,13 +1991,17 @@ class HttpBuildkiteSecurityAdapter:
                 for job in raw.get("jobs") or []:
                     if job.get("type") != "script":
                         continue
-                    # Derive elapsed runtime from documented `started_at` when
-                    # `timeout_in_minutes` is not present in Buildkite's REST payload.
+                    # Derive elapsed runtime ONLY for actively running jobs
+                    # (never completed jobs whose `finished_at` is set).
                     timeout_val: int | None = None
                     raw_timeout = job.get("timeout_in_minutes")
                     if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
                         timeout_val = int(raw_timeout)
-                    elif isinstance(job.get("started_at"), str):
+                    elif (
+                        job.get("state") == "running"
+                        and job.get("finished_at") is None
+                        and isinstance(job.get("started_at"), str)
+                    ):
                         elapsed_min = int(
                             (now - _parse_iso(job["started_at"])).total_seconds() // 60
                         )
@@ -2074,8 +2171,8 @@ class PostgresPRSecurityStore:
                     cancelled_gha_runs = EXCLUDED.cancelled_gha_runs,
                     gha_cancel_pending = EXCLUDED.gha_cancel_pending,
                     alert_delivery_id = COALESCE(
-                        alerting_pr_security_heads.alert_delivery_id,
-                        EXCLUDED.alert_delivery_id
+                        EXCLUDED.alert_delivery_id,
+                        alerting_pr_security_heads.alert_delivery_id
                     ),
                     updated_at = EXCLUDED.updated_at
                 """,

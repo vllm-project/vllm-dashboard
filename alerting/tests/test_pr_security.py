@@ -657,7 +657,7 @@ def test_needs_review_routes_only_to_quiet_review_channel_with_yellow_triangle()
     assert summary.prs_closed == 0
     assert gh.closed_prs == []
     assert gh.cancelled_heads == []
-    msg = outbox.get_outbox(f"pr_security:review:vllm-project/vllm:70077:{pr.head_sha}")
+    msg = outbox.get_outbox(f"pr_security:live:review:vllm-project/vllm:70077:{pr.head_sha}")
     assert msg is not None
     assert msg.destination == "D_QUIET_REVIEW"
     assert "⚠️" in msg.payload["blocks"][0]["text"]["text"]
@@ -1239,6 +1239,189 @@ def test_codex_round2_regressions() -> None:
 
     paged_adapter._request = fake_6_pages  # type: ignore[method-assign]
     assert len(paged_adapter.list_active_builds("ci")) == 251
+
+
+def test_codex_round3_regressions() -> None:
+    """Covers Codex round-3 findings #1-#5 end-to-end (#6 is in test_anthropic.py)."""
+    import json as _json
+
+    # #1: Completed Buildkite job from 7h ago does NOT get a 420-min elapsed timeout.
+    bk_adapter = HttpBuildkiteSecurityAdapter(read_token="tok")
+
+    def fake_completed_job(method: str, path: str, **kwargs: object) -> tuple[int, bytes]:
+        old_start = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+        old_finish = (datetime.now(timezone.utc) - timedelta(hours=6, minutes=59)).isoformat()
+        return (
+            200,
+            _json.dumps(
+                [
+                    {
+                        "number": 9300,
+                        "web_url": "https://buildkite.com/vllm/vime-ci/builds/9300",
+                        "state": "running",
+                        "commit": "oksha",
+                        "branch": "fork-pr",
+                        "created_at": old_start,
+                        "pull_request": {
+                            "id": "810",
+                            "repository": "https://github.com/user/vime.git",
+                        },
+                        "jobs": [
+                            {
+                                "type": "script",
+                                "id": "j1",
+                                "name": "done",
+                                "state": "passed",
+                                "command": "pytest",
+                                "started_at": old_start,
+                                "finished_at": old_finish,
+                            }
+                        ],
+                    }
+                ]
+            ).encode(),
+        )
+
+    bk_adapter._request = fake_completed_job  # type: ignore[method-assign]
+    builds = bk_adapter.list_active_builds("vime-ci")
+    assert builds[0].jobs[0].timeout_in_minutes is None
+    assert evaluate_buildkite_build(builds[0], linked_head=None)[0] is BuildkiteSignalSeverity.NONE
+
+    # #2: Circuit breaker stops serial Anthropic calls after first outage so Buildkite still scans.
+    pr_a = _pr(number=71701, head_sha="a701")
+    pr_b = _pr(number=71702, head_sha="b702")
+    gh_out = FakeGitHub(
+        prs_by_repo={"vllm-project/vllm": [pr_a, pr_b]},
+        diffs={
+            ("vllm-project/vllm", pr_a.base_sha, "a701"): "+x = 1\n",
+            ("vllm-project/vllm", pr_b.base_sha, "b702"): "+y = 2\n",
+        },
+    )
+    outage_judge = FakeJudge([AnthropicTransientError("timeout"), AnthropicTransientError("timeout")])
+    outage_store = MemoryPRSecurityStore()
+    outage_bk = FakeBuildkite(builds_by_pipeline={"ci": []})
+    s_out = PRSecurityScanner(
+        github=gh_out,
+        buildkite=outage_bk,
+        judge=outage_judge,
+        store=outage_store,
+        outbox=InMemoryOutboxStore(),
+        clock=FixedClock(),
+        alert_channel="C_CI_ALERT",
+        review_channel="D_QUIET_REVIEW",
+        delivery_mode=DeliveryMode.LIVE,
+        watched_repos=(WatchedRepo("vllm-project/vllm", RepoCapability.ENFORCE),),
+        watched_pipelines=("ci",),
+    ).handle_command(ScheduledCommand(command_type=PR_SECURITY_COMMAND_TYPE, target_time=T0))
+    assert len(outage_judge.calls) == 1  # Circuit breaker prevented second call
+    assert s_out.prs_held_on_outage == 2
+    assert outage_store.get_cursor("github:vllm-project/vllm") is not None
+
+    # #3: Failed permission lookup (HTTP 503 -> None) defers re-closing a reopened PR.
+    gh_perm = HttpGitHubSecurityAdapter(token="tok")
+    gh_perm._request = lambda method, url, **kw: (503, b"unavailable")  # type: ignore[method-assign]
+    assert gh_perm._resolve_actor_association("vllm-project/vllm", "maint") is None
+
+    reopen_unknown = _pr(
+        number=71703,
+        head_sha="bad703",
+        state="OPEN",
+        reopened_by="maint",
+        reopened_by_association=None,
+    )
+    gh_defer = FakeGitHub(prs_by_repo={"vllm-project/vllm": [reopen_unknown]})
+    defer_store = MemoryPRSecurityStore()
+    defer_store.save_head(
+        PRHeadRecord(
+            repo="vllm-project/vllm",
+            pr_number=71703,
+            head_sha="bad703",
+            base_sha=reopen_unknown.base_sha,
+            author="ext",
+            author_association="NONE",
+            risk_gate=RiskGateDecision.SCAN,
+            verdict=PRSecurityVerdict.CONFIRMED_ATTACK,
+            reason="bad",
+            closed_pr=True,
+        ),
+        now=T0,
+    )
+    PRSecurityScanner(
+        github=gh_defer,
+        buildkite=FakeBuildkite(),
+        judge=FakeJudge([]),
+        store=defer_store,
+        outbox=InMemoryOutboxStore(),
+        clock=FixedClock(),
+        alert_channel="C_CI_ALERT",
+        review_channel="D_QUIET_REVIEW",
+        delivery_mode=DeliveryMode.LIVE,
+        watched_repos=(WatchedRepo("vllm-project/vllm", RepoCapability.ENFORCE),),
+        watched_pipelines=(),
+    ).handle_command(ScheduledCommand(command_type=PR_SECURITY_COMMAND_TYPE, target_time=T0))
+    assert gh_defer.closed_prs == []
+
+    # #4 & #5: Shadow -> Live promotes ALERT_ONLY confirmed attacks, NEEDS_REVIEW,
+    # and updates alert_delivery_id to the live ID so thread linkage works.
+    ro_pr = _pr(repo="vllm-project/vime", number=820, head_sha="ro820")
+    rev_pr = _pr(repo="vllm-project/vllm", number=71704, head_sha="rev704")
+    gh_promo = FakeGitHub(
+        prs_by_repo={
+            "vllm-project/vime": [ro_pr],
+            "vllm-project/vllm": [rev_pr],
+        },
+        diffs={
+            ("vllm-project/vime", ro_pr.base_sha, "ro820"): "+bad\n",
+            ("vllm-project/vllm", rev_pr.base_sha, "rev704"): "+ambig\n",
+        },
+    )
+    promo_store = MemoryPRSecurityStore()
+    promo_outbox = InMemoryOutboxStore()
+    PRSecurityScanner(
+        github=gh_promo,
+        buildkite=FakeBuildkite(),
+        judge=FakeJudge(
+            [
+                JudgeVerdictResult(verdict="confirmed_attack", reason="miner", model="claude-opus-5-5"),
+                JudgeVerdictResult(verdict="needs_review", reason="check", model="claude-opus-5-5"),
+            ]
+        ),
+        store=promo_store,
+        outbox=promo_outbox,
+        clock=FixedClock(T0),
+        alert_channel="C_CI_ALERT",
+        review_channel="D_QUIET_REVIEW",
+        delivery_mode=DeliveryMode.SHADOW,
+        watched_repos=(
+            WatchedRepo("vllm-project/vime", RepoCapability.ALERT_ONLY),
+            WatchedRepo("vllm-project/vllm", RepoCapability.ENFORCE),
+        ),
+        watched_pipelines=(),
+    ).handle_command(ScheduledCommand(command_type=PR_SECURITY_COMMAND_TYPE, target_time=T0))
+
+    PRSecurityScanner(
+        github=gh_promo,
+        buildkite=FakeBuildkite(),
+        judge=FakeJudge([]),
+        store=promo_store,
+        outbox=promo_outbox,
+        clock=FixedClock(T0 + timedelta(minutes=2)),
+        alert_channel="C_CI_ALERT",
+        review_channel="D_QUIET_REVIEW",
+        delivery_mode=DeliveryMode.LIVE,
+        watched_repos=(
+            WatchedRepo("vllm-project/vime", RepoCapability.ALERT_ONLY),
+            WatchedRepo("vllm-project/vllm", RepoCapability.ENFORCE),
+        ),
+        watched_pipelines=(),
+    ).handle_command(ScheduledCommand(command_type=PR_SECURITY_COMMAND_TYPE, target_time=T0 + timedelta(minutes=2)))
+
+    live_ro = promo_outbox.get_outbox("pr_security:live:attack:vllm-project/vime:820:ro820")
+    live_rev = promo_outbox.get_outbox("pr_security:live:review:vllm-project/vllm:71704:rev704")
+    assert live_ro is not None and live_ro.delivery_mode is DeliveryMode.LIVE
+    assert live_rev is not None and live_rev.delivery_mode is DeliveryMode.LIVE
+    assert promo_store.get_head("vllm-project/vime", 820, "ro820").alert_delivery_id == "pr_security:live:attack:vllm-project/vime:820:ro820"  # type: ignore[union-attr]
+    assert promo_store.get_head("vllm-project/vllm", 71704, "rev704").alert_delivery_id == "pr_security:live:review:vllm-project/vllm:71704:rev704"  # type: ignore[union-attr]
 
 
 def test_full_reopen_lifecycle_author_reclose_honest_push_and_maintainer_allowlist() -> None:

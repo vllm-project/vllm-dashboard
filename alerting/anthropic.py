@@ -207,7 +207,11 @@ def _parse_verdict_json(raw_text: str) -> tuple[str, str]:
         raise AnthropicTransientError("Anthropic verdict JSON must be an object")
     verdict = parsed.get("verdict")
     reason = parsed.get("reason")
-    if verdict not in {"benign", "needs_review", "confirmed_attack"}:
+    if not isinstance(verdict, str) or verdict not in {
+        "benign",
+        "needs_review",
+        "confirmed_attack",
+    }:
         raise AnthropicTransientError(f"Unexpected verdict value: {verdict!r}")
     if not isinstance(reason, str) or not reason.strip():
         raise AnthropicTransientError("Anthropic verdict missing non-empty reason")
