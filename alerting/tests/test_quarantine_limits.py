@@ -1103,8 +1103,9 @@ def node_scan(
     read_age: timedelta = timedelta(seconds=30),
     serving: bool | None = False,
     open_episodes: list[InfraAlertEpisode] = [],
+    live: bool = True,
 ) -> InfraScanPlan:
-    """One live scan of a pool of `nodes` Kubernetes nodes (node-1..), where
+    """One scan of a pool of `nodes` Kubernetes nodes (node-1..), where
     the `idle` ones last reported `serving` (cordoned or NotReady when False)
     in a reading `read_age` old; the others report they can take jobs."""
     return plan_infra_scan(
@@ -1119,7 +1120,7 @@ def node_scan(
         states={},
         open_episodes={(e.alert_type, e.subject_key): e for e in open_episodes},
         quarantine_decisions=decisions,
-        quarantine_live_clusters=frozenset({"h200"}),
+        quarantine_live_clusters=frozenset({"h200"} if live else ()),
         pools={f"node-{n}": ("h200", "pool-a") for n in range(1, nodes + 1)},
         host_faults=[
             HostFaultObservation(
@@ -1142,9 +1143,10 @@ def test_nodes_a_person_cordoned_are_not_serving_hosts_of_their_pool() -> None:
     # A reading older than READING_MAX_AGE shrinks nothing, nor does a node
     # that reports no conditions or reports it can take jobs.
     out = {"node-1": ("quarantining", None)}
-    fresh, stale = timedelta(seconds=60), timedelta(seconds=61)
-    assert opened(node_scan([decision("node-1")], 4, idle=(2, 3, 4), read_age=fresh)) == held
-    assert opened(node_scan([decision("node-1")], 4, idle=(2, 3, 4), read_age=stale)) == out
+    for seconds, expected in [(60, held), (61, out)]:
+        age = timedelta(seconds=seconds)
+        result = node_scan([decision("node-1")], 4, idle=(2, 3, 4), read_age=age)
+        assert opened(result) == expected
     for serving in (None, True):
         result = node_scan([decision("node-1")], 4, idle=(2, 3, 4), serving=serving)
         assert opened(result) == out
@@ -1174,3 +1176,44 @@ def test_a_node_we_cordoned_still_counts_in_its_pool_and_as_taken() -> None:
         [decision("node-1")], 8, idle=(7, 8), open_episodes=[ours, also]
     )
     assert opened(result) == {"node-1": ("held", "pool_cap")}
+
+
+def would(result: InfraScanPlan) -> dict[str, object]:
+    """Each dry-run episode a scan opened and the limit it would have hit."""
+    return {
+        e.subject_key: e.details.get("would_hold")
+        for e in result.opened
+        if e.details["stage"] == "would"
+    }
+
+
+def test_a_dry_run_episode_follows_its_node_as_it_is_now() -> None:
+    # Dry run, four nodes. node-2 gets its episode while cordoned by hand.
+    first = node_scan([decision("node-2")], 4, idle=(2,), live=False)
+    assert would(first) == {"node-2": None}
+    [cordoned] = first.opened
+    # While it stays cordoned it takes no slot: node-1 would go too.
+    again = node_scan(
+        [decision("node-1")], 4, idle=(2,), live=False, open_episodes=[cordoned]
+    )
+    assert would(again) == {"node-1": None}
+    # Uncordoned, it serves again and is the one node the cap lets out.
+    back = node_scan([decision("node-1")], 4, live=False, open_episodes=[cordoned])
+    assert would(back) == {"node-1": "pool_cap"}
+    # The other way round: an episode opened while serving stops counting
+    # once a person cordons the node.
+    opened_serving = node_scan([decision("node-2")], 4, live=False)
+    [serving] = opened_serving.opened
+    later = node_scan(
+        [decision("node-1")], 4, idle=(2,), live=False, open_episodes=[serving]
+    )
+    assert would(later) == {"node-1": None}
+
+
+def test_a_real_quarantine_keeps_what_it_was_when_it_went_out() -> None:
+    # node-2 was quarantined while cordoned by hand (marked out of CI). Its
+    # mark stands after the person uncordons it: it still takes no slot.
+    marked = episode("node-2", "quarantined")
+    marked.details["out_of_ci"] = True
+    result = node_scan([decision("node-1")], 4, open_episodes=[marked])
+    assert opened(result) == {"node-1": ("quarantining", None)}

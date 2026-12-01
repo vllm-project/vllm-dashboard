@@ -1426,11 +1426,19 @@ def _quarantine_limits(
         at = episode.details.get("commanded_at")
         return datetime.fromisoformat(str(at)) if at else episode.opened_at
 
+    def serves_nothing(episode: InfraAlertEpisode) -> bool:
+        # A dry-run episode took nothing out, so it follows the host as it is
+        # now (uncordoned since, or its agents back); a real quarantine keeps
+        # what it was when it went out.
+        if episode.details.get("stage") == "would":
+            return episode.subject_key in out_of_ci
+        return bool(episode.details.get("out_of_ci"))
+
     out_episodes = [episode for episode in episodes.values() if is_out(episode)]
     out = Counter(
         str(episode.details.get("pool"))
         for episode in out_episodes
-        if not episode.details.get("out_of_ci")
+        if not serves_nothing(episode)
     )
     recent = len(
         {
