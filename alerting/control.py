@@ -70,6 +70,9 @@ _UNITS = {
         ("alerting-triage-route.timer", "alerting-triage-route.service"),
         ("alerting-triage-digest.timer", "alerting-triage-digest.service"),
     ),
+    AlertPath.PR_SECURITY: (
+        ("alerting-pr-security.timer", "alerting-pr-security.service"),
+    ),
 }
 _MODE_FILES = {
     AlertPath.FAST_CI: "fast-ci.mode",
@@ -78,6 +81,7 @@ _MODE_FILES = {
     AlertPath.INFRA: "infra.mode",
     AlertPath.SELECTOR: "selector.mode",
     AlertPath.TRIAGE: "triage.mode",
+    AlertPath.PR_SECURITY: "pr-security.mode",
 }
 
 

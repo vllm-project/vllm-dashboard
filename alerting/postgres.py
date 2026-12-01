@@ -2999,3 +2999,70 @@ def build_full_ci_analysis_runtime(
         stale_notifications=store,
         alert_path=AlertPath.FULL_CI,
     )
+
+
+def build_pr_security_runtime(
+    *,
+    database_url: str,
+    github_token: str,
+    buildkite_token: str,
+    anthropic_api_key: str,
+    alert_channel: str,
+    review_channel: str,
+    slack: SlackPort,
+    clock: Clock,
+    delivery_mode: DeliveryMode = DeliveryMode.SHADOW,
+    buildkite_write_token: str | None = None,
+    anthropic_model: str = "claude-opus-5-5",
+    anthropic_effort: str = "medium",
+    anthropic_base_url: str = "https://api.anthropic.com",
+    watched_repos_raw: str | None = None,
+    watched_pipelines_raw: str | None = None,
+) -> AlertingRuntime:
+    """Wire the PR & Buildkite security watcher into the alerting runtime."""
+    from alerting.anthropic import AnthropicPRJudge
+    from alerting.pr_security import (
+        PR_SECURITY_COMMAND_TYPE,
+        HttpBuildkiteSecurityAdapter,
+        HttpGitHubSecurityAdapter,
+        PostgresPRSecurityStore,
+        PRSecurityScanner,
+        parse_watched_pipelines_env,
+        parse_watched_repos_env,
+    )
+
+    alert_store = PostgresAlertStore.from_database_url(database_url)
+    security_store = PostgresPRSecurityStore(database_url=database_url)
+    scanner = PRSecurityScanner(
+        github=HttpGitHubSecurityAdapter(token=github_token),
+        buildkite=HttpBuildkiteSecurityAdapter(
+            read_token=buildkite_token,
+            write_token=buildkite_write_token,
+        ),
+        judge=AnthropicPRJudge(
+            api_key=anthropic_api_key,
+            model=anthropic_model,
+            effort=anthropic_effort,
+            base_url=anthropic_base_url,
+        ),
+        store=security_store,
+        outbox=alert_store,
+        clock=clock,
+        alert_channel=alert_channel,
+        review_channel=review_channel,
+        delivery_mode=delivery_mode,
+        watched_repos=parse_watched_repos_env(watched_repos_raw),
+        watched_pipelines=parse_watched_pipelines_env(watched_pipelines_raw),
+        can_cancel_buildkite=bool(buildkite_write_token),
+    )
+    def _handle_pr_security(command: ScheduledCommand) -> None:
+        scanner.handle_command(command)
+
+    return AlertingRuntime(
+        executions=alert_store,
+        outbox=alert_store,
+        slack=slack,
+        clock=clock,
+        handlers={PR_SECURITY_COMMAND_TYPE: _handle_pr_security},
+        alert_path=AlertPath.PR_SECURITY,
+    )
