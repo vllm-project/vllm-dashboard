@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS alerting_pr_security_heads (
     red_flags          text[] NOT NULL DEFAULT '{}',
     closed_pr          boolean NOT NULL DEFAULT false,
     cancelled_gha_runs integer NOT NULL DEFAULT 0,
+    gha_cancel_pending boolean NOT NULL DEFAULT false,
     alert_delivery_id  text,
     evaluated_at       timestamptz NOT NULL,
     updated_at         timestamptz NOT NULL DEFAULT now(),

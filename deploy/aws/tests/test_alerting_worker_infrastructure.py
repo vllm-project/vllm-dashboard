@@ -205,6 +205,7 @@ def test_pr_security_timer_and_service_run_every_two_minutes() -> None:
     assert "Persistent=true" in timer
     assert "Unit=alerting-pr-security.service" in timer
     assert "run-worker pr-security\n" in service
+    assert "ReadWritePaths=/run/alerting" in service
     assert "StandardOutput=null" in service
     assert "StandardError=null" in service
     assert "OnFailure=alerting-failure-notify@%n.service" in service
