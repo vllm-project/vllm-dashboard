@@ -4,14 +4,17 @@ import Link from "next/link";
 import { useEffect, useId, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
-import { ActionButtons, TERMINAL_ACTIONS } from "@/components/triage/action-buttons";
+import { ActionButtons, TERMINAL_ACTIONS, type AppliedTriageAction } from "@/components/triage/action-buttons";
 import { ItemDrawer } from "@/components/triage/item-drawer";
 import { ListShortcuts } from "@/components/triage/list-shortcuts";
 import { UndoToastProvider } from "@/components/triage/undo-toast";
 import { EmptyState, GroupedRows, KindLegend, PriorityGroupHeader, RowSkeleton } from "@/components/triage/item-row";
 import { groupBand, nestGroups, rowOrder } from "@/lib/triage-groups";
 import { advanceAfter, listPosition, stepItem } from "@/lib/triage-keys";
-import { PLATE_VIEWS, matchesPlateFilters, parsePlateFilters, plateFilterParams, plateStatus, type PlateFilters } from "@/lib/triage-my-list";
+import {
+  PLATE_VIEWS, applyOptimisticPlateAction, matchesPlateFilters, parsePlateFilters, plateFilterParams, plateStatus,
+  type PlateFilters,
+} from "@/lib/triage-my-list";
 import type { TriageAction } from "@/lib/triage-vocab";
 import { useLocationHash } from "@/lib/use-location-hash";
 import { describeReason, itemFromLocation, triageFetcher } from "@/lib/triage-format";
@@ -53,7 +56,15 @@ function PlateStatusText({ entry, now }: { entry: Entry; now: number }) {
 }
 
 /** Line 3: why it's yours (muted, one line) on the left, the actions on the right; they wrap below when narrow. */
-function PlateFooter({ entry, closed, onChanged }: { entry: Entry; closed: boolean; onChanged: () => void }) {
+function PlateFooter({
+  entry,
+  closed,
+  onChanged,
+}: {
+  entry: Entry;
+  closed: boolean;
+  onChanged: (applied?: AppliedTriageAction) => void | Promise<unknown>;
+}) {
   const why = routedBecause(entry);
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -153,6 +164,20 @@ function MyPlate() {
   const position = listPosition(order, openItem);
   const prev = openItem ? stepItem(order, openItem, -1) : null;
   const next = openItem ? stepItem(order, openItem, 1) : null;
+
+  async function refreshPlate(itemKey: string, applied?: AppliedTriageAction) {
+    if (applied) {
+      await mutate(
+        (current) =>
+          current
+            ? applyOptimisticPlateAction(current, itemKey, applied.action, applied.alsoApplied)
+            : current,
+        { revalidate: true },
+      );
+    } else {
+      await mutate();
+    }
+  }
 
   function afterAction(action: TriageAction, alsoApplied: readonly string[]) {
     // A terminal action takes the item (and fix PRs that followed it) off
@@ -268,7 +293,7 @@ function MyPlate() {
                 onOpenKey={setItem}
                 compact
                 status={(entry) => <PlateStatusText entry={entry} now={now} />}
-                footer={(entry) => <PlateFooter entry={entry} closed={false} onChanged={() => void mutate()} />}
+                footer={(entry) => <PlateFooter entry={entry} closed={false} onChanged={(applied) => refreshPlate(entry.itemKey, applied)} />}
               />
             </ul>
             )}
@@ -293,7 +318,7 @@ function MyPlate() {
               onOpenKey={setItem}
               compact
               status={(entry) => <PlateStatusText entry={entry} now={now} />}
-              footer={(entry) => <PlateFooter entry={entry} closed onChanged={() => void mutate()} />}
+              footer={(entry) => <PlateFooter entry={entry} closed onChanged={(applied) => refreshPlate(entry.itemKey, applied)} />}
             />
           </ul>}
         </details>

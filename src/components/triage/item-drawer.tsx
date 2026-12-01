@@ -15,7 +15,7 @@ import {
   UnroutedBadge,
 } from "@/components/triage/badges";
 import { isUnrouted, priorityLabel } from "@/lib/triage-style";
-import { ActionButtons } from "@/components/triage/action-buttons";
+import { ActionButtons, type AppliedTriageAction } from "@/components/triage/action-buttons";
 import { Kbd, ShortcutHelp } from "@/components/triage/keyboard-help";
 import { drawerCommand } from "@/lib/triage-keys";
 import { safeGithubUrl } from "@/lib/triage-query";
@@ -532,16 +532,40 @@ export function ItemDrawer({
   const facets = data?.extraction?.facets ?? {};
   const openAssignments = data?.assignments.filter((a) => a.status === "open" || a.status === "acked") ?? [];
   const owners = [...openAssignments].sort((a, b) => (a.role === b.role ? 0 : a.role === "primary" ? -1 : 1));
-  const mine = viewer
-    ? data?.assignments.find(
+  const mineOpen = viewer
+    ? openAssignments.find(
         (a) => a.maintainer.toLowerCase() === viewer.toLowerCase(),
       )
     : undefined;
-  const mineOpen = mine && (mine.status === "open" || mine.status === "acked") ? mine : undefined;
+  const mine =
+    mineOpen ??
+    (viewer
+      ? data?.assignments.find(
+          (a) => a.maintainer.toLowerCase() === viewer.toLowerCase(),
+        )
+      : undefined);
   const band = data?.score?.band ?? null;
 
-  function refresh() {
-    void mutate();
+  async function refresh(applied?: AppliedTriageAction) {
+    if (applied?.action === "ack" && viewer) {
+      const targetId = applied.assignmentId ?? mineOpen?.id ?? null;
+      await mutate(
+        (current) => {
+          if (!current) return current;
+          const updated = current.assignments.map((assignment) => {
+            const matches =
+              targetId !== null
+                ? assignment.id === targetId
+                : assignment.maintainer.toLowerCase() === viewer.toLowerCase() && assignment.status === "open";
+            return matches ? { ...assignment, status: "acked" as const } : assignment;
+          });
+          return { ...current, assignments: updated };
+        },
+        { revalidate: true },
+      );
+    } else {
+      await mutate();
+    }
     onChanged?.();
   }
 

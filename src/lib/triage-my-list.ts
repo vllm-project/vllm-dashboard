@@ -1,5 +1,6 @@
 import { formatAge } from "./triage-format";
-import type { TriageQueueItem } from "./triage-types";
+import type { TriageMyPlate, TriageQueueItem } from "./triage-types";
+import type { TriageAction } from "./triage-vocab";
 
 export type PlateEntryLike = Pick<TriageQueueItem, "kind" | "state" | "draft" | "waitingOn" | "reviewDecision" | "mergeReady" | "mergeCheckedAt"> & {
   assignment: { status: string; role?: string; assignedAt?: string; reason?: Record<string, unknown> };
@@ -145,4 +146,35 @@ export function plateStatus(entry: PlateEntryLike, now = Date.now()): PlateStatu
 /** The whole status as one string ("Needs your ack · ack overdue · Backup"), for labels and tests. */
 export function plateStatusLabel(status: PlateStatus): string {
   return [status.text, status.overdue ? "ack overdue" : "", status.backup ? "Backup" : ""].filter(Boolean).join(" · ");
+}
+
+/**
+ * Optimistically reflect a confirmed server action in My list's SWR cache
+ * before background revalidation completes, so Ack flips to Done immediately
+ * and closing actions don't linger on a slow or failed refresh.
+ */
+export function applyOptimisticPlateAction(
+  plate: TriageMyPlate,
+  itemKey: string,
+  action: TriageAction,
+  alsoApplied: readonly string[] = [],
+): TriageMyPlate {
+  const affected = new Set([itemKey, ...alsoApplied]);
+  if (action === "ack") {
+    return {
+      ...plate,
+      open: plate.open.map((entry) =>
+        affected.has(entry.itemKey) && entry.assignment.status === "open"
+          ? { ...entry, assignment: { ...entry.assignment, status: "acked" } }
+          : entry,
+      ),
+    };
+  }
+  if (action === "done" || action === "not_mine" || action === "drop" || action === "slop" || action === "reassign") {
+    return {
+      ...plate,
+      open: plate.open.filter((entry) => !affected.has(entry.itemKey)),
+    };
+  }
+  return plate;
 }

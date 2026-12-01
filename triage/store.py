@@ -907,6 +907,80 @@ class PostgresTriageStore(PostgresAlertStore):
                 (json.dumps(fields), item_key),
             )
 
+    def stale_open_items(
+        self, repo: str, *, checked_before: datetime, limit: int
+    ) -> list[tuple[str, int]]:
+        """Open in-scope items (assigned first, then P0-P2) whose GitHub state
+        hasn't been verified since `checked_before`. Catches issues/PRs whose
+        close or merge event fell outside the incremental cursor or webhook."""
+        with self._connection_factory() as c:
+            rows = c.execute(
+                """
+                SELECT i.item_key, i.number
+                FROM triage_items i
+                LEFT JOIN triage_scores s ON s.item_key = i.item_key
+                WHERE i.repo = %s AND i.in_scope AND i.state = 'open'
+                  AND (
+                    EXISTS (SELECT 1 FROM triage_assignments a
+                            WHERE a.item_key = i.item_key AND a.status IN ('open', 'acked'))
+                    OR s.band IN ('page', 'route', 'watch')
+                  )
+                  AND COALESCE(
+                    NULLIF(i.prepass->>'state_checked_at', '')::timestamptz,
+                    i.gh_updated_at
+                  ) < %s
+                ORDER BY
+                  EXISTS (SELECT 1 FROM triage_assignments a
+                          WHERE a.item_key = i.item_key AND a.status IN ('open', 'acked')) DESC,
+                  COALESCE(
+                    NULLIF(i.prepass->>'state_checked_at', '')::timestamptz,
+                    i.gh_updated_at
+                  ) ASC,
+                  i.item_key ASC
+                LIMIT %s
+                """,
+                (repo, checked_before, limit),
+            ).fetchall()
+        return [(r[0], int(r[1])) for r in rows]
+
+    def mark_item_states(
+        self,
+        updates: list[tuple[str, str, datetime | None]],
+        *,
+        touched: list[str],
+        now: datetime,
+    ) -> int:
+        """Persist newly closed/merged states and stamp `state_checked_at` on
+        items confirmed still open so the sweep rotates through the queue."""
+        if not updates and not touched:
+            return 0
+        stamp = json.dumps({"state_checked_at": now.isoformat()})
+        closed = 0
+        with self._connection_factory() as c:
+            with c.transaction():
+                for item_key, state, closed_at in updates:
+                    if state not in ("closed", "merged"):
+                        continue
+                    closed += int(
+                        c.execute(
+                            """UPDATE triage_items
+                               SET state = %s,
+                                   gh_closed_at = COALESCE(%s, gh_closed_at, %s),
+                                   prepass = prepass || %s::jsonb
+                               WHERE item_key = %s AND state = 'open'""",
+                            (state, closed_at, now, stamp, item_key),
+                        ).rowcount
+                        or 0
+                    )
+                if touched:
+                    c.execute(
+                        """UPDATE triage_items
+                           SET prepass = prepass || %s::jsonb
+                           WHERE item_key = ANY(%s)""",
+                        (stamp, touched),
+                    )
+        return closed
+
     def commit_assignments(
         self, item_key: str, score: int, assignments: list[NewAssignment], *, now: datetime
     ) -> None:
