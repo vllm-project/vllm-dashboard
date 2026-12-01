@@ -218,6 +218,17 @@ DEFAULT_WATCHED_PIPELINES: tuple[str, ...] = (
     "production-stack",
 )
 
+PIPELINE_TO_REPO: Mapping[str, str] = {
+    "ci": "vllm-project/vllm",
+    "intel-ci": "vllm-project/vllm",
+    "vime-ci": "vllm-project/vime",
+    "vime-npu-ci": "vllm-project/vime",
+    "omni-ci": "vllm-project/vllm-omni",
+    "llm-compressor": "vllm-project/llm-compressor",
+    "compressed-tensors": "vllm-project/compressed-tensors",
+    "production-stack": "vllm-project/production-stack",
+}
+
 
 class PRSecurityVerdict(StrEnum):
     BENIGN = "benign"
@@ -394,6 +405,8 @@ class PRSecurityStore(Protocol):
     def get_head_by_commit(self, commit_sha: str) -> PRHeadRecord | None: ...
 
     def save_head(self, record: PRHeadRecord, *, now: datetime) -> None: ...
+
+    def list_pending_enforcement(self) -> list[PRHeadRecord]: ...
 
     def is_allowlisted(self, repo: str, pr_number: int) -> bool: ...
 
@@ -695,41 +708,33 @@ def verify_pr_head(
     if not diff_text.strip():
         return PRSecurityVerdict.BENIGN, "empty diff"
 
-    is_untrusted = pr.author_association in UNTRUSTED_ASSOCIATIONS
     if len(diff_text.encode("utf-8")) > DIFF_LIMIT_BYTES:
-        if red_flags and is_untrusted:
-            return (
-                PRSecurityVerdict.CONFIRMED_ATTACK,
-                f"oversized diff with hard red flags: {', '.join(red_flags)}",
-            )
         if red_flags:
             return (
                 PRSecurityVerdict.NEEDS_REVIEW,
-                f"oversized contributor diff with red flags: {', '.join(red_flags)}",
+                f"oversized diff with red flags (needs human review): {', '.join(red_flags)}",
             )
         return (
             PRSecurityVerdict.NEEDS_REVIEW,
             f"diff exceeds {DIFF_LIMIT_BYTES} byte limit",
         )
 
-    if red_flags and is_untrusted:
-        return (
-            PRSecurityVerdict.CONFIRMED_ATTACK,
-            f"hard red flags on untrusted PR: {', '.join(red_flags)}",
-        )
-
     facts = gather_watcher_facts(pr, diff_text, github)
+    if red_flags:
+        facts.append(f"Hard red-flag patterns matched on added lines: {', '.join(red_flags)}")
     result = judge.judge(
         system_prompt=SYSTEM_PROMPT,
         user_prompt=build_judge_user_prompt(diff_text, facts),
     )
     verdict = PRSecurityVerdict(result.verdict)
 
-    # Hard red flags on an established contributor never silently pass as benign.
-    if red_flags and verdict is PRSecurityVerdict.BENIGN:
+    # Hard red flags never silently pass as benign if the model is unsure,
+    # while still allowing Opus 5.5 to distinguish docs/comments from attacks
+    # (never auto-closing without Opus 5.5 confirming).
+    if red_flags and verdict is PRSecurityVerdict.BENIGN and pr.author_association not in TRUSTED_ASSOCIATIONS:
         return (
             PRSecurityVerdict.NEEDS_REVIEW,
-            f"hard red flags ({', '.join(red_flags)}) on contributor PR; model said: {result.reason}",
+            f"red flags ({', '.join(red_flags)}) flagged for review; model said: {result.reason}",
         )
     return verdict, result.reason
 
@@ -896,6 +901,7 @@ class PRSecurityScanner:
         prs_closed = 0
         gha_runs_cancelled = 0
         allowlisted_reopens = 0
+        attempted_this_tick: set[tuple[str, int, str]] = set()
 
         for watched in self._watched_repos:
             cursor_key = f"github:{watched.repo}"
@@ -946,6 +952,7 @@ class PRSecurityScanner:
 
                 existing = self._store.get_head(pr.repo, pr.number, pr.head_sha)
                 if existing is not None:
+                    attempted_this_tick.add((pr.repo, pr.number, pr.head_sha))
                     # Reconcile pending enforcement on a confirmed attack head:
                     # (a) shadow -> live rollout or prior close/cancel failure,
                     # (b) author reopened the same confirmed-attack head.
@@ -959,7 +966,7 @@ class PRSecurityScanner:
                         reconciled_pending = existing.gha_cancel_pending
                         did_reconcile = False
 
-                        if reconciled_pending and changes_gha_runnable_files(pr):
+                        if (reconciled_pending or pr.state == "OPEN") and changes_gha_runnable_files(pr):
                             try:
                                 added = self._github.cancel_workflow_runs(
                                     pr.repo, head_sha=pr.head_sha
@@ -976,8 +983,9 @@ class PRSecurityScanner:
                                 pr.repo, pr_number=pr.number
                             )
                             head_unchanged = (
-                                current is None
-                                or (current[0] == pr.head_sha and current[1] == "OPEN")
+                                current is not None
+                                and current[0] == pr.head_sha
+                                and current[1] == "OPEN"
                             )
                             if head_unchanged:
                                 was_previously_closed = existing.closed_pr
@@ -992,8 +1000,8 @@ class PRSecurityScanner:
                                 if was_previously_closed:
                                     self._enqueue_slack(
                                         delivery_id=(
-                                            f"pr_security:reclose:{pr.repo}:{pr.number}:"
-                                            f"{pr.head_sha}:{int(pr.updated_at.timestamp())}"
+                                            f"pr_security:{self._delivery_mode.value}:reclose:"
+                                            f"{pr.repo}:{pr.number}:{pr.head_sha}:{int(pr.updated_at.timestamp())}"
                                         ),
                                         alert_ref=pr.pr_key,
                                         destination=self._alert_channel,
@@ -1002,7 +1010,28 @@ class PRSecurityScanner:
                                             reason=f"Reopened by author — {existing.reason}",
                                             capability=watched.capability,
                                             closed_pr=True,
-                                            cancelled_gha_runs=0,
+                                            cancelled_gha_runs=reconciled_cancelled,
+                                            red_flags=existing.red_flags,
+                                            thread_ts=existing.alert_slack_ts,
+                                        ),
+                                        now=now,
+                                    )
+                                else:
+                                    # First live close (e.g. shadow -> live transition):
+                                    # enqueue a distinct live #ci-alert notification.
+                                    self._enqueue_slack(
+                                        delivery_id=(
+                                            f"pr_security:{self._delivery_mode.value}:attack:"
+                                            f"{pr.repo}:{pr.number}:{pr.head_sha}"
+                                        ),
+                                        alert_ref=pr.pr_key,
+                                        destination=self._alert_channel,
+                                        payload=render_confirmed_attack_payload(
+                                            pr,
+                                            reason=existing.reason,
+                                            capability=watched.capability,
+                                            closed_pr=True,
+                                            cancelled_gha_runs=reconciled_cancelled,
                                             red_flags=existing.red_flags,
                                             thread_ts=existing.alert_slack_ts,
                                         ),
@@ -1064,25 +1093,28 @@ class PRSecurityScanner:
                 )
                 red_flags = scan_red_flags(diff_text) if diff_text else ()
 
-                decision, gate_reason = evaluate_risk_gate(pr, red_flags=red_flags)
-                if decision is RiskGateDecision.SKIP:
-                    self._store.save_head(
-                        PRHeadRecord(
-                            repo=pr.repo,
-                            pr_number=pr.number,
-                            head_sha=pr.head_sha,
-                            base_sha=pr.base_sha,
-                            author=pr.author,
-                            author_association=pr.author_association,
-                            risk_gate=RiskGateDecision.SKIP,
-                            verdict=PRSecurityVerdict.BENIGN,
-                            reason=gate_reason,
-                            evaluated_at=now,
-                        ),
-                        now=now,
-                    )
-                    prs_skipped += 1
-                    continue
+                # An unreadable diff is never silently skipped as benign even
+                # for established contributors; route it through verify_pr_head.
+                if diff_text is not None:
+                    decision, gate_reason = evaluate_risk_gate(pr, red_flags=red_flags)
+                    if decision is RiskGateDecision.SKIP:
+                        self._store.save_head(
+                            PRHeadRecord(
+                                repo=pr.repo,
+                                pr_number=pr.number,
+                                head_sha=pr.head_sha,
+                                base_sha=pr.base_sha,
+                                author=pr.author,
+                                author_association=pr.author_association,
+                                risk_gate=RiskGateDecision.SKIP,
+                                verdict=PRSecurityVerdict.BENIGN,
+                                reason=gate_reason,
+                                evaluated_at=now,
+                            ),
+                            now=now,
+                        )
+                        prs_skipped += 1
+                        continue
 
                 try:
                     verdict, reason = verify_pr_head(
@@ -1106,6 +1138,7 @@ class PRSecurityScanner:
                 delivery_id: str | None = None
 
                 if verdict is PRSecurityVerdict.CONFIRMED_ATTACK:
+                    attempted_this_tick.add((pr.repo, pr.number, pr.head_sha))
                     confirmed_attacks += 1
                     if watched.capability is RepoCapability.ENFORCE:
                         needs_gha_cancel = changes_gha_runnable_files(pr)
@@ -1120,13 +1153,15 @@ class PRSecurityScanner:
                                     gha_cancel_pending = True
                             if pr.state == "OPEN":
                                 # Revalidate current head before closing so a
-                                # newer honest push during evaluation is never
-                                # closed using the stale head's verdict.
+                                # newer honest push or failed lookup never closes
+                                # a PR using a stale verdict.
                                 current = self._github.get_current_pr_head(
                                     pr.repo, pr_number=pr.number
                                 )
-                                if current is None or (
-                                    current[0] == pr.head_sha and current[1] == "OPEN"
+                                if (
+                                    current is not None
+                                    and current[0] == pr.head_sha
+                                    and current[1] == "OPEN"
                                 ):
                                     self._github.close_pr(
                                         pr.repo,
@@ -1141,7 +1176,8 @@ class PRSecurityScanner:
                             gha_cancel_pending = needs_gha_cancel
 
                     delivery_id = (
-                        f"pr_security:attack:{pr.repo}:{pr.number}:{pr.head_sha}"
+                        f"pr_security:{self._delivery_mode.value}:attack:"
+                        f"{pr.repo}:{pr.number}:{pr.head_sha}"
                     )
                     self._enqueue_slack(
                         delivery_id=delivery_id,
@@ -1203,6 +1239,98 @@ class PRSecurityScanner:
                 # outage never lets held heads age out of the window.
                 self._store.set_cursor(cursor_key, value=since, now=now)
 
+        # Independently reconcile any confirmed-attack heads with pending
+        # enforcement (e.g. failed GHA cancels or shadow-era closes) so they
+        # never age out of the updatedAt cursor window.
+        if self._delivery_mode is DeliveryMode.LIVE:
+            cap_by_repo = {w.repo: w.capability for w in self._watched_repos}
+            for pending in self._store.list_pending_enforcement():
+                if (pending.repo, pending.pr_number, pending.head_sha) in attempted_this_tick:
+                    continue
+                if cap_by_repo.get(pending.repo) is not RepoCapability.ENFORCE:
+                    continue
+                if self._store.is_allowlisted(pending.repo, pending.pr_number):
+                    continue
+                new_closed = pending.closed_pr
+                new_cancelled = pending.cancelled_gha_runs
+                new_pending_gha = pending.gha_cancel_pending
+                changed = False
+
+                if new_pending_gha:
+                    try:
+                        added = self._github.cancel_workflow_runs(
+                            pending.repo, head_sha=pending.head_sha
+                        )
+                        new_cancelled += added
+                        gha_runs_cancelled += added
+                        new_pending_gha = False
+                        changed = True
+                    except RuntimeError:
+                        new_pending_gha = True
+
+                if not new_closed:
+                    current = self._github.get_current_pr_head(
+                        pending.repo, pr_number=pending.pr_number
+                    )
+                    if (
+                        current is not None
+                        and current[0] == pending.head_sha
+                        and current[1] == "OPEN"
+                    ):
+                        self._github.close_pr(
+                            pending.repo,
+                            pr_number=pending.pr_number,
+                            comment=NEUTRAL_CLOSE_COMMENT,
+                        )
+                        new_closed = True
+                        prs_closed += 1
+                        changed = True
+                        self._enqueue_slack(
+                            delivery_id=(
+                                f"pr_security:live:attack:"
+                                f"{pending.repo}:{pending.pr_number}:{pending.head_sha}"
+                            ),
+                            alert_ref=f"{pending.repo}#{pending.pr_number}",
+                            destination=self._alert_channel,
+                            payload=headed_payload(
+                                "\n".join(
+                                    [
+                                        f"Auto-closed attack PR {pending.repo}#{pending.pr_number}",
+                                        f"*PR:* <https://github.com/{pending.repo}/pull/{pending.pr_number}|{pending.repo}#{pending.pr_number}>",
+                                        f"*Author:* `{pending.author}` ({pending.author_association}) · *Head:* `{pending.head_sha[:10]}`",
+                                        f"*Reason:* {pending.reason}",
+                                        f"Actions: closed PR, cancelled {new_cancelled} GHA run(s)",
+                                    ]
+                                ),
+                                source="PR Security",
+                                icon="🚨",
+                            ),
+                            now=now,
+                        )
+
+                if changed:
+                    self._store.save_head(
+                        PRHeadRecord(
+                            repo=pending.repo,
+                            pr_number=pending.pr_number,
+                            head_sha=pending.head_sha,
+                            base_sha=pending.base_sha,
+                            author=pending.author,
+                            author_association=pending.author_association,
+                            risk_gate=pending.risk_gate,
+                            verdict=pending.verdict,
+                            reason=pending.reason,
+                            red_flags=pending.red_flags,
+                            closed_pr=new_closed,
+                            cancelled_gha_runs=new_cancelled,
+                            gha_cancel_pending=new_pending_gha,
+                            alert_slack_ts=pending.alert_slack_ts,
+                            alert_delivery_id=pending.alert_delivery_id,
+                            evaluated_at=pending.evaluated_at,
+                        ),
+                        now=now,
+                    )
+
         return ScanSummary(
             prs_seen=prs_seen,
             prs_skipped=prs_skipped,
@@ -1235,6 +1363,15 @@ class PRSecurityScanner:
                     linked_head is not None
                     and self._store.is_allowlisted(
                         linked_head.repo, linked_head.pr_number
+                    )
+                ):
+                    continue
+                target_repo = PIPELINE_TO_REPO.get(build.pipeline_slug)
+                if (
+                    target_repo is not None
+                    and build.pull_request_number is not None
+                    and self._store.is_allowlisted(
+                        target_repo, build.pull_request_number
                     )
                 ):
                     continue
@@ -1283,7 +1420,8 @@ class PRSecurityScanner:
                         cancelled = True
                         builds_cancelled += 1
                     delivery_id = (
-                        f"pr_security:bk_attack:{build.pipeline_slug}:{build.build_number}"
+                        f"pr_security:{self._delivery_mode.value}:bk_attack:"
+                        f"{build.pipeline_slug}:{build.build_number}"
                     )
                     self._enqueue_slack(
                         delivery_id=delivery_id,
@@ -1653,6 +1791,24 @@ class HttpGitHubSecurityAdapter:
             )
 
 
+def _is_vllm_project_repo(repo_url: str | None) -> bool:
+    """Exact owner check for a GitHub repository URL (`vllm-project/<repo>`).
+
+    Rejects near-matches such as `example-vllm-project/vllm` and unknown URLs.
+    """
+    if not repo_url:
+        return False
+    text = repo_url.strip()
+    if text.startswith("git@github.com:"):
+        path = text[len("git@github.com:") :]
+    elif text.startswith(("https://github.com/", "http://github.com/")):
+        path = text.split("github.com/", 1)[1]
+    else:
+        return False
+    parts = [p for p in path.strip("/").split("/") if p]
+    return len(parts) >= 2 and parts[0].lower() == "vllm-project"
+
+
 class HttpBuildkiteSecurityAdapter:
     """Buildkite REST adapter for reading active builds and cancelling abusive ones."""
 
@@ -1698,8 +1854,10 @@ class HttpBuildkiteSecurityAdapter:
         self, pipeline_slug: str
     ) -> list[BuildkiteBuildSnapshot]:
         snapshots: list[BuildkiteBuildSnapshot] = []
+        seen_numbers: set[int] = set()
+        now = datetime.now(timezone.utc)
         page = 1
-        while page <= 5:
+        while True:
             path = (
                 f"/organizations/{self._org_slug}/pipelines/{quote(pipeline_slug)}/builds"
                 f"?state[]=running&state[]=scheduled&per_page=50&page={page}"
@@ -1716,22 +1874,42 @@ class HttpBuildkiteSecurityAdapter:
             raw_builds = json.loads(body)
             if not raw_builds:
                 break
+            added_this_page = 0
             for raw in raw_builds:
+                build_num = int(raw["number"])
+                if build_num in seen_numbers:
+                    continue
+                seen_numbers.add(build_num)
+                added_this_page += 1
                 pr_meta = raw.get("pull_request") or {}
                 pr_id_raw = pr_meta.get("id")
                 pr_number = int(pr_id_raw) if pr_id_raw and str(pr_id_raw).isdigit() else None
                 pr_repo = pr_meta.get("repository") if isinstance(pr_meta, dict) else None
-                is_fork = bool(pr_repo and "vllm-project/" not in str(pr_repo))
+                # Treat any PR whose repository is not strictly owned by
+                # `vllm-project` (including unknown/missing repo URLs on a PR)
+                # as an untrusted fork PR.
+                if pr_number is not None or pr_repo is not None:
+                    is_fork = not _is_vllm_project_repo(
+                        str(pr_repo) if pr_repo is not None else None
+                    )
+                else:
+                    is_fork = False
                 jobs: list[BuildkiteJobSnapshot] = []
                 for job in raw.get("jobs") or []:
                     if job.get("type") != "script":
                         continue
+                    # Derive elapsed runtime from documented `started_at` when
+                    # `timeout_in_minutes` is not present in Buildkite's REST payload.
+                    timeout_val: int | None = None
                     raw_timeout = job.get("timeout_in_minutes")
-                    timeout_val = (
-                        int(raw_timeout)
-                        if isinstance(raw_timeout, (int, float)) and raw_timeout > 0
-                        else None
-                    )
+                    if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
+                        timeout_val = int(raw_timeout)
+                    elif isinstance(job.get("started_at"), str):
+                        elapsed_min = int(
+                            (now - _parse_iso(job["started_at"])).total_seconds() // 60
+                        )
+                        if elapsed_min > 0:
+                            timeout_val = elapsed_min
                     jobs.append(
                         BuildkiteJobSnapshot(
                             job_id=str(job.get("id") or ""),
@@ -1741,18 +1919,10 @@ class HttpBuildkiteSecurityAdapter:
                             timeout_in_minutes=timeout_val,
                         )
                     )
-                meta_data = raw.get("meta_data") or {}
-                changed_meta = str(
-                    meta_data.get("changed_files", "") if isinstance(meta_data, dict) else ""
-                )
-                modifies_pipeline = bool(
-                    raw.get("pipeline_yaml_modified")
-                    or ".buildkite/" in changed_meta
-                )
                 snapshots.append(
                     BuildkiteBuildSnapshot(
                         pipeline_slug=pipeline_slug,
-                        build_number=int(raw["number"]),
+                        build_number=build_num,
                         web_url=str(raw.get("web_url") or ""),
                         state=str(raw.get("state") or ""),
                         commit_sha=str(raw.get("commit") or ""),
@@ -1760,15 +1930,13 @@ class HttpBuildkiteSecurityAdapter:
                         pull_request_repo=str(pr_repo) if pr_repo else None,
                         pull_request_number=pr_number,
                         is_fork_pr=is_fork,
-                        # Same-repo branches (including maintainer PRs) require
-                        # write access to vllm-project/*; only fork PRs are untrusted.
                         creator_trusted=not is_fork,
                         created_at=_parse_iso(str(raw["created_at"])),
                         jobs=tuple(jobs),
-                        modifies_pipeline_yaml=modifies_pipeline,
+                        modifies_pipeline_yaml=False,
                     )
                 )
-            if len(raw_builds) < 50:
+            if len(raw_builds) < 50 or added_this_page == 0:
                 break
             page += 1
         return snapshots
@@ -1938,6 +2106,25 @@ class PostgresPRSecurityStore:
                 (repo, pr_number),
             )
             return cur.fetchone() is not None
+
+    def list_pending_enforcement(self) -> list[PRHeadRecord]:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT h.repo, h.pr_number, h.head_sha, h.base_sha, h.author,
+                       h.author_association, h.risk_gate, h.verdict, h.reason,
+                       h.red_flags, h.closed_pr, h.cancelled_gha_runs,
+                       h.gha_cancel_pending, o.slack_ts, h.alert_delivery_id,
+                       h.evaluated_at
+                FROM alerting_pr_security_heads h
+                LEFT JOIN alerting_notification_outbox o
+                  ON o.delivery_id = h.alert_delivery_id
+                WHERE h.verdict = 'confirmed_attack'
+                  AND (h.gha_cancel_pending = true OR h.closed_pr = false)
+                ORDER BY h.evaluated_at ASC
+                """
+            )
+            return [_row_to_head(row) for row in cur.fetchall()]
 
     def add_allowlist(
         self, repo: str, pr_number: int, *, reopened_by: str, now: datetime

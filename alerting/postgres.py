@@ -3056,7 +3056,11 @@ def build_pr_security_runtime(
         can_cancel_buildkite=bool(buildkite_write_token),
     )
     def _handle_pr_security(command: ScheduledCommand) -> None:
-        scanner.handle_command(command)
+        summary = scanner.handle_command(command)
+        if summary.prs_held_on_outage > 0:
+            raise RuntimeError(
+                f"Anthropic API outage held {summary.prs_held_on_outage} PR head(s) for retry"
+            )
 
     return AlertingRuntime(
         executions=alert_store,
