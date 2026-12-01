@@ -214,6 +214,7 @@ def _set_analysis_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BUILDKITE_TOKEN", "bk-token")
     monkeypatch.setenv("GITHUB_TOKEN", "gh-token")
     monkeypatch.setenv("KIMI_API_KEY", "kimi-key")
+    monkeypatch.setenv("KIMI_BASE_URL", "https://shared.kimi.example/v1")
     monkeypatch.setenv("ALERTING_CHECKPOINT_BUCKET", "checkpoint-bucket")
 
 
@@ -251,8 +252,12 @@ def test_main_ci_analysis_defaults_to_high_effort_and_ten_minute_timeout(
         "KIMI_MAIN_CI_REASONING_EFFORT",
         "KIMI_MAIN_CI_TIMEOUT_SECONDS",
         "KIMI_TIMEOUT_SECONDS",
+        "KIMI_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("KIMI_FULL_CI_API_KEY", "full-ci-kimi-key")
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://full-ci.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "moonshotai/Kimi-K3.1")
     # The shared worker env must not leak into the Main CI analyzer.
     monkeypatch.setenv("KIMI_REASONING_EFFORT", "high")
     captured = _capture_main_ci_analysis_kwargs(monkeypatch)
@@ -261,6 +266,9 @@ def test_main_ci_analysis_defaults_to_high_effort_and_ten_minute_timeout(
 
     assert captured["kimi_reasoning_effort"] == "high"
     assert captured["kimi_timeout_seconds"] == 600
+    assert captured["kimi_api_key"] == "kimi-key"
+    assert captured["kimi_base_url"] == "https://shared.kimi.example/v1"
+    assert captured["kimi_model"] == "moonshotai/Kimi-K3"
 
 
 def test_main_ci_analysis_honors_dedicated_env_overrides(
@@ -277,10 +285,31 @@ def test_main_ci_analysis_honors_dedicated_env_overrides(
     assert captured["kimi_timeout_seconds"] == 300
 
 
-def test_full_ci_analysis_still_uses_shared_kimi_env(
+@pytest.mark.parametrize(
+    "missing_name",
+    ["KIMI_FULL_CI_API_KEY", "KIMI_FULL_CI_BASE_URL", "KIMI_FULL_CI_MODEL"],
+)
+def test_full_ci_analysis_requires_its_dedicated_connection(
+    monkeypatch: pytest.MonkeyPatch, missing_name: str
+) -> None:
+    _set_analysis_environment(monkeypatch)
+    monkeypatch.setenv("KIMI_FULL_CI_API_KEY", "full-ci-kimi-key")
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://full-ci.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "moonshotai/Kimi-K3.1")
+    monkeypatch.delenv(missing_name)
+
+    with pytest.raises(RuntimeError, match=missing_name):
+        worker._runtime("full-ci-analyze", worker.SystemClock(), DeliveryMode.SHADOW)
+
+
+def test_full_ci_analysis_uses_dedicated_connection_and_shared_budget_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _set_analysis_environment(monkeypatch)
+    monkeypatch.setenv("KIMI_FULL_CI_API_KEY", "full-ci-kimi-key")
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://full-ci.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "moonshotai/Kimi-K3.1")
+    monkeypatch.setenv("KIMI_MODEL", "moonshotai/Kimi-K3")
     monkeypatch.delenv("KIMI_REASONING_EFFORT", raising=False)
     monkeypatch.delenv("KIMI_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("KIMI_MAX_TURNS", raising=False)
@@ -291,10 +320,15 @@ def test_full_ci_analysis_still_uses_shared_kimi_env(
 
     worker._runtime("full-ci-analyze", worker.SystemClock(), DeliveryMode.SHADOW)
 
+    assert captured["kimi_api_key"] == "full-ci-kimi-key"
+    assert captured["kimi_base_url"] == "https://full-ci.kimi.example/v1"
+    assert captured["kimi_model"] == "moonshotai/Kimi-K3.1"
     assert captured["kimi_reasoning_effort"] == "low"
     assert captured["kimi_timeout_seconds"] == 3600
     assert captured["kimi_max_turns"] == 200
 
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://override.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "full-ci-model")
     monkeypatch.setenv("KIMI_REASONING_EFFORT", "high")
     monkeypatch.setenv("KIMI_TIMEOUT_SECONDS", "900")
     monkeypatch.setenv("KIMI_MAX_TURNS", "500")
@@ -302,6 +336,8 @@ def test_full_ci_analysis_still_uses_shared_kimi_env(
 
     worker._runtime("full-ci-analyze", worker.SystemClock(), DeliveryMode.SHADOW)
 
+    assert captured["kimi_base_url"] == "https://override.kimi.example/v1"
+    assert captured["kimi_model"] == "full-ci-model"
     assert captured["kimi_reasoning_effort"] == "high"
     assert captured["kimi_timeout_seconds"] == 900
     assert captured["kimi_max_turns"] == 500
