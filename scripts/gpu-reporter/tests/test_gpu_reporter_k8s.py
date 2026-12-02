@@ -874,6 +874,12 @@ def test_parse_fabric_output(reporter_k8s):
     assert parse(fabric_output(4660 + 3601, healthy, four_events)) == (
         True, None)
 
+    # Large flood (10,000 lines) must parse in linear time, not O(N^2).
+    flood = "\n".join(fm_line(1000.0 + i * 0.01) for i in range(10000))
+    started = time.monotonic()
+    assert parse(fabric_output(1200, healthy, flood))[0] is False
+    assert time.monotonic() - started < 0.5
+
     # FABRIC_SCRIPT must keep all matching lines, not just tail -n 1.
     assert "tail -n 1" not in reporter_k8s.FABRIC_SCRIPT
 
