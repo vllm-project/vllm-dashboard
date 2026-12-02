@@ -1125,7 +1125,7 @@ def test_live_quarantine_runs_the_whole_sequence_on_actuator_reports() -> None:
     assert episode.details["evidence"] == {"xid": 79, "gpu": 3}
     assert "commanded_at" in episode.details
     assert slack.deliveries[-1].payload["text"].endswith(
-        "will be quarantined once its running jobs finish: "
+        "will be quarantined once its running jobs finish\n"
         "Xid 79: GPU fell off the bus"
     )
 
@@ -1174,7 +1174,7 @@ def test_live_quarantine_runs_the_whole_sequence_on_actuator_reports() -> None:
     assert closed.status == "resolved"
     assert closed.details["stage"] == "resolved"
     assert slack.deliveries[-1].payload["text"].endswith(
-        "is back in service (resolved by oncall); "
+        "is back in service (resolved by oncall)\n"
         "a pre-existing cordon was left in place"
     )
     assert len(slack.deliveries) == 3
@@ -1187,18 +1187,24 @@ def test_dry_run_quarantine_posts_would_and_expires_silently() -> None:
     scan_and_post(runtime, clock)
     assert store.open_episodes()[0].details["stage"] == "would"
     assert slack.deliveries[-1].payload["text"].endswith(
-        "would quarantine `gpu-node-7`: Xid 79: GPU fell off the bus"
+        "would quarantine `gpu-node-7`\nXid 79: GPU fell off the bus"
     )
     assert slack.deliveries[-1].payload["blocks"] == [
         {
             "type": "header",
             "text": {
                 "type": "plain_text",
-                "text": "🚧 QUARANTINE · would quarantine gpu-node-7:"
-                " Xid 79: GPU fell off the bus",
+                "text": "🚧 QUARANTINE · would quarantine gpu-node-7",
                 "emoji": True,
             },
-        }
+        },
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": "Xid 79: GPU fell off the bus",
+            },
+        },
     ]
 
     # One missed scan, then the decision is back: the count starts over.
@@ -1374,7 +1380,7 @@ def test_a_failed_return_check_sends_a_resolve_back_to_quarantined() -> None:
 
     assert fail_check() == (
         ":x: *Quarantine* — `gpu-node-7` failed its return check and stays "
-        "quarantined: | Memory | Fail - GPU 3 |\n"
+        "quarantined\n| Memory | Fail - GPU 3 |\n"
         "<https://app.notion.com/p/40f008ab1f5b81a690a9c8f768c6e4e2|Runbook>"
     )
     [episode] = store.open_episodes()
@@ -1434,8 +1440,8 @@ def test_a_resolve_waiting_on_ci_jobs_names_them_once_after_an_hour(
     waiting()  # an hour since the resolve
     assert len(slack.deliveries) == 3
     assert slack.deliveries[-1].payload["text"] == (
-        ":hourglass: *Quarantine* — `gpu-node-7` has waited 60 min for CI jobs "
-        "still on it to finish before its return check, so it stays out: "
+        ":hourglass: *Quarantine* — `gpu-node-7` stays out (waiting 60 min "
+        "for CI jobs)\nCI jobs are still running before its return check: "
         f"{note}"
     )
     for _ in range(3):
@@ -1587,7 +1593,7 @@ def test_a_resolve_waits_for_a_clean_reading_before_the_host_returns() -> None:
     assert details["verify_check"] == "reading"
     assert slack.deliveries[-1].payload["text"].startswith(
         ":x: *Quarantine* — `gpu-node-7` still reports a fault after its resolve "
-        "and stays quarantined: the driver asks for recovery (Reset)"
+        "and stays quarantined\nthe driver asks for recovery (Reset)"
     )
     assert slack.deliveries[-1].delivery_id.endswith(
         f":quarantined:verify_failed:{clock.now().isoformat()}"
@@ -1639,8 +1645,8 @@ def test_a_resolve_with_no_fresh_reading_posts_once() -> None:
     assert len(slack.deliveries) == 1
     scan_and_post(runtime, clock)
     assert slack.deliveries[-1].payload["text"] == (
-        ":warning: *Quarantine* — `gpu-node-7` has had no fresh reading for "
-        "10 min since it was resolved, so it stays out. Check its reporter."
+        ":warning: *Quarantine* — `gpu-node-7` stays out (no fresh reading for "
+        "10 min)\nNo fresh reading since it was resolved. Check its reporter."
     )
     for _ in range(3):
         scan_and_post(runtime, clock)
@@ -1775,7 +1781,7 @@ def test_a_trigger_rule_opens_a_dry_run_quarantine_with_its_pool() -> None:
     # The pool's only known host: a hardware fault would page a person.
     text = slack.deliveries[-1].payload["text"]
     assert text.endswith(
-        "would quarantine `dgxb200-test`: Xid 79 on GPU unknown "
+        "would quarantine `dgxb200-test`\nXid 79 on GPU unknown "
         "(last serving host: would page a person)"
     )
 
@@ -1819,3 +1825,91 @@ def test_a_host_fault_reading_opens_a_dry_run_quarantine_on_its_second_check() -
         "the GPU query hung on 2 consecutive checks "
         "(would be held: last serving host in its pool)"
     )
+
+
+def test_quarantine_alerts_fit_slack_header_without_truncation() -> None:
+    from alerting.infra import _render_actuator_stuck, _render_detector_suspect
+    from alerting.slack import HEADER_LIMIT, headed_payload
+
+    long_reason = (
+        "the GPU fabric is unhealthy (the driver logged "
+        "NV_ERR_FABRIC_MANAGER_NOT_PRESENT 4 min ago) on 2 consecutive checks"
+    )
+    long_note = (
+        "waiting for 2 CI job(s) to finish: "
+        "https://buildkite.com/vllm/ci/builds/107412#01a23715-f441-47ac-b28d"
+    )
+    host = "gpu-host-pool-2-r1"
+
+    def make_ep(details: dict[str, Any], key: str = host) -> InfraAlertEpisode:
+        return InfraAlertEpisode(
+            alert_type="quarantine",
+            subject_key=key,
+            opened_at=START,
+            details=details,
+        )
+
+    messages = [
+        _render_quarantine(make_ep({"stage": "would", "reason": long_reason})),
+        _render_quarantine(
+            make_ep({"stage": "held", "held_reason": "pool_cap", "reason": long_reason})
+        ),
+        _render_quarantine(make_ep({"stage": "quarantining", "reason": long_reason})),
+        _render_quarantine(
+            make_ep(
+                {
+                    "stage": "quarantined",
+                    "verify_check": "reading",
+                    "verify_note": long_reason,
+                }
+            )
+        ),
+        _render_quarantine(
+            make_ep(
+                {
+                    "stage": "quarantined",
+                    "verify_failed_at": START.isoformat(),
+                    "verify_note": long_note,
+                }
+            )
+        ),
+        _render_quarantine(make_ep({"stage": "quarantined"})),
+        _render_quarantine(
+            make_ep(
+                {
+                    "stage": "resolved",
+                    "resolved_by": "oncall",
+                    "actuator_observed": {"note": long_note},
+                }
+            )
+        ),
+        _render_actuator_stuck(make_ep({"stage": "quarantining"})),
+        _render_actuator_stuck(make_ep({"stage": "resolving"})),
+        _render_actuator_stuck(make_ep({"stage": "resolve_requested"})),
+        _render_actuator_stuck(
+            make_ep(
+                {
+                    "stage": "resolving",
+                    "waiting_on_ci": True,
+                    "actuator_observed": {"note": long_note},
+                }
+            )
+        ),
+        _render_detector_suspect(
+            [
+                make_ep({"breaker_count": 4}, key=f"gpu-host-pool-{n}-r1")
+                for n in range(1, 5)
+            ]
+        ),
+    ]
+
+    for text in messages:
+        payload = headed_payload(text, source="QUARANTINE", icon="🚧")
+        header = payload["blocks"][0]["text"]["text"]
+        assert len(header) <= HEADER_LIMIT, header
+        assert not header.endswith("…"), header
+        # The first line must not be duplicated into the body section.
+        sections = [b["text"]["text"] for b in payload["blocks"][1:]]
+        assert sections, text
+        first_line = text.partition("\n")[0]
+        assert not sections[0].startswith(first_line), (header, sections[0])

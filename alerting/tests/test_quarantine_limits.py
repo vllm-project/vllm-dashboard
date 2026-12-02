@@ -102,7 +102,7 @@ def test_a_pool_keeps_at_most_a_quarter_out() -> None:
     }
     assert texts(result)[-1] == (
         ":double_vertical_bar: *Quarantine held* (pool cap) — `host-3` keeps "
-        "serving and is quarantined once a slot frees if this still holds: "
+        "serving\nWill be quarantined once a slot frees if this still holds: "
         "the GPU query hung on 2 consecutive checks"
     )
 
@@ -404,7 +404,7 @@ def test_the_breaker_holds_every_new_quarantine_and_posts_once() -> None:
         ":warning: *Quarantine detector suspect* — 4 new quarantines within an hour"
     )
     assert post.endswith(
-        "(limit 3), so none from this scan were applied. "
+        "(limit 3)\nNone from this scan were applied. "
         "Held: `host-1`, `host-2`, `host-3`, `host-4`"
         "\nThey stay held while their decisions stand: a person needs to check "
         "the detector, or what these hosts share."
@@ -457,7 +457,7 @@ def test_the_breaker_window_runs_from_the_command_and_includes_the_hour() -> Non
     # The rest are the out hosts' own actuator notices.
     assert texts(result)[0] == (
         ":warning: *Quarantine detector suspect* — 4 new quarantines within an "
-        "hour (limit 3), so none from this scan were applied. Held: `host-1`"
+        "hour (limit 3)\nNone from this scan were applied. Held: `host-1`"
         "\nThey stay held while their decisions stand: a person needs to check "
         "the detector, or what these hosts share."
     )
@@ -475,7 +475,7 @@ def test_a_held_quarantine_goes_ahead_once_a_slot_frees() -> None:
     assert change.patch["stage"] == "quarantining"
     assert texts(freed) == [
         ":construction: *Quarantine* — `host-2` will be quarantined once its "
-        "running jobs finish: the GPU query hung on 2 consecutive checks"
+        "running jobs finish\nthe GPU query hung on 2 consecutive checks"
     ]
 
 
@@ -519,7 +519,7 @@ def test_dry_run_posts_what_the_limits_would_do() -> None:
     [would] = result.opened
     assert would.details["stage"] == "would"
     assert texts(result) == [
-        ":eyes: *Quarantine (dry run)* — would quarantine `host-2`: the GPU query "
+        ":eyes: *Quarantine (dry run)* — would quarantine `host-2`\nthe GPU query "
         "hung on 2 consecutive checks (would be held: pool cap)"
     ]
 
@@ -617,7 +617,7 @@ def test_a_repeat_says_so_while_held_and_in_dry_run() -> None:
     assert texts(held)[0].endswith(REPEAT_NOTE)
     dry = again(resolve_plan, NOW, live=False)
     assert texts(dry) == [
-        ":eyes: *Quarantine (dry run)* — would quarantine `host-1`: the GPU query "
+        ":eyes: *Quarantine (dry run)* — would quarantine `host-1`\nthe GPU query "
         "hung on 2 consecutive checks (again within 7 days of a resolve: would "
         "page a person)"
     ]
