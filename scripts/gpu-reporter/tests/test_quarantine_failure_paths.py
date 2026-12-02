@@ -403,9 +403,10 @@ def test_a_pause_that_fails_partway_posts_nothing_and_finishes_next_run(pause_ru
     bk = h200.FakeBuildkite([h200.agent(1), h200.agent(2), h200.agent(3)])
     dash = h200.FakeDashboard([h200.want(HOST, "quarantining")])
     assert pause_run(failing_on(bk, "pause", f"{HOST}-2"), dash) == 1
-    # Not counted out: the dashboard never hears of a partly paused host.
+    # Not counted out: the dashboard never hears of a partly paused host,
+    # while remaining agents on the host are still paused.
     assert dash.posts == []
-    assert [a["paused"] for a in bk.agents.values()] == [True, False, False]
+    assert [a["paused"] for a in bk.agents.values()] == [True, False, True]
     assert pause_run(bk, dash) == 0
     assert all(a["paused"] for a in bk.agents.values())
     assert [b["state"] for _, b in dash.posts] == ["drained"]

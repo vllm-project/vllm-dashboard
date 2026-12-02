@@ -125,6 +125,12 @@ def diag(index=None):
     """
     access = (["--cap-add", "SYS_ADMIN"] if index is None else ["--privileged"])
     target = "" if index is None else f" -i {index}"
+    # Clear any leftover container from an earlier killed run so --name
+    # never fails with a name conflict.
+    try:
+        run_cmd(["docker", "rm", "-f", CONTAINER], COMMAND_TIMEOUT)
+    except Exception as e:
+        print(f"WARNING: pre-run removal of {CONTAINER} failed: {e}", file=sys.stderr)
     try:
         code, out = run_cmd(
             ["docker", "run", "--rm", "--name", CONTAINER, "--network", "none",
@@ -155,8 +161,11 @@ def mig_layout():
 
 
 def clear_mig(index):
-    must(["nvidia-smi", "mig", "-dci", "-i", index])
-    must(["nvidia-smi", "mig", "-dgi", "-i", index])
+    for flag in ("-dci", "-dgi"):
+        cmd = ["nvidia-smi", "mig", flag, "-i", index]
+        code, out = run_cmd(cmd, COMMAND_TIMEOUT)
+        if code != 0 and "no compute instances found" not in out.lower() and "no gpu instances found" not in out.lower():
+            raise CheckFailed(f"{' '.join(cmd[:3])} failed: {tail(out)}")
 
 
 def check_mig(indexes):
@@ -179,8 +188,10 @@ def check_mig(indexes):
     for index in indexes:
         try:
             clear_mig(index)
-            must(["nvidia-smi", "mig", "-cgi", ",".join(before[int(index)]),
-                  "-C", "-i", index])
+            profiles = before.get(int(index)) or []
+            if profiles:
+                must(["nvidia-smi", "mig", "-cgi", ",".join(profiles),
+                      "-C", "-i", index])
         except Exception as e:
             not_restored.append(f"GPU {index}: {e}")
     if not_restored:
@@ -256,9 +267,12 @@ class Reporter:
                       "/applied", {"alertId": self.alert_id, "state": state,
                                    "observed": observed})
             print(f"posted {state} for {HOST}")
+            self.ok = True
+            return True
         except Exception as e:
             print(f"ERROR: POST applied failed: {e}", file=sys.stderr)
             self.ok = False
+            return False
 
     def beat(self):
         while not self.stop.wait(HEARTBEAT_SECONDS):

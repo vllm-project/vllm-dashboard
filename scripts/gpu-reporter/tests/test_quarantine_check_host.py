@@ -141,6 +141,7 @@ def test_a_host_without_mig_runs_one_diag_on_all_gpus(run):
     docker = [c for c in host.calls if c[0] == "docker"]
     # The image's entrypoint is nv-hostengine, so bash is set explicitly.
     assert docker == [
+        ["docker", "rm", "-f", "vllm-quarantine-check"],
         ["docker", "run", "--rm", "--name", "vllm-quarantine-check",
          "--network", "none", "--gpus", "all", "--cap-add", "SYS_ADMIN",
          "--entrypoint", "bash", IMAGE, "-c",
@@ -285,7 +286,7 @@ def test_a_host_without_mig_runs_exactly_these_commands(run):
         ["nvidia-smi", "--query-gpu=index,uuid,mig.mode.current",
          "--format=csv,noheader"],
     ]
-    assert host.timeouts == [120, 120, 120, 1800, 120]
+    assert host.timeouts == [120, 120, 120, 120, 1800, 120]
     assert dash.posts[0] == {"alertId": 7, "state": "verifying",
                              "observed": {"phase": "Started"}}
 
@@ -633,3 +634,39 @@ def test_a_result_that_still_cant_be_sent_fails_the_run(run):
             raise urllib.error.URLError("connection refused")
         return {"nodes": [want(actuator_state="verifying")]}
     assert run(host, posts_fail) == 1
+
+
+def test_clear_mig_tolerates_already_empty_gpu_during_restore(run):
+    host, dash = FakeHost(gpus=1), FakeDashboard([want()])
+    real = host.__call__
+    dci_calls = 0
+
+    def empty_on_restore(cmd, timeout):
+        nonlocal dci_calls
+        if cmd[:3] == ["nvidia-smi", "mig", "-dci"]:
+            dci_calls += 1
+            if dci_calls == 2:
+                return 1, "No compute instances found."
+        return real(cmd, timeout)
+
+    assert run(empty_on_restore, dash) == 0
+    assert states(dash) == ["verifying", "verified"]
+    assert host.layout == {0: ["1g.35gb"] * 4}
+
+
+def test_transient_heartbeat_error_does_not_fail_successful_final_post(monkeypatch):
+    mod = load_module("check_hb_ok", "quarantine-check-host.py")
+    calls = []
+
+    def fake_http(method, path, body=None):
+        calls.append(body["state"])
+        if len(calls) == 1:
+            raise urllib.error.URLError("transient 502")
+        return {"ok": True}
+
+    monkeypatch.setattr(mod, "http_json", fake_http)
+    rep = mod.Reporter(7)
+    assert rep.post("verifying", {"phase": "Running"}) is False
+    assert rep.ok is False
+    assert rep.post("verified", {}) is True
+    assert rep.ok is True
