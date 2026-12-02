@@ -105,13 +105,24 @@ def short(hostname):
     return (hostname or "").strip().lower().split(".", 1)[0]
 
 
+MAX_AGENT_PAGES = 20
+
+
 def host_agents(host):
     """Connected agents on exactly this host (the API matches loosely)."""
-    agents = buildkite("GET", f"/v2/organizations/{ORG}/agents?hostname="
-                       f"{urllib.parse.quote(host)}&per_page=100")
-    return [a for a in agents
-            if short(a.get("hostname")) == host
-            and a.get("connection_state") == "connected"]
+    matched = []
+    for page in range(1, MAX_AGENT_PAGES + 1):
+        batch = buildkite(
+            "GET",
+            f"/v2/organizations/{ORG}/agents?hostname="
+            f"{urllib.parse.quote(host)}&per_page=100&page={page}",
+        )
+        for a in batch:
+            if short(a.get("hostname")) == host and a.get("connection_state") == "connected":
+                matched.append(a)
+        if len(batch) < 100:
+            break
+    return matched
 
 
 def ours(agent):
@@ -120,9 +131,16 @@ def ours(agent):
 
 
 def pause_left(agent):
-    at = datetime.datetime.strptime(agent["paused_at"][:19], "%Y-%m-%dT%H:%M:%S")
+    timeout_minutes = agent.get("paused_timeout_in_minutes")
+    if timeout_minutes is None:
+        # Indefinite pause: never needs renewal.
+        return None
+    paused_at = agent.get("paused_at")
+    if not paused_at:
+        return datetime.timedelta(0)
+    at = datetime.datetime.strptime(paused_at[:19], "%Y-%m-%dT%H:%M:%S")
     end = at.replace(tzinfo=datetime.timezone.utc) + datetime.timedelta(
-        minutes=agent.get("paused_timeout_in_minutes") or 0)
+        minutes=timeout_minutes)
     return end - now()
 
 
@@ -151,10 +169,19 @@ class Pauser:
     def renew(self, agents, want):
         """Renews our pauses in their last hour. Buildkite refuses to pause
         a paused agent, so this resumes and pauses again at once."""
+        ok = True
         for a in agents:
-            if ours(a) and pause_left(a) < RENEW_BEFORE:
-                self.agent_call(a, "resume", {})
-                self.pause(a, want)
+            if not ours(a):
+                continue
+            left = pause_left(a)
+            if left is not None and left < RENEW_BEFORE:
+                try:
+                    self.agent_call(a, "resume", {})
+                    self.pause(a, want)
+                except Exception as e:
+                    self.fail(f"renewing {a.get('name', a.get('id'))} failed: {e}")
+                    ok = False
+        return ok
 
     def post(self, host, alert_id, state, observed):
         body = {"alertId": alert_id, "state": state, "observed": observed}
@@ -170,9 +197,16 @@ class Pauser:
 
     def take_out(self, host, want, agents):
         fresh = [a for a in agents if not a.get("paused")]
+        pause_ok = True
         for a in fresh:
-            self.pause(a, want)
-        self.renew(agents, want)
+            try:
+                self.pause(a, want)
+            except Exception as e:
+                self.fail(f"pausing {a.get('name', a.get('id'))} on {host} failed: {e}")
+                pause_ok = False
+        renew_ok = self.renew(agents, want)
+        if not (pause_ok and renew_ok):
+            return
         reapplied = bool(fresh) and want["stage"] != "quarantining"
         if reapplied:
             print(f"  DRIFT: {host}: paused {len(fresh)} new agent(s)")
@@ -194,12 +228,19 @@ class Pauser:
         # Still out until its check passes, including agents a restart
         # registered since.
         fresh = [a for a in agents if not a.get("paused")]
+        pause_ok = True
         for a in fresh:
-            self.pause(a, want)
+            try:
+                self.pause(a, want)
+            except Exception as e:
+                self.fail(f"pausing {a.get('name', a.get('id'))} on {host} failed: {e}")
+                pause_ok = False
         if fresh:
             print(f"  DRIFT: {host}: paused {len(fresh)} new agent(s)")
-        self.renew(agents, want)
+        renew_ok = self.renew(agents, want)
         if state in CHECK_STATES:
+            return
+        if not (pause_ok and renew_ok):
             return
         busy = [a for a in agents if a.get("job")]
         if busy:
@@ -213,9 +254,16 @@ class Pauser:
             self.post(host, want["alertId"], "drained", {"busy": 0})
 
     def lift(self, host, want, agents):
+        resume_ok = True
         for a in agents:
             if ours(a):
-                self.agent_call(a, "resume", {})
+                try:
+                    self.agent_call(a, "resume", {})
+                except Exception as e:
+                    self.fail(f"resuming {a.get('name', a.get('id'))} on {host} failed: {e}")
+                    resume_ok = False
+        if not resume_ok:
+            return
         observed = {"paused": False}
         others = sum(1 for a in agents if a.get("paused") and not ours(a))
         if others:

@@ -441,3 +441,37 @@ def test_a_returned_host_stays_returned_until_the_worker_closes_it(run):
     dash = FakeDashboard([want("mithril-h200-1", "resolving", "returned")])
     assert run(bk, dash) == 0
     assert bk.writes == [] and dash.posts == []
+
+
+def test_host_agents_paginates_past_100_prefix_matches(monkeypatch):
+    mod = load_module("pauser_paginate", "quarantine-pauser-h200.py")
+    page1 = [agent(i, host="mithril-h200-10") for i in range(100)]
+    page2 = [agent(1, host="mithril-h200-1"), agent(2, host="mithril-h200-1")]
+    seen = []
+
+    def fake_bk(method, path, body=None):
+        seen.append(path)
+        return page1 if path.endswith("&page=1") else page2
+
+    monkeypatch.setattr(mod, "buildkite", fake_bk)
+    got = mod.host_agents("mithril-h200-1")
+    assert [a["name"] for a in got] == ["mithril-h200-1-1", "mithril-h200-1-2"]
+    assert len(seen) == 2
+
+
+def test_indefinite_pause_is_not_renewed_and_missing_paused_at_does_not_crash(run):
+    indefinite = agent(1, paused="ours")
+    indefinite["paused_timeout_in_minutes"] = None
+    no_timestamp = agent(2, paused="ours")
+    no_timestamp["paused_at"] = None
+    bk = FakeBuildkite([indefinite, no_timestamp])
+    dash = FakeDashboard([want("mithril-h200-1", "quarantined")])
+    assert run(bk, dash) == 0
+    # Indefinite agent untouched; missing paused_at renewed safely without TypeError.
+    assert bk.writes == [
+        ("resume", no_timestamp["name"], {}),
+        ("pause", no_timestamp["name"], {
+            "note": "vllm-quarantine 7: Xid 79",
+            "timeout_in_minutes": 720,
+        }),
+    ]
