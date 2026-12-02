@@ -1424,9 +1424,12 @@ class PostgresAlertStore:
                            root_owned_slots, reported_at, docker_ok,
                            docker_error, fabric_ok, fabric_error,
                            -- Only the k8s reporter sends node_conditions.
-                           (node_conditions->>'ready')::boolean
-                             AND NOT (node_conditions->>'unschedulable')::boolean
-                             AS serving
+                           -- Ready=Unknown arrives as ready=null and is not serving.
+                           CASE
+                             WHEN node_conditions IS NULL THEN NULL
+                             ELSE COALESCE((node_conditions->>'ready')::boolean, false)
+                               AND NOT COALESCE((node_conditions->>'unschedulable')::boolean, false)
+                           END AS serving
                     FROM host_snapshots
                     -- Bounded for the same reason as gpu_faults.
                     WHERE reported_at >= now() - interval '10 minutes'

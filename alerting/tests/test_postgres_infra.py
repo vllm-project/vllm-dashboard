@@ -483,6 +483,8 @@ def test_host_faults_read_the_fabric_health_columns() -> None:
     assert "max(reported_at) AS last_answered_at" in sql
     assert "count(DISTINCT power_draw_w) > 1" in sql
     assert (
-        "(node_conditions->>'ready')::boolean AND NOT "
-        "(node_conditions->>'unschedulable')::boolean AS serving"
+        "CASE WHEN node_conditions IS NULL THEN NULL "
+        "ELSE COALESCE((node_conditions->>'ready')::boolean, false) "
+        "AND NOT COALESCE((node_conditions->>'unschedulable')::boolean, false) "
+        "END AS serving"
     ) in " ".join(sql.split())
