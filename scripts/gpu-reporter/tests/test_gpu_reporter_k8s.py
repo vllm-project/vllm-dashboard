@@ -825,15 +825,41 @@ def test_parse_fabric_output(reporter_k8s):
     assert ok is False
     assert error == "GPU 0-7 fabric state In Progress"
     # A healthy-looking fabric with the driver refusing multicast is a fault
-    # for an hour after the last refusal (the longest gap between refusals
-    # in the 2026-11-13 incident was 54 min).
+    # only when refusals recur at least 60 s apart within the 1-hour window
+    # (filtering out a one-second blip while still catching a real FM outage
+    # where refusals keep arriving up to 54 min apart).
     healthy = ["Completed, Success, Healthy"] * 8
-    ok, error = parse(fabric_output(726703 + 3600, healthy, FM_NOT_PRESENT))
+    def fm_line(ts):
+        return FM_NOT_PRESENT.replace("726703.163732", f"{ts:.6f}")
+
+    # One-second burst (2 lines at one timestamp) and 59 s span stay healthy.
+    blip = "\n".join([fm_line(726703.0), fm_line(726703.0)])
+    assert parse(fabric_output(726703 + 300, healthy, blip)) == (True, None)
+    short_span = "\n".join([fm_line(726703.0), fm_line(726762.0)])
+    assert parse(fabric_output(726762 + 300, healthy, short_span)) == (
+        True, None)
+
+    # 60 s span trips for the full 60 min after the latest refusal, then clears.
+    sustained = "\n".join([fm_line(726703.0), fm_line(726763.0)])
+    ok, error = parse(fabric_output(726763 + 3600, healthy, sustained))
     assert ok is False
     assert error == ("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
                      "60 min ago")
-    assert parse(fabric_output(726703 + 3601, healthy, FM_NOT_PRESENT)) == (
+    assert parse(fabric_output(726763 + 3601, healthy, sustained)) == (
         True, None)
+
+    # Gap boundary between refusals: 3600 s apart trips; 3601 s apart does not.
+    at_window = "\n".join([fm_line(726703.0), fm_line(726703.0 + 3600)])
+    ok, error = parse(fabric_output(726703 + 3600 + 60, healthy, at_window))
+    assert ok is False
+    assert error == ("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
+                     "1 min ago")
+    past_window = "\n".join([fm_line(726703.0), fm_line(726703.0 + 3601)])
+    assert parse(fabric_output(726703 + 3601 + 60, healthy, past_window)) == (
+        True, None)
+
+    # FABRIC_SCRIPT must keep all matching lines, not just tail -n 1.
+    assert "tail -n 1" not in reporter_k8s.FABRIC_SCRIPT
 
 
 def test_parse_fabric_output_names_each_bad_gpu(reporter_k8s):
@@ -929,12 +955,13 @@ def test_parse_fabric_output_skips_other_lines(reporter_k8s):
 
 
 def test_fabric_refusal_counts_for_exactly_an_hour(reporter_k8s):
-    line = "[ 1000.000000] NVRM: " + FM_NOT_PRESENT.split("NVRM: ", 1)[1]
+    msg = FM_NOT_PRESENT.split("NVRM: ", 1)[1]
+    lines = f"[  940.000000] NVRM: {msg}\n[ 1000.000000] NVRM: {msg}"
     healthy = ["Completed, Success, Healthy"]
     assert reporter_k8s.parse_fabric_output(
-        fabric_output(4600, healthy, line))[0] is False
+        fabric_output(4600, healthy, lines))[0] is False
     assert reporter_k8s.parse_fabric_output(
-        fabric_output(4601, healthy, line)) == (True, None)
+        fabric_output(4601, healthy, lines)) == (True, None)
 
 
 def test_fabric_error_names_gpu_runs_of_three_or_more(reporter_k8s):

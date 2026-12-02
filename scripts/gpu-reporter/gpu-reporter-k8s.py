@@ -399,7 +399,7 @@ def read_network_probes(pod):
 FABRIC_SCRIPT = """
 read u _ < /proc/uptime; echo "uptime ${u%%.*}"
 k=$(dmesg) && echo "dmesg ok"
-printf '%s\n' "$k" | grep -F NV_ERR_FABRIC_MANAGER_NOT_PRESENT | tail -n 1
+printf '%s\n' "$k" | grep -F NV_ERR_FABRIC_MANAGER_NOT_PRESENT
 n=$(nvidia-smi nvlink -s) && echo "nvlink ok"
 printf '%s\n' "$n"
 nvidia-smi --query-gpu=index,fabric.state,fabric.status,fabric.health.summary,\
@@ -408,9 +408,12 @@ fabric.health.route_unhealthy,fabric.health.access_timeout_recovery \\
   --format=csv,noheader
 """
 # Refusals come only when a job asks for multicast; the longest gap between
-# them in the 2026-11-13 incident was 54 min, so one keeps the host failing
-# this long.
+# them in the 2026-11-13 incident was 54 min, so a confirmed fault keeps the
+# host failing this long. A one-second blip (2026-12-01, 2 lines at one
+# timestamp while FM kept serving multicast) must not trip the rule, so
+# refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside the window.
 FABRIC_ERROR_WINDOW = 3600
+FABRIC_ERROR_MIN_SPAN = 60
 
 
 def parse_fabric_output(text):
@@ -424,7 +427,7 @@ def parse_fabric_output(text):
     Raises when the uptime, the dmesg or nvlink read, or every GPU row is
     missing: no reading.
     """
-    uptime_s, refused_at_s, problems = None, None, {}
+    uptime_s, refusals, problems = None, [], {}
     kernel_read = links_read = False
     links = {}  # GPU index -> [links, inactive links]
     gpu = None
@@ -446,7 +449,7 @@ def parse_fabric_output(text):
             links[gpu][1] += "inactive" in line.lower()
         elif "NV_ERR_FABRIC_MANAGER_NOT_PRESENT" in line:
             # dmesg time: "[726703.163732] NVRM: ..."
-            refused_at_s = float(line[1:line.index("]")])
+            refusals.append(float(line[1:line.index("]")]))
         else:
             cols = [col.strip() for col in line.split(",")]
             if len(cols) != 8 or not cols[0].isdigit():
@@ -473,10 +476,14 @@ def parse_fabric_output(text):
     if uptime_s is None or not kernel_read or not links_read or not problems:
         raise RuntimeError("no fabric reading")
     errors = []
-    if refused_at_s is not None and uptime_s - refused_at_s <= FABRIC_ERROR_WINDOW:
-        minutes = round((uptime_s - refused_at_s) / 60)
-        errors.append("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
-                      f"{minutes} min ago")
+    if refusals:
+        last_refusal = max(refusals)
+        if (uptime_s - last_refusal <= FABRIC_ERROR_WINDOW
+                and any(FABRIC_ERROR_MIN_SPAN <= last_refusal - ts
+                        <= FABRIC_ERROR_WINDOW for ts in refusals)):
+            minutes = round((uptime_s - last_refusal) / 60)
+            errors.append("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
+                          f"{minutes} min ago")
     for index, (total, inactive) in links.items():
         if inactive:
             errors.append(f"GPU {index} {inactive} of {total} NVLinks inactive")
