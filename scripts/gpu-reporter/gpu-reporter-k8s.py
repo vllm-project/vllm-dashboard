@@ -476,12 +476,15 @@ def parse_fabric_output(text):
     if uptime_s is None or not kernel_read or not links_read or not problems:
         raise RuntimeError("no fabric reading")
     errors = []
-    if refusals:
-        last_refusal = max(refusals)
-        if (uptime_s - last_refusal <= FABRIC_ERROR_WINDOW
-                and any(FABRIC_ERROR_MIN_SPAN <= last_refusal - ts
-                        <= FABRIC_ERROR_WINDOW for ts in refusals)):
-            minutes = round((uptime_s - last_refusal) / 60)
+    confirmed = [
+        later for later in refusals
+        if any(FABRIC_ERROR_MIN_SPAN <= later - earlier <= FABRIC_ERROR_WINDOW
+               for earlier in refusals)
+    ]
+    if confirmed:
+        confirmed_at = max(confirmed)
+        if uptime_s - confirmed_at <= FABRIC_ERROR_WINDOW:
+            minutes = round((uptime_s - confirmed_at) / 60)
             errors.append("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
                           f"{minutes} min ago")
     for index, (total, inactive) in links.items():

@@ -858,6 +858,22 @@ def test_parse_fabric_output(reporter_k8s):
     assert parse(fabric_output(726703 + 3601 + 60, healthy, past_window)) == (
         True, None)
 
+    # A new refusal arriving <60 s after a confirmed pair must not clear the
+    # fault early; the confirmed pair holds for a full hour, and a later
+    # refusal >=60 s after it extends the hold.
+    three_events = "\n".join([fm_line(1000.0), fm_line(4600.0), fm_line(4630.0)])
+    assert parse(fabric_output(4630, healthy, three_events))[0] is False
+    assert parse(fabric_output(4930, healthy, three_events))[0] is False
+    assert parse(fabric_output(4600 + 3600, healthy, three_events))[0] is False
+    assert parse(fabric_output(4600 + 3601, healthy, three_events)) == (
+        True, None)
+    four_events = "\n".join([
+        fm_line(1000.0), fm_line(4600.0), fm_line(4630.0), fm_line(4660.0),
+    ])
+    assert parse(fabric_output(4660 + 3600, healthy, four_events))[0] is False
+    assert parse(fabric_output(4660 + 3601, healthy, four_events)) == (
+        True, None)
+
     # FABRIC_SCRIPT must keep all matching lines, not just tail -n 1.
     assert "tail -n 1" not in reporter_k8s.FABRIC_SCRIPT
 
