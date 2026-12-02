@@ -193,6 +193,7 @@ def test_nvidia_smi_failure_posts_degraded_payload(reporter, monkeypatch):
         "xids": [], "mig_slices": None, "root_owned_slots": [],
         "gpu_query_hung": True, "gpu_query_error": "nvidia-smi failed: not found",
         "docker_ok": False, "docker_error": "the docker0 bridge is missing",
+        "fabric_ok": None, "fabric_error": None,
         "network_probes": [],
     }
 
@@ -949,6 +950,7 @@ def test_each_failed_query_reports_null_independently(reporter, monkeypatch, tmp
     assert sent["faults"] == {"xids": None, "mig_slices": 12, "root_owned_slots": None,
                               "gpu_query_hung": False, "gpu_query_error": None,
                               "docker_ok": None, "docker_error": None,
+                              "fabric_ok": None, "fabric_error": None,
                               "network_probes": []}
     gpu = sent["gpus"][0]
     assert gpu["recovery_action"] is None
@@ -1469,3 +1471,90 @@ def test_dead_memory_starts_over_from_a_damaged_state_file(reporter, monkeypatch
                        live_pids=set())
     assert reporter.query_dead_proc_memory(str(state)) == {0: 40.0, 1: 0.0}
     assert state.read_text() == "GPU-a 7 1\nGPU-a 9 3"
+
+
+def test_parse_fabric_output_accepts_driver_570_prefixed_fields_and_mig(reporter):
+    smi_570 = "\n".join(
+        f"{i}, state  Completed, status Success" for i in range(8)
+    )
+    assert reporter.parse_fabric_output(10000, "", "", smi_570) == (True, None)
+
+
+def test_parse_fabric_output_accepts_driver_595_mig_output(reporter):
+    smi_595 = "\n".join(
+        f"{i}, Completed, Success, N/A, N/A, N/A, N/A, N/A" for i in range(8)
+    )
+    nvlink_mig = "\n".join(
+        f"GPU {i}: NVIDIA H200 (UUID: GPU-{i})\n"
+        "Nvlink queries are not supported for Devices in MIG mode"
+        for i in range(8)
+    )
+    assert reporter.parse_fabric_output(10000, "", nvlink_mig, smi_595) == (True, None)
+
+
+def test_parse_fabric_output_flags_bad_state_inactive_nvlink_and_recurring_fm_refusals(reporter):
+    smi = "0, state  In Progress, status N/A\n1, state  Completed, status Success\n"
+    nvlink = (
+        "GPU 0: NVIDIA H200 (UUID: GPU-0)\n"
+        "         Link 0: 50 GB/s\n"
+        "         Link 1: <inactive>\n"
+        "         Link 2: Sleep\n"
+    )
+    # Two refusals 120s apart inside the 1h window confirm a real FM loss.
+    dmesg = (
+        "[9500.0] NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "[9620.0] NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    ok, err = reporter.parse_fabric_output(10000, dmesg, nvlink, smi)
+    assert ok is False
+    assert "NV_ERR_FABRIC_MANAGER_NOT_PRESENT 6 min ago" in err
+    assert "GPU 0 1 of 3 NVLinks inactive" in err
+    assert "GPU 0 fabric state In Progress" in err
+
+
+def test_parse_fabric_output_ignores_single_fm_refusal_blip(reporter):
+    smi = "0, Completed, Success, Healthy, Full, False, False, False\n"
+    # Two lines 10s apart (< 60s span) do not trip the rule.
+    dmesg = (
+        "[9900.0] NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "[9910.0] NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(10000, dmesg, "", smi) == (True, None)
+
+
+def test_query_fabric_falls_back_to_basic_fields_on_570_driver(reporter, monkeypatch, tmp_path):
+    uptime = tmp_path / "uptime"
+    uptime.write_text("12345.67 999.0\n")
+    monkeypatch.setattr(reporter, "PROC_UPTIME", str(uptime))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "dmesg":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["nvidia-smi", "nvlink"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "fabric.health.summary" in cmd[1]:
+            return subprocess.CompletedProcess(
+                cmd, 2, 'Field "fabric.health.summary" is not a valid field to query.\n', ""
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, "0, state  Completed, status Success\n", ""
+        )
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_fabric() == (True, None)
+    assert len(calls) == 4
+
+
+def test_query_fabric_raises_when_dmesg_fails(reporter, monkeypatch, tmp_path):
+    uptime = tmp_path / "uptime"
+    uptime.write_text("12345.67 999.0\n")
+    monkeypatch.setattr(reporter, "PROC_UPTIME", str(uptime))
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="dmesg failed"):
+        reporter.query_fabric()
