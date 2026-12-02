@@ -101,9 +101,9 @@ def test_a_pool_keeps_at_most_a_quarter_out() -> None:
         "host-3": ("held", "pool_cap"),
     }
     assert texts(result)[-1] == (
-        ":double_vertical_bar: *Quarantine held* (pool cap) — `host-3` keeps "
-        "serving\nWill be quarantined once a slot frees if this still holds: "
-        "the GPU query hung on 2 consecutive checks"
+        ":double_vertical_bar: *Quarantine held* — `host-3` keeps serving\n"
+        "Held (pool cap): will be quarantined once a slot frees if this still "
+        "holds: the GPU query hung on 2 consecutive checks"
     )
 
 
@@ -490,7 +490,8 @@ def test_a_dry_run_switched_off_is_held_by_the_limits() -> None:
     assert change.patch["stage"] == "held"
     assert change.patch["held_reason"] == "pool_cap"
     assert texts(result)[0].startswith(
-        ":double_vertical_bar: *Quarantine held* (pool cap) — `host-2`"
+        ":double_vertical_bar: *Quarantine held* — `host-2` keeps serving\n"
+        "Held (pool cap):"
     )
 
 

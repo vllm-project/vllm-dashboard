@@ -1839,7 +1839,7 @@ def test_quarantine_alerts_fit_slack_header_without_truncation() -> None:
         "waiting for 2 CI job(s) to finish: "
         "https://buildkite.com/vllm/ci/builds/107412#01a23715-f441-47ac-b28d"
     )
-    host = "gpu-host-pool-2-r1"
+    host = "g" * 63
 
     def make_ep(details: dict[str, Any], key: str = host) -> InfraAlertEpisode:
         return InfraAlertEpisode(
@@ -1853,6 +1853,11 @@ def test_quarantine_alerts_fit_slack_header_without_truncation() -> None:
         _render_quarantine(make_ep({"stage": "would", "reason": long_reason})),
         _render_quarantine(
             make_ep({"stage": "held", "held_reason": "pool_cap", "reason": long_reason})
+        ),
+        _render_quarantine(
+            make_ep(
+                {"stage": "held", "held_reason": "last_host", "reason": long_reason}
+            )
         ),
         _render_quarantine(make_ep({"stage": "quarantining", "reason": long_reason})),
         _render_quarantine(

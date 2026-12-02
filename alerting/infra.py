@@ -2051,9 +2051,9 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
     if stage == "held":
         held_by = HELD_REASONS.get(str(episode.details.get("held_reason")), "a limit")
         return (
-            f":double_vertical_bar: *Quarantine held* ({held_by}) — {host} keeps "
-            f"serving\nWill be quarantined once a slot frees if this still holds: "
-            f"{reason}" + _repeat_note(episode)
+            f":double_vertical_bar: *Quarantine held* — {host} keeps serving\n"
+            f"Held ({held_by}): will be quarantined once a slot frees if this "
+            f"still holds: {reason}" + _repeat_note(episode)
         )
     if stage == "quarantining":
         return (
