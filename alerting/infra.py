@@ -1679,7 +1679,17 @@ def plan_quarantine(
             changes.append(
                 _stage_change(
                     episode,
-                    {"stage": "resolving", "resolving_at": now.isoformat()},
+                    {
+                        "stage": "resolving",
+                        "resolving_at": now.isoformat(),
+                        # Drop any pre-resolve actuator report so a stale
+                        # report cannot bounce or prematurely close the return.
+                        "actuator_state": None,
+                        "actuator_state_at": None,
+                        "actuator_observed": None,
+                        "verify_note": None,
+                        "verify_check": None,
+                    },
                     silent=True,
                 )
             )

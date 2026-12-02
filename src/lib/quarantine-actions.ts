@@ -255,11 +255,19 @@ export const ACTUATOR_STATES = [
 ] as const;
 export type ActuatorState = (typeof ACTUATOR_STATES)[number];
 
+const RETURN_ACTUATOR_STATES: ReadonlySet<ActuatorState> = new Set([
+  "verifying",
+  "verify_failed",
+  "verified",
+  "returned",
+]);
+
 /**
  * Records what the actuator did to a host on its open quarantine episode. It
  * never changes the stage: the worker reads the report on its next scan. A
- * report for an episode other than the host's open one (a stale alertId) is
- * a 409; a host with no open quarantine is a 404.
+ * report for an episode other than the host's open one (a stale alertId), or
+ * a state incompatible with the episode's current stage/actuator state, is a
+ * 409; a host with no open quarantine is a 404.
  */
 export async function recordActuatorState(
   db: Db,
@@ -268,27 +276,63 @@ export async function recordActuatorState(
   state: ActuatorState,
   observed: Record<string, unknown> | null,
 ): Promise<ActionResult> {
-  const updated = await db`
-    UPDATE alerting_infra_alerts
-    SET details = details || jsonb_build_object(
-          'actuator_state', ${state}::text,
-          'actuator_state_at', now(),
-          'actuator_observed', ${observed === null ? null : db.json(observed as never)}::jsonb
-        ),
-        updated_at = now()
-    WHERE alert_type = 'quarantine'
-      AND subject_key = ${host}
-      AND status = 'open'
-      AND alert_id = ${alertId}
-    RETURNING alert_id
-  `;
+  const isReturnState = RETURN_ACTUATOR_STATES.has(state);
+  const updated = isReturnState
+    ? await db`
+        UPDATE alerting_infra_alerts
+        SET details = details || jsonb_build_object(
+              'actuator_state', ${state}::text,
+              'actuator_state_at', now(),
+              'actuator_observed', ${observed === null ? null : db.json(observed as never)}::jsonb
+            ),
+            updated_at = now()
+        WHERE alert_type = 'quarantine'
+          AND subject_key = ${host}
+          AND status = 'open'
+          AND alert_id = ${alertId}
+          AND details->>'stage' = 'resolving'
+        RETURNING alert_id
+      `
+    : await db`
+        UPDATE alerting_infra_alerts
+        SET details = details || jsonb_build_object(
+              'actuator_state', ${state}::text,
+              'actuator_state_at', now(),
+              'actuator_observed', ${observed === null ? null : db.json(observed as never)}::jsonb
+            ),
+            updated_at = now()
+        WHERE alert_type = 'quarantine'
+          AND subject_key = ${host}
+          AND status = 'open'
+          AND alert_id = ${alertId}
+          AND details->>'stage' IN ('quarantining', 'quarantined', 'resolve_requested', 'resolving')
+          AND NOT (
+            details->>'stage' = 'resolving'
+            AND COALESCE(details->>'actuator_state', '') IN ('verifying', 'verify_failed', 'verified', 'returned')
+          )
+        RETURNING alert_id
+      `;
   if (updated.length > 0) return { status: 200, body: { ok: true } };
   const open = await db`
-    SELECT alert_id FROM alerting_infra_alerts
+    SELECT alert_id,
+           details->>'stage' AS stage,
+           details->>'actuator_state' AS actuator_state
+    FROM alerting_infra_alerts
     WHERE alert_type = 'quarantine' AND subject_key = ${host} AND status = 'open'
   `;
   if (open.length === 0) return fail(404, "This host has no open quarantine.");
-  return fail(409, "alertId is not this host's open quarantine.");
+  if (Number(open[0].alert_id) !== alertId) {
+    return fail(409, "alertId is not this host's open quarantine.");
+  }
+  const stage = String(open[0].stage ?? "unknown");
+  if (isReturnState) {
+    return fail(409, `Cannot record '${state}' while quarantine is in stage '${stage}'.`);
+  }
+  const current = String(open[0].actuator_state ?? "");
+  if (stage === "resolving" && current) {
+    return fail(409, `Cannot overwrite '${current}' with '${state}' while resolving.`);
+  }
+  return fail(409, `Cannot record '${state}' while quarantine is in stage '${stage}'.`);
 }
 
 /** Moves a suspected incident to confirmed, recording cause and match. */
