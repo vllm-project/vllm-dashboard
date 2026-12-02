@@ -426,13 +426,30 @@ def test_curl_timeout_is_clamped_to_remaining_analysis_budget(
     assert observed_timeouts == [4.0]
 
 
-def test_urllib_transport_classifies_failures() -> None:
+@pytest.mark.parametrize("url", ["http://kimi.example/v1/chat/completions", "file:///tmp/kimi"])
+def test_urllib_transport_requires_https(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    from types import SimpleNamespace
+
+    transport = UrllibTransport(timeout_seconds=1.0)
+
+    def unexpected_open(request: Any, timeout: float) -> Any:
+        raise AssertionError("a non-HTTPS request reached the network")
+
+    monkeypatch.setattr(transport, "_opener", SimpleNamespace(open=unexpected_open))
+
+    with pytest.raises(AnalyzerError, match="^kimi API endpoint must use HTTPS$"):
+        transport(url, {"Authorization": "Bearer key"}, {})
+
+
+def test_urllib_transport_classifies_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import io
     import urllib.error
-    import urllib.request
     from email.message import Message
-
-    from alerting.kimi import UrllibTransport
+    from types import SimpleNamespace
 
     transport = UrllibTransport(timeout_seconds=1.0)
 
@@ -443,40 +460,71 @@ def test_urllib_transport_classifies_failures() -> None:
         return opener
 
     def call(monkey: Any) -> None:
-        urllib.request.urlopen = monkey
+        monkeypatch.setattr(transport, "_opener", SimpleNamespace(open=monkey))
         transport("https://example.invalid/v1/chat/completions", {}, {})
 
-    original = urllib.request.urlopen
-    try:
-        with pytest.raises(TransientTransportError, match="timed out"):
-            call(failing(TimeoutError("The read operation timed out")))
-        with pytest.raises(TransientTransportError, match="HTTP 503"):
-            call(
-                failing(
-                    urllib.error.HTTPError(
-                        "u",
-                        503,
-                        "unavailable",
-                        Message(),
-                        io.BytesIO(b"busy"),
-                    )
+    with pytest.raises(TransientTransportError, match="timed out"):
+        call(failing(TimeoutError("The read operation timed out")))
+    with pytest.raises(TransientTransportError, match="HTTP 503"):
+        call(
+            failing(
+                urllib.error.HTTPError(
+                    "u", 503, "unavailable", Message(), io.BytesIO(b"busy")
                 )
             )
-        with pytest.raises(AnalyzerError, match="HTTP 400") as info:
-            call(
-                failing(
-                    urllib.error.HTTPError(
-                        "u",
-                        400,
-                        "bad",
-                        Message(),
-                        io.BytesIO(b"bad"),
-                    )
+        )
+    with pytest.raises(AnalyzerError, match="HTTP 400") as info:
+        call(
+            failing(
+                urllib.error.HTTPError(
+                    "u", 400, "bad", Message(), io.BytesIO(b"bad")
                 )
             )
-        assert not isinstance(info.value, TransientTransportError)
-    finally:
-        urllib.request.urlopen = original
+        )
+    assert not isinstance(info.value, TransientTransportError)
+
+
+def test_urllib_transport_refuses_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+    from types import SimpleNamespace
+
+    handlers: list[Any] = []
+    redirect = urllib.error.HTTPError(
+        "https://example.invalid/redirect",
+        302,
+        "found",
+        Message(),
+        io.BytesIO(b"redirect"),
+    )
+
+    def fail_open(request: Any, timeout: float) -> Any:
+        raise redirect
+
+    def build_opener(*args: Any) -> Any:
+        handlers.extend(args)
+        return SimpleNamespace(open=fail_open)
+
+    def unexpected_urlopen(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the default redirect-following opener was used")
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    monkeypatch.setattr(urllib.request, "urlopen", unexpected_urlopen)
+    transport = UrllibTransport(timeout_seconds=1.0)
+
+    with pytest.raises(AnalyzerError, match="HTTP 302"):
+        transport("https://example.invalid/v1/chat/completions", {}, {})
+
+    assert len(handlers) == 1
+    assert isinstance(handlers[0], kimi._NoRedirects)
+    assert (
+        handlers[0].redirect_request(
+            None, None, 302, "Found", {}, "http://evil.example"
+        )
+        is None
+    )
 
 
 @pytest.fixture
@@ -558,11 +606,3 @@ def test_bash_reports_http_errors_like_curl_fail(
     monkeypatch.setattr(kimi, "_http_get", lambda url, headers, timeout: (404, "nope"))
     out = kimi._tool_bash(tmp_path, "curl -f https://api.github.com/repos/x/y")
     assert out == "exit 22\nHTTP 404\nnope"
-
-
-def test_redirects_are_not_followed() -> None:
-    handler = kimi._NoRedirects()
-    assert (
-        handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example")
-        is None
-    )

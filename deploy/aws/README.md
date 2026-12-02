@@ -14,7 +14,8 @@ must be JSON objects whose keys are environment-variable names.
   `CLICKHOUSE_URL`, `CLICKHOUSE_READ_USER`, `CLICKHOUSE_READ_PASSWORD` (Fast
   CI's read-only ClickHouse Cloud access; use the port-443 HTTPS URL, since the
   security group allows no egress on 8443), and `SLACK_BOT_TOKEN`, plus
-  `KIMI_API_KEY`, the Kimi credential used by the Full CI analyzer. The old
+  `KIMI_FULL_CI_API_KEY`, `KIMI_FULL_CI_BASE_URL`, and `KIMI_FULL_CI_MODEL`
+  for Full CI, and `KIMI_API_KEY` for Main CI. The old
   `DATABRICKS_*` keys are no longer read and can be removed.
 - `GitHubReadOnlySecretArn` supplies `GITHUB_TOKEN`. Use a fine-grained token
   limited to read-only metadata and contents for required repositories. The
@@ -41,9 +42,10 @@ them briefly under `/run/alerting`, removes the file before starting Python,
 and suppresses worker stdout and stderr so credentials, CI logs, model output,
 and Slack payloads do not enter the journal.
 
-The Full CI analyzer calls the Kimi API using `KIMI_API_KEY` from
-`WorkerSecretArn`, with a bundled read-only analyzer definition and the stack
-checkpoint bucket. It does not receive a GitHub write credential.
+The Full CI analyzer calls its dedicated Kimi connection using
+`KIMI_FULL_CI_API_KEY` from `WorkerSecretArn`, with a bundled read-only
+analyzer definition and the stack checkpoint bucket. It does not receive a
+GitHub write credential.
 
 Two stack parameters tune the Kimi analyzers and are written to
 `/etc/alerting/worker.env` by `install.sh`:

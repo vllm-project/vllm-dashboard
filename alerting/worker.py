@@ -110,11 +110,9 @@ def _runtime(
             buildkite_token=_required_environment("BUILDKITE_TOKEN"),
             github_token=_required_environment("GITHUB_TOKEN"),
             checkpoint_bucket=_required_environment("ALERTING_CHECKPOINT_BUCKET"),
-            kimi_api_key=_required_environment("KIMI_API_KEY"),
-            kimi_base_url=os.environ.get(
-                "KIMI_BASE_URL", "https://api2.inferact.dev/v1"
-            ),
-            kimi_model=os.environ.get("KIMI_MODEL", "moonshotai/Kimi-K3"),
+            kimi_api_key=_required_environment("KIMI_FULL_CI_API_KEY"),
+            kimi_base_url=_required_environment("KIMI_FULL_CI_BASE_URL"),
+            kimi_model=_required_environment("KIMI_FULL_CI_MODEL"),
             kimi_timeout_seconds=int(os.environ.get("KIMI_TIMEOUT_SECONDS", "3600")),
             kimi_max_turns=int(os.environ.get("KIMI_MAX_TURNS", "200")),
             kimi_reasoning_effort=os.environ.get("KIMI_REASONING_EFFORT", "low"),
