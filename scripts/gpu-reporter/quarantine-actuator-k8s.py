@@ -96,7 +96,7 @@ set -o pipefail
 nvidia-smi --query-gpu=index,gpu_recovery_action,remapped_rows.failure \
     --format=csv,noheader \
   | awk -F', *' '{ print } ($2 != "None" && $2 !~ /^\[/) || $3 == "Yes" { bad = 1 }
-                 END { exit bad }' \
+                 END { exit (NR == 0 || bad) ? 1 : 0 }' \
   || { echo "a GPU needs recovery or is out of spare memory rows"; exit 1; }
 nv-hostengine && sleep 3 || exit 1
 dcgmi diag -r "$1" | tee /tmp/diag && ! grep -qi fail /tmp/diag
@@ -393,9 +393,10 @@ class Actuator:
         age = datetime.datetime.now(datetime.timezone.utc) - created
         # A pass counts only within the timeout: past it, this attempt has
         # already failed, even if reporting that failure didn't get through.
+        # Leave pod deletion to bring_back() after untaint/uncordon succeed so
+        # a 409 Conflict on uncordon never forces a full re-diag without taint.
         if phase == "Succeeded" and age < VERIFY_TIMEOUT:
-            self.write("delete", "pod", pod_name, "-n", VERIFY_NS)
-            return True
+            return pod_name
         if phase != "Failed" and age < VERIFY_TIMEOUT:
             self.post(name, want["alertId"], "verifying", {"phase": phase})
             return False
@@ -425,18 +426,23 @@ class Actuator:
         name = node["metadata"]["name"]
         ours = (our_taint(node) is not None
                 or CORDON_MARK in (node["metadata"].get("annotations") or {}))
-        if ours and VERIFY_LEVEL != "0" and not self.verified(node, want):
-            return
-        cordoned = bool(node["spec"].get("unschedulable"))
+        passed_pod = None
+        if ours and VERIFY_LEVEL != "0":
+            passed_pod = self.verified(node, want)
+            if not passed_pod:
+                return
         if our_taint(node) is not None:
             self.write("taint", "nodes", name, f"{TAINT_KEY}:NoSchedule-")
             # The taint write bumped resourceVersion; reread before the
             # guarded patch.
             if not self.dry_run:
                 node = json.loads(kubectl("get", "node", name, "-o", "json"))
+        cordoned = bool(node["spec"].get("unschedulable"))
         if CORDON_MARK in (node["metadata"].get("annotations") or {}):
             self.set_cordon(node, on=False)
             cordoned = False
+        if isinstance(passed_pod, str):
+            self.write("delete", "pod", passed_pod, "-n", VERIFY_NS)
         observed = {"cordoned": cordoned, "tainted": False}
         if cordoned:
             observed["note"] = ("pre-existing cordon (not ours) left in "
@@ -451,6 +457,14 @@ class Actuator:
             print(f"  would quarantine {host}")
             return
         if node is None:
+            if stage == "resolving":
+                print(f"  NOTE: {host} is no longer a node in this cluster; closing")
+                self.post(host, want["alertId"], "returned", {
+                    "cordoned": False,
+                    "tainted": False,
+                    "note": "node no longer exists in cluster; closed",
+                })
+                return
             print(f"ERROR: {host} is not a node in this cluster",
                   file=sys.stderr)
             self.ok = False
