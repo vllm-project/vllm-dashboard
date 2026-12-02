@@ -44,6 +44,13 @@ INITIAL_LOOKBACK_MINUTES = 30
 CURSOR_OVERLAP_MINUTES = 5
 MAX_UPSTREAM_CHECKS = 3
 
+_TRANSIENT_GITHUB_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_GITHUB_RATE_LIMIT_RE = re.compile(r"rate limit|scraping github", re.IGNORECASE)
+
+
+class GitHubTransientError(RuntimeError):
+    """Transient GitHub network, timeout, rate-limit, or 5xx failure."""
+
 # Blatant fork-abuse thresholds on Buildkite builds (strictly for untrusted
 # fork PR builds, never applied to trusted/member branches).
 FORK_ABUSE_PARALLELISM = 10
@@ -904,6 +911,7 @@ class PRSecurityScanner:
         allowlisted_reopens = 0
         attempted_this_tick: set[tuple[str, int, str]] = set()
         judge_down = False
+        github_diff_down = False
 
         for watched in self._watched_repos:
             cursor_key = f"github:{watched.repo}"
@@ -1163,9 +1171,23 @@ class PRSecurityScanner:
                     prs_skipped += 1
                     continue
 
-                diff_text = self._github.read_compare_diff(
-                    pr.repo, base_sha=pr.base_sha, head_sha=pr.head_sha
-                )
+                if github_diff_down:
+                    # Circuit breaker: once GitHub diff reads fail transiently
+                    # in this tick, hold remaining heads so Buildkite scanning
+                    # still runs inside the systemd budget and retry next tick.
+                    prs_held_on_outage += 1
+                    any_held = True
+                    continue
+
+                try:
+                    diff_text = self._github.read_compare_diff(
+                        pr.repo, base_sha=pr.base_sha, head_sha=pr.head_sha
+                    )
+                except GitHubTransientError:
+                    github_diff_down = True
+                    prs_held_on_outage += 1
+                    any_held = True
+                    continue
                 red_flags = scan_red_flags(diff_text) if diff_text else ()
 
                 # An unreadable diff is never silently skipped as benign even
@@ -1696,7 +1718,9 @@ class HttpGitHubSecurityAdapter:
         except HTTPError as exc:
             return int(exc.code), exc.read()
         except (URLError, TimeoutError) as exc:
-            raise RuntimeError(f"GitHub request failed ({method} {url}): {exc}") from exc
+            raise GitHubTransientError(
+                f"GitHub request failed ({method} {url}): {exc}"
+            ) from exc
 
     def list_updated_prs(
         self, repo: str, *, since: datetime
@@ -1775,6 +1799,14 @@ class HttpGitHubSecurityAdapter:
         status, body = self._request(
             "GET", url, accept="application/vnd.github.v3.diff"
         )
+        if status in _TRANSIENT_GITHUB_HTTP_STATUSES or (
+            status == 403
+            and bool(_GITHUB_RATE_LIMIT_RE.search(body.decode("utf-8", "replace")))
+        ):
+            raise GitHubTransientError(
+                f"GitHub compare diff transient HTTP {status} for {repo}@{head_sha[:10]}: "
+                f"{body.decode('utf-8', 'replace')[:200]}"
+            )
         if status != 200:
             return None
         return body.decode("utf-8", errors="replace")

@@ -20,6 +20,7 @@ from alerting.pr_security import (
     BuildkiteJobSnapshot,
     BuildkiteSignalRecord,
     BuildkiteSignalSeverity,
+    GitHubTransientError,
     HttpBuildkiteSecurityAdapter,
     HttpGitHubSecurityAdapter,
     PostgresPRSecurityStore,
@@ -1693,3 +1694,175 @@ def test_replay_saved_real_attacks_and_false_alarms() -> None:
     )
     assert verdict is PRSecurityVerdict.BENIGN
     assert not judge.calls
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (429, b"rate limit exceeded"),
+        (500, b"internal server error"),
+        (502, b"bad gateway"),
+        (503, b"service unavailable"),
+        (504, b"gateway timeout"),
+        (403, b'{"message": "API rate limit exceeded"}'),
+        (403, b'{"message": "You have exceeded a secondary rate limit"}'),
+        (403, b"Please do not try scraping GitHub"),
+    ],
+)
+def test_http_github_read_compare_diff_raises_transient_on_retryable_http(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+) -> None:
+    adapter = HttpGitHubSecurityAdapter(token="test-token")
+    monkeypatch.setattr(adapter, "_request", lambda *a, **kw: (status, body))
+    with pytest.raises(GitHubTransientError, match=f"HTTP {status}"):
+        adapter.read_compare_diff("vllm-project/vllm", base_sha="base1", head_sha="head1")
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, b'{"message": "Not Found"}'),
+        (406, b'{"message": "Sorry, the diff exceeded the maximum number of files"}'),
+        (403, b'{"message": "Resource not accessible by integration"}'),
+    ],
+)
+def test_http_github_read_compare_diff_returns_none_on_permanent_non_200(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+) -> None:
+    adapter = HttpGitHubSecurityAdapter(token="test-token")
+    monkeypatch.setattr(adapter, "_request", lambda *a, **kw: (status, body))
+    assert (
+        adapter.read_compare_diff("vllm-project/vllm", base_sha="base1", head_sha="head1")
+        is None
+    )
+
+
+def test_http_github_request_raises_transient_on_network_or_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.error import URLError
+
+    adapter = HttpGitHubSecurityAdapter(token="test-token")
+
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise URLError("error connecting to api.github.com")
+
+    monkeypatch.setattr("alerting.pr_security.urlopen", boom)
+    with pytest.raises(GitHubTransientError, match="error connecting to api.github.com"):
+        adapter.read_compare_diff("vllm-project/vllm", base_sha="base1", head_sha="head1")
+
+    def timed_out(*_args: object, **_kwargs: object) -> object:
+        raise TimeoutError("TLS handshake timeout")
+
+    monkeypatch.setattr("alerting.pr_security.urlopen", timed_out)
+    with pytest.raises(GitHubTransientError, match="TLS handshake timeout"):
+        adapter.read_compare_diff("vllm-project/vllm", base_sha="base1", head_sha="head1")
+
+
+def test_github_transient_diff_error_holds_heads_circuit_breaks_and_retries_next_tick() -> None:
+    pr1 = _pr(
+        number=71195,
+        head_sha="9fec2767",
+        author="whx-sjtu",
+        author_association="CONTRIBUTOR",
+        changed_files=("vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py",),
+        updated_at=T0,
+    )
+    pr2 = _pr(
+        number=71196,
+        head_sha="406809c4",
+        author="whx-sjtu",
+        author_association="CONTRIBUTOR",
+        changed_files=("docs/features/mooncake_connector_usage.md",),
+        updated_at=T0 + timedelta(seconds=2),
+    )
+    vime_pr = _pr(
+        repo="vllm-project/vime",
+        number=620,
+        head_sha="vime1234",
+        author="whx-sjtu",
+        author_association="CONTRIBUTOR",
+        changed_files=("README.md",),
+        updated_at=T0 + timedelta(seconds=4),
+    )
+
+    class FlakyDiffGitHub(FakeGitHub):
+        def __init__(self) -> None:
+            super().__init__(
+                prs_by_repo={
+                    "vllm-project/vllm": [pr1, pr2],
+                    "vllm-project/vime": [vime_pr],
+                },
+                diffs={
+                    ("vllm-project/vllm", pr1.base_sha, pr1.head_sha): "+tail = 0\n",
+                    ("vllm-project/vllm", pr2.base_sha, pr2.head_sha): "+canonical_kv = True\n",
+                    ("vllm-project/vime", vime_pr.base_sha, vime_pr.head_sha): "+ok\n",
+                },
+            )
+            self.fail_diff = True
+            self.diff_calls = 0
+
+        def read_compare_diff(
+            self, repo: str, *, base_sha: str, head_sha: str
+        ) -> str | None:
+            self.diff_calls += 1
+            if self.fail_diff:
+                raise GitHubTransientError("HTTP 502 Bad Gateway")
+            return super().read_compare_diff(repo, base_sha=base_sha, head_sha=head_sha)
+
+    gh = FlakyDiffGitHub()
+    bk = FakeBuildkite(builds_by_pipeline={"ci": []})
+    store = MemoryPRSecurityStore()
+    outbox = InMemoryOutboxStore()
+    clock = FixedClock(T0)
+    judge = FakeJudge([])
+
+    scanner = PRSecurityScanner(
+        github=gh,
+        buildkite=bk,
+        judge=judge,
+        store=store,
+        outbox=outbox,
+        clock=clock,
+        alert_channel="C_CI_ALERT",
+        review_channel="D_QUIET_REVIEW",
+        delivery_mode=DeliveryMode.LIVE,
+        watched_repos=(
+            WatchedRepo("vllm-project/vllm", RepoCapability.ENFORCE),
+            WatchedRepo("vllm-project/vime", RepoCapability.ALERT_ONLY),
+        ),
+        watched_pipelines=("ci",),
+    )
+
+    # Tick 1: transient GitHub diff error -> holds all 3 heads across both repos,
+    # circuit-breaks after 1st call, emits no Slack alerts, does not advance either
+    # repo cursor past T0, and still runs Buildkite scan.
+    s1 = scanner.handle_command(ScheduledCommand(command_type=PR_SECURITY_COMMAND_TYPE, target_time=T0))
+    assert s1.prs_held_on_outage == 3
+    assert s1.needs_review == 0
+    assert s1.confirmed_attacks == 0
+    assert gh.diff_calls == 1
+    assert store.get_head("vllm-project/vllm", 71195, "9fec2767") is None
+    assert store.get_head("vllm-project/vllm", 71196, "406809c4") is None
+    assert store.get_head("vllm-project/vime", 620, "vime1234") is None
+    assert outbox.records() == []
+    assert store.get_cursor("github:vllm-project/vllm") == T0 - timedelta(minutes=30)
+    assert store.get_cursor("github:vllm-project/vime") == T0 - timedelta(minutes=30)
+
+    # Tick 2: GitHub recovers -> all 3 contributor non-CI heads are cleanly skipped as benign.
+    gh.fail_diff = False
+    t1 = T0 + timedelta(minutes=2)
+    clock.current = t1
+    s2 = scanner.handle_command(ScheduledCommand(command_type=PR_SECURITY_COMMAND_TYPE, target_time=t1))
+    assert s2.prs_held_on_outage == 0
+    assert s2.prs_skipped == 3
+    assert s2.needs_review == 0
+    assert outbox.records() == []
+    rec1 = store.get_head("vllm-project/vllm", 71195, "9fec2767")
+    rec2 = store.get_head("vllm-project/vllm", 71196, "406809c4")
+    rec3 = store.get_head("vllm-project/vime", 620, "vime1234")
+    assert rec1 is not None and rec1.verdict is PRSecurityVerdict.BENIGN
+    assert rec2 is not None and rec2.verdict is PRSecurityVerdict.BENIGN
+    assert rec3 is not None and rec3.verdict is PRSecurityVerdict.BENIGN
+    assert store.get_cursor("github:vllm-project/vllm") == T0 + timedelta(seconds=2)
+    assert store.get_cursor("github:vllm-project/vime") == T0 + timedelta(seconds=4)
