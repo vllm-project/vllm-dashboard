@@ -60,11 +60,38 @@ test("a report is recorded without moving the stage", async () => {
   assert.deepEqual(await recordActuatorState(db, "n1", 7, "out", null), ok);
   assert.equal(calls.length, 1);
   // The worker alone moves stages; a report only merges its own keys.
-  assert.doesNotMatch(calls[0].sql, /'stage'/);
+  const setClause = calls[0].sql.split("WHERE")[0];
+  assert.doesNotMatch(setClause, /'stage'/);
   assert.match(calls[0].sql, /'actuator_state', \?::text/);
   assert.match(calls[0].sql, /'actuator_state_at', now\(\)/);
   // No observation is stored as SQL null, not as the JSON text "null".
   assert.equal(calls[0].values.includes(null), true);
+});
+
+test("return-path states require stage resolving; late verify_failed or returned is 409", async () => {
+  for (const state of ["verifying", "verify_failed", "verified", "returned"] as const) {
+    const { db, calls } = recordingDb([], [{ alert_id: "7", stage: "resolve_requested" }]);
+    const result = await recordActuatorState(db, "n1", 7, state, {});
+    assert.equal(result.status, 409, state);
+    assert.match(String(result.body.error), /resolve_requested/);
+    assert.match(calls[0].sql, /details->>'stage' = 'resolving'/);
+  }
+});
+
+test("pauser out/drained cannot overwrite return-check states while resolving", async () => {
+  for (const state of ["out", "drained"] as const) {
+    const { db, calls } = recordingDb(
+      [],
+      [{ alert_id: "7", stage: "resolving", actuator_state: "verifying" }],
+    );
+    const result = await recordActuatorState(db, "n1", 7, state, {});
+    assert.equal(result.status, 409, state);
+    assert.match(String(result.body.error), /Cannot overwrite 'verifying'/);
+    assert.match(
+      calls[0].sql,
+      /COALESCE\(details->>'actuator_state', ''\) IN \('verifying', 'verify_failed', 'verified', 'returned'\)/,
+    );
+  }
 });
 
 test("a resolve for a host with no episode at all says it was never quarantined", async () => {

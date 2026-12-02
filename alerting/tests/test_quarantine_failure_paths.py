@@ -492,3 +492,19 @@ def test_a_closed_dry_run_resets_its_absence_count_to_zero() -> None:
     assert change.patch["resolution"] == "decision_cleared"
     [written] = plan.states
     assert written.details["absent_scans"] == 0
+
+
+def test_promoting_resolve_requested_to_resolving_clears_stale_actuator_state() -> None:
+    episode = quarantined("resolve_requested", "verify_failed")
+    episode.details["resolve_requested_at"] = (NOW - timedelta(minutes=2)).isoformat()
+    episode.details["actuator_observed"] = {"note": "old failure"}
+    episode.details["verify_note"] = "old failure"
+    episode.details["verify_check"] = "return_check"
+    plan = plan_one(episode, readings={HOST: NOW - timedelta(seconds=30)})
+    [change] = plan.stage_changes
+    assert change.patch["stage"] == "resolving"
+    assert change.patch["actuator_state"] is None
+    assert change.patch["actuator_state_at"] is None
+    assert change.patch["actuator_observed"] is None
+    assert change.patch["verify_note"] is None
+    assert change.patch["verify_check"] is None
