@@ -2047,18 +2047,18 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
             reason += " (last serving host: would page a person)"
         if episode.details.get("repeat_of"):
             reason += " (again within 7 days of a resolve: would page a person)"
-        return f":eyes: *Quarantine (dry run)* — would quarantine {host}: {reason}"
+        return f":eyes: *Quarantine (dry run)* — would quarantine {host}\n{reason}"
     if stage == "held":
         held_by = HELD_REASONS.get(str(episode.details.get("held_reason")), "a limit")
         return (
-            f":double_vertical_bar: *Quarantine held* ({held_by}) — {host} keeps "
-            f"serving and is quarantined once a slot frees if this still holds: "
-            f"{reason}" + _repeat_note(episode)
+            f":double_vertical_bar: *Quarantine held* — {host} keeps serving\n"
+            f"Held ({held_by}): will be quarantined once a slot frees if this "
+            f"still holds: {reason}" + _repeat_note(episode)
         )
     if stage == "quarantining":
         return (
             f":construction: *Quarantine* — {host} will be quarantined once its "
-            f"running jobs finish: {reason}"
+            f"running jobs finish\n{reason}"
             + (f"\n{PAGE_NOTE}" if paged else "")
             + _repeat_note(episode)
         )
@@ -2066,13 +2066,13 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
         fault = _escape(episode.details.get("verify_note"))
         return (
             f":x: *Quarantine* — {host} still reports a fault after its resolve "
-            f"and stays quarantined: {fault}\n{QUARANTINE_RUNBOOK}"
+            f"and stays quarantined\n{fault}\n{QUARANTINE_RUNBOOK}"
         )
     if stage == "quarantined" and episode.details.get("verify_failed_at"):
         failure = _escape(episode.details.get("verify_note"))
         return (
             f":x: *Quarantine* — {host} failed its return check and stays "
-            f"quarantined: {failure}\n{QUARANTINE_RUNBOOK}"
+            f"quarantined\n{failure}\n{QUARANTINE_RUNBOOK}"
         )
     if stage == "quarantined":
         return f":no_entry: *Quarantine* — {host} is quarantined\n{QUARANTINE_RUNBOOK}"
@@ -2083,8 +2083,8 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
         observed = episode.details.get("actuator_observed")
         note = observed.get("note") if isinstance(observed, dict) else None
         return (
-            f":white_check_mark: *Quarantine* — {host} is back in service "
-            f"(resolved by {by})" + (f"; {_escape(note)}" if note else "")
+            f":white_check_mark: *Quarantine* — {host} is back in service\n"
+            f"Resolved by {by}" + (f"\n{_escape(note)}" if note else "")
         )
     raise ValueError(f"no quarantine renderer for stage: {stage}")
 
@@ -2094,9 +2094,10 @@ def _render_detector_suspect(episodes: list[InfraAlertEpisode]) -> str:
     count = _escape(episodes[0].details.get("breaker_count"))
     return (
         f":warning: *Quarantine detector suspect* — {count} new quarantines "
-        f"within an hour (limit {FLEET_BREAKER_LIMIT}), so none from this scan "
-        f"were applied. Held: {hosts}\nThey stay held while their decisions "
-        "stand: a person needs to check the detector, or what these hosts share."
+        f"within an hour (limit {FLEET_BREAKER_LIMIT})\n"
+        f"None from this scan were applied. Held: {hosts}\n"
+        "They stay held while their decisions stand: a person needs to check "
+        "the detector, or what these hosts share."
     )
 
 
@@ -2105,8 +2106,8 @@ def _render_actuator_stuck(episode: InfraAlertEpisode) -> str:
     minutes = ACTUATOR_CONFIRM_TIMEOUT // timedelta(minutes=1)
     if episode.details.get("stage") == "resolve_requested":
         return (
-            f":warning: *Quarantine* — {host} has had no fresh reading for "
-            f"{minutes} min since it was resolved, so it stays out. Check its "
+            f":warning: *Quarantine* — {host} stays out (no fresh reading for "
+            f"{minutes} min)\nNo fresh reading since it was resolved. Check its "
             "reporter."
         )
     if episode.details.get("waiting_on_ci"):
@@ -2114,9 +2115,9 @@ def _render_actuator_stuck(episode: InfraAlertEpisode) -> str:
         note = observed.get("note") if isinstance(observed, dict) else None
         waited = CI_WAIT_NOTICE // timedelta(minutes=1)
         return (
-            f":hourglass: *Quarantine* — {host} has waited {waited} min for CI "
-            "jobs still on it to finish before its return check, so it stays "
-            f"out: {_escape(note)}"
+            f":hourglass: *Quarantine* — {host} stays out (waiting {waited} min "
+            "for CI jobs)\nCI jobs are still running before its return check: "
+            f"{_escape(note)}"
         )
     if episode.details.get("stage") == "resolving":
         doing = "has not confirmed returning"
@@ -2124,7 +2125,7 @@ def _render_actuator_stuck(episode: InfraAlertEpisode) -> str:
         doing = "has not confirmed taking out"
     return (
         f":warning: *Quarantine* — the actuator {doing} {host} after "
-        f"{minutes} min; the host may be half out. Check the actuator on its "
+        f"{minutes} min\nThe host may be half out. Check the actuator on its "
         "cluster or host."
     )
 
