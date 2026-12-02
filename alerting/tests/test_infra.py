@@ -1174,7 +1174,7 @@ def test_live_quarantine_runs_the_whole_sequence_on_actuator_reports() -> None:
     assert closed.status == "resolved"
     assert closed.details["stage"] == "resolved"
     assert slack.deliveries[-1].payload["text"].endswith(
-        "is back in service (resolved by oncall)\n"
+        "is back in service\nResolved by oncall\n"
         "a pre-existing cordon was left in place"
     )
     assert len(slack.deliveries) == 3
@@ -1883,7 +1883,15 @@ def test_quarantine_alerts_fit_slack_header_without_truncation() -> None:
             make_ep(
                 {
                     "stage": "resolved",
-                    "resolved_by": "oncall",
+                    "resolved_by": "r" * 80,
+                }
+            )
+        ),
+        _render_quarantine(
+            make_ep(
+                {
+                    "stage": "resolved",
+                    "resolved_by": "r" * 80,
                     "actuator_observed": {"note": long_note},
                 }
             )

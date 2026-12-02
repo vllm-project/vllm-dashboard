@@ -2083,8 +2083,8 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
         observed = episode.details.get("actuator_observed")
         note = observed.get("note") if isinstance(observed, dict) else None
         return (
-            f":white_check_mark: *Quarantine* — {host} is back in service "
-            f"(resolved by {by})" + (f"\n{_escape(note)}" if note else "")
+            f":white_check_mark: *Quarantine* — {host} is back in service\n"
+            f"Resolved by {by}" + (f"\n{_escape(note)}" if note else "")
         )
     raise ValueError(f"no quarantine renderer for stage: {stage}")
 
