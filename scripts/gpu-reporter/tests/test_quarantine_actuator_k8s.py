@@ -212,9 +212,9 @@ def test_resolve_with_our_taint_returns_node(run):
                     checks=dict(PASSED))
     dash = FakeDashboard([want("n1", "resolving")])
     assert run(kube, dash) == 0
-    assert kube.writes == [DELETE_CHECK,
-                           ("taint", "nodes", "n1", f"{KEY}:NoSchedule-"),
-                           cordon_patch("n1", 2, on=False)]
+    assert kube.writes == [("taint", "nodes", "n1", f"{KEY}:NoSchedule-"),
+                           cordon_patch("n1", 2, on=False),
+                           DELETE_CHECK]
     assert kube.nodes["n1"] == node(other=["gpu=bad"])
     assert dash.posts[0][1]["state"] == "returned"
 
@@ -750,3 +750,8 @@ def test_a_one_card_hami_node_is_checked_on_its_card(run):
     assert run(kube, FakeDashboard([want("n1", "resolving")])) == 0
     assert kube.created[0]["spec"]["containers"][0]["resources"] == {
         "limits": {"nvidia.com/gpu": "1"}}
+
+
+def test_verify_script_fails_on_empty_nvidia_smi_output():
+    mod = load_module("actuator_verify_script", "quarantine-actuator-k8s.py")
+    assert "NR == 0 || bad" in mod.VERIFY_SCRIPT
