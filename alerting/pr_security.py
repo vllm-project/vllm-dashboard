@@ -356,6 +356,8 @@ class ScanSummary:
     builds_cancelled: int = 0
     builds_soft_anomalies: int = 0
     allowlisted_reopens: int = 0
+    outage_sources: tuple[str, ...] = ()
+    outage_error: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -912,8 +914,15 @@ class PRSecurityScanner:
         attempted_this_tick: set[tuple[str, int, str]] = set()
         judge_down = False
         github_diff_down = False
+        outage_sources: set[str] = set()
+        outage_error: str | None = None
 
         for watched in self._watched_repos:
+            if github_diff_down:
+                # Circuit breaker: once GitHub failed transiently in this tick,
+                # skip querying later repos so Buildkite scanning still runs
+                # inside the systemd budget; their cursors stay untouched.
+                break
             cursor_key = f"github:{watched.repo}"
             stored_cursor = self._store.get_cursor(cursor_key)
             if stored_cursor is None:
@@ -924,7 +933,13 @@ class PRSecurityScanner:
             else:
                 since = stored_cursor - timedelta(minutes=CURSOR_OVERLAP_MINUTES)
 
-            prs = self._github.list_updated_prs(watched.repo, since=since)
+            try:
+                prs = self._github.list_updated_prs(watched.repo, since=since)
+            except GitHubTransientError as exc:
+                github_diff_down = True
+                outage_sources.add("GitHub")
+                outage_error = outage_error or str(exc)
+                break
             max_updated = stored_cursor
             any_held = False
 
@@ -1183,8 +1198,10 @@ class PRSecurityScanner:
                     diff_text = self._github.read_compare_diff(
                         pr.repo, base_sha=pr.base_sha, head_sha=pr.head_sha
                     )
-                except GitHubTransientError:
+                except GitHubTransientError as exc:
                     github_diff_down = True
+                    outage_sources.add("GitHub")
+                    outage_error = outage_error or str(exc)
                     prs_held_on_outage += 1
                     any_held = True
                     continue
@@ -1229,10 +1246,12 @@ class PRSecurityScanner:
                         github=self._github,
                         judge=self._judge,
                     )
-                except AnthropicTransientError:
+                except AnthropicTransientError as exc:
                     # Outage: hold this head for retry on the next poll; never
                     # treat an API outage as Confirmed Attack or Needs Review.
                     judge_down = True
+                    outage_sources.add("Anthropic")
+                    outage_error = outage_error or str(exc)
                     prs_held_on_outage += 1
                     any_held = True
                     continue
@@ -1451,6 +1470,8 @@ class PRSecurityScanner:
             prs_closed=prs_closed,
             gha_runs_cancelled=gha_runs_cancelled,
             allowlisted_reopens=allowlisted_reopens,
+            outage_sources=tuple(sorted(outage_sources)),
+            outage_error=outage_error,
         )
 
     def _scan_buildkite(
@@ -1590,6 +1611,8 @@ class PRSecurityScanner:
             builds_cancelled=builds_cancelled,
             builds_soft_anomalies=builds_soft_anomalies,
             allowlisted_reopens=summary.allowlisted_reopens,
+            outage_sources=summary.outage_sources,
+            outage_error=summary.outage_error,
         )
 
     def _enqueue_slack(

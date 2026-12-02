@@ -3060,9 +3060,11 @@ def build_pr_security_runtime(
             summary = scanner.handle_command(command)
         finally:
             security_store.close()
-        if summary.prs_held_on_outage > 0:
+        if summary.prs_held_on_outage > 0 or summary.outage_sources:
+            sources = "/".join(summary.outage_sources) or "Upstream API"
+            detail = f": {summary.outage_error}" if summary.outage_error else ""
             raise RuntimeError(
-                f"Anthropic API outage held {summary.prs_held_on_outage} PR head(s) for retry"
+                f"{sources} outage held {summary.prs_held_on_outage} PR head(s) for retry{detail}"
             )
 
     return AlertingRuntime(
