@@ -638,6 +638,11 @@ def test_triage_ingest_waits_out_a_github_outage_for_thirty_minutes(tmp_path: Pa
     # Other GitHub errors are not a blip, and other units don't hold a 5xx.
     assert _hold(tmp_path, unit, "GraphQL: HTTP 401", None, T0) == (1, None)
     assert _hold(tmp_path, unit, "GraphQL: Something went wrong", None, T0) == (1, None)
+    # Ingest holds only GitHub's 5xx, not the database timeouts the scans hold.
+    assert _hold(tmp_path, unit, TIMEOUT, None, T0) == (1, None)
+    assert _hold(tmp_path, unit, "GraphQL: The read operation timed out", None, T0) == (1, None)
+    # ...and the scans don't hold GitHub's 5xx.
+    assert _hold(tmp_path, "alerting-infra.service", "GraphQL: HTTP 502", None, T0) == (1, None)
     assert _hold(tmp_path, "alerting-triage-route.service", "GraphQL: HTTP 502", None, T0) == (1, None)
     # The 10-minute units keep their 10 minutes.
     held = {"since": "2026-10-22 07:20 UTC", "since_epoch": T0, "count": 1}
