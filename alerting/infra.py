@@ -394,12 +394,35 @@ def _plan_unreporting(
         )
         episode = open_episodes.get(key)
         last_seen = latest_reports.get(hostname, state.last_reported_at)
+        unretired = False
         if state.retired_at is not None:
+            # An operator retired it while its own recent reports still keep
+            # it expected (a node re-created under a new name). It stays
+            # retired until it reports again or those reports age out.
+            held = (
+                last_seen is not None
+                and last_seen <= state.retired_at
+                and now - last_seen <= RETIREMENT_AGE
+            )
             # A retired host that rejoins the expected set (a replacement
             # node reusing the name) alerts again from a clean count.
-            if hostname not in expected_hosts:
+            if held or hostname not in expected_hosts:
+                # Auto-retirement closes the episode itself, so one still
+                # open here was retired by hand.
+                if episode is not None:
+                    resolved.append(
+                        replace(
+                            episode,
+                            resolved_at=now,
+                            details={
+                                **episode.details,
+                                "resolution": "operator_retired",
+                            },
+                        )
+                    )
                 continue
             state = replace(state, retired_at=None, consecutive_breaches=0)
+            unretired = True
         fresh = last_seen is not None and now - last_seen <= silence
         if hostname not in expected_hosts:
             # A never-reported host has an unknown silence start, so only a
@@ -437,7 +460,8 @@ def _plan_unreporting(
                 )
             continue
         if fresh:
-            if state.consecutive_breaches or episode is not None:
+            # An un-retirement is stored even with nothing else to record.
+            if state.consecutive_breaches or episode is not None or unretired:
                 out_states.append(
                     replace(state, consecutive_breaches=0, last_reported_at=last_seen)
                 )
@@ -2276,6 +2300,11 @@ def _render_resolve(episode: InfraAlertEpisode) -> str:
                 f":package: *Infra retired* — host {hostname} stopped reporting "
                 "and was auto-retired after 7 days absent from every expected "
                 "source; it no longer alerts."
+            )
+        if episode.details.get("resolution") == "operator_retired":
+            return (
+                f":package: *Infra retired* — host {hostname} stopped reporting "
+                "and was retired by an operator; it alerts again once it reports."
             )
         return f":white_check_mark: *Infra resolved* — host {hostname} is reporting again"
     if episode.alert_type == InfraAlertType.DISK_USAGE:

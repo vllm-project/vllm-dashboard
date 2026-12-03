@@ -13,6 +13,15 @@ Three fleet-health signals, reconciled by one five-minute scan
   host absent from every expected source and silent for 7 days is
   auto-retired (`retired_at` set): it stops alerting, its open episode
   resolves, and the dashboard can still show it.
+  A host that was renamed or deleted (a node re-created under a new name)
+  stays expected for those 7 days because of its own old reports. To
+  retire it at once, an operator sets `retired_at` on its row:
+  `UPDATE alerting_infra_host_states SET retired_at = now() WHERE
+  alert_type = 'unreporting' AND subject_key = '<host>' AND retired_at IS
+  NULL;`. The next scan closes its episode, and the name is watched again
+  once it reports. A scan already running can write the old row back, so
+  check the row after the next scan and run the statement again if
+  `retired_at` is empty.
 - **Disk usage** — any reported mount with role `workspace`, `images`,
   `data`, or `system` at ≥ the threshold percent. Episodes are keyed by the
   shared `(fstype, device)` group, not hostname, so an NFS volume mounted
