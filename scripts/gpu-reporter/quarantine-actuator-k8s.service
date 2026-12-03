@@ -4,7 +4,8 @@ Description=Apply vLLM CI quarantine decisions to the nodes of this cluster
 [Service]
 Type=oneshot
 # Same env file as gpu-reporter-k8s.service (GPU_REPORT_URL, GPU_REPORT_SECRET),
-# plus QUARANTINE_CLUSTER. The secret must never be written into this unit.
+# plus QUARANTINE_CLUSTER (and QUARANTINE_CI_NAMESPACES when CI job pods run
+# outside namespace buildkite). The secret must never be written into this unit.
 EnvironmentFile=/etc/gpu-reporter/gpu-reporter-k8s.env
 # Kubeconfig for the quarantine-actuator ServiceAccount, root-only 0600
 # (see quarantine-actuator-k8s-rbac.yaml). Do NOT use /etc/kubernetes/admin.conf.

@@ -12,9 +12,10 @@ this cluster from the dashboard and reconciles each node:
       cordon and its ownership annotation vllm.ci/quarantine-cordoned=true
       go in one patch guarded by the node's resourceVersion.
       Neither evicts running pods. Posts "out" once both are present and
-      "drained" once no pod in namespace buildkite on the node is Running or
-      Pending. A quarantined node that lost the cordon or our taint (by hand)
-      gets both back and the post carries reapplied: true.
+      "drained" once no pod in QUARANTINE_CI_NAMESPACES (default buildkite)
+      on the node is Running or Pending. A quarantined node that lost the
+      cordon or our taint (by hand) gets both back and the post carries
+      reapplied: true.
   resolving
       First the return check, on a node we took out. While CI pods are
       still on the node it posts "out" with a note naming their jobs. Then
@@ -46,6 +47,8 @@ Environment variables:
                          used, to reach /api/alerts/quarantine/... (required)
   GPU_REPORT_SECRET    - Bearer token for auth, shared with the reporter
   QUARANTINE_CLUSTER   - This cluster's name in the desired set (required)
+  QUARANTINE_CI_NAMESPACES - Comma-separated namespaces holding CI job pods
+                         (default buildkite)
   QUARANTINE_VERIFY_LEVEL - dcgmi diag run level for the return check
                          (default 2; 0 skips the check)
   QUARANTINE_VERIFY_IMAGE - DCGM image for the return check; match the
@@ -69,9 +72,25 @@ REPORT_URL = os.environ.get("GPU_REPORT_URL", "")
 REPORT_SECRET = os.environ.get("GPU_REPORT_SECRET", "")
 CLUSTER = os.environ.get("QUARANTINE_CLUSTER", "")
 
+def parse_ci_namespaces(raw):
+    """Parse comma-separated CI job namespaces; None uses the default.
+
+    Args:
+        raw: Value of QUARANTINE_CI_NAMESPACES, or None when unset.
+
+    Returns:
+        Deduplicated tuple of namespace names in configured order.
+    """
+    if raw is None:
+        return ("buildkite",)
+    return tuple(dict.fromkeys(
+        part.strip() for part in raw.split(",") if part.strip()
+    ))
+
+
 TAINT_KEY = "vllm.ci/quarantine"
 CORDON_MARK = "vllm.ci/quarantine-cordoned"  # annotation: the cordon is ours
-CI_NAMESPACE = "buildkite"
+CI_NAMESPACES = parse_ci_namespaces(os.environ.get("QUARANTINE_CI_NAMESPACES"))
 OUT_STAGES = ("quarantining", "quarantined", "resolve_requested")
 KUBECTL_TIMEOUT = 20
 # Nodes reconcile in parallel so slow calls on some (a hung pod list, a
@@ -146,13 +165,19 @@ def our_taint(node):
 
 
 def ci_pods(name):
-    """CI pods still Running or Pending on the node."""
-    pods = json.loads(kubectl(
-        "get", "pods", "-n", CI_NAMESPACE,
-        "--field-selector", f"spec.nodeName={name}", "-o", "json",
-    ))["items"]
-    return [p for p in pods
-            if p["status"].get("phase") in ("Running", "Pending")]
+    """CI pods still Running or Pending on the node across CI_NAMESPACES."""
+    if not CI_NAMESPACES:
+        raise RuntimeError("QUARANTINE_CI_NAMESPACES names no namespace")
+    active = []
+    for namespace in CI_NAMESPACES:
+        pods = json.loads(kubectl(
+            "get", "pods", "-n", namespace,
+            "--field-selector", f"spec.nodeName={name}", "-o", "json",
+        ))["items"]
+        for pod in pods:
+            if pod["status"].get("phase") in ("Running", "Pending"):
+                active.append(pod)
+    return active
 
 
 def ci_wait_note(pods):
@@ -502,6 +527,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not REPORT_URL or not CLUSTER:
         print("GPU_REPORT_URL and QUARANTINE_CLUSTER must be set",
+              file=sys.stderr)
+        return 1
+    if not CI_NAMESPACES:
+        print("QUARANTINE_CI_NAMESPACES must name at least one namespace",
               file=sys.stderr)
         return 1
     try:
