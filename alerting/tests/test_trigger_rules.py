@@ -923,6 +923,41 @@ def test_gpu_count_reads_each_hosts_own_count_against_its_baseline() -> None:
     assert decision.reason == "6 of 8 GPUs usable on 2 consecutive checks"
 
 
+def test_gpu_count_new_h200_host_short_of_its_pool_trips() -> None:
+    # gpu-node-9 has no baseline of its own yet; its pool peers keep 8.
+    scans = Scans()
+    for name in ("gpu-node-7", "gpu-node-8"):
+        scans.states[("gpu_count", f"gpu-count:{name}")] = InfraSubjectState(
+            "gpu_count", f"gpu-count:{name}", details={"baseline_gpus": 8}
+        )
+
+    def counts() -> list[GpuCountObservation]:
+        return [GpuCountObservation("gpu-node-9", 7, scans.reading_at())]
+
+    assert scans.run(gpu_counts=counts()) == []
+    [decision] = scans.run(gpu_counts=counts())
+    assert decision.host == "gpu-node-9"
+    assert decision.reason == "7 of 8 GPUs usable on 2 consecutive checks"
+
+
+def test_gpu_count_host_that_learned_a_short_baseline_trips() -> None:
+    # A host that stored 7 before the pool floor existed is caught by its
+    # one peer at 8; it does not count itself as a peer.
+    pools = {"gpu-node-7": ("h200", "H200"), "gpu-node-8": ("h200", "H200")}
+    scans = Scans(pools)
+    for name, gpus in (("gpu-node-7", 7), ("gpu-node-8", 8)):
+        scans.states[("gpu_count", f"gpu-count:{name}")] = InfraSubjectState(
+            "gpu_count", f"gpu-count:{name}", details={"baseline_gpus": gpus}
+        )
+
+    def counts() -> list[GpuCountObservation]:
+        return [GpuCountObservation("gpu-node-7", 7, scans.reading_at())]
+
+    assert scans.run(gpu_counts=counts()) == []
+    [decision] = scans.run(gpu_counts=counts())
+    assert decision.reason == "7 of 8 GPUs usable on 2 consecutive checks"
+
+
 def test_gpu_count_without_a_baseline_never_trips() -> None:
     scans = Scans()
     scans.states[("gpu_count", "gpu-count:gpu-node-8")] = InfraSubjectState(

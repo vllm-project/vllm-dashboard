@@ -1000,6 +1000,146 @@ def test_gpu_count_first_sighting_of_a_short_host_never_alerts() -> None:
     assert outbox.count() == 0
 
 
+def test_gpu_count_new_host_short_of_its_pool_alerts() -> None:
+    # A node re-created under a new name while a GPU is already missing
+    # reports 7 from its first scan. Its own readings never show 8, so only
+    # its pool peers can say 7 is short.
+    snapshots = FixtureSnapshots()
+    snapshots.threshold_rows.append(threshold(InfraAlertType.GPU_COUNT, 1, "gpus"))
+    snapshots.agents = [
+        ("gpu-node-01", "h200_35gb"),
+        ("gpu-node-02", "h200_35gb"),
+        ("gpu-node-03", "h200_35gb"),
+    ]
+    snapshots.gpu_totals = [
+        gpu_count_reading("gpu-node-01", 8),
+        gpu_count_reading("gpu-node-02", 8),
+    ]
+    runtime, store, _, _, clock = runtime_for(FixtureHosts(), snapshots)
+    scan(runtime, clock.now())
+
+    for _ in range(2):
+        clock.advance(minutes=5)
+        snapshots.gpu_totals = [
+            gpu_count_reading("gpu-node-01", 8, reported_at=clock.now()),
+            gpu_count_reading("gpu-node-02", 8, reported_at=clock.now()),
+            gpu_count_reading("gpu-node-03", 7, reported_at=clock.now()),
+        ]
+        scan(runtime, clock.now())
+
+    [episode] = [e for e in store.episodes() if e.alert_type == "gpu_count"]
+    assert episode.subject_key == "gpu-count:gpu-node-03"
+    assert episode.details["baseline_gpus"] == 8
+    assert episode.details["missing_gpus"] == 1
+    # The floor is stored, so the hang check and the quarantine return wait,
+    # which read the stored baseline, also expect 8 from the next scan on.
+    [stored] = [
+        state
+        for state in store.infra_state().states
+        if state.subject_key == "gpu-count:gpu-node-03"
+    ]
+    assert stored.details["baseline_gpus"] == 8
+
+
+def test_gpu_count_pool_floor_covers_a_node_that_takes_no_jobs() -> None:
+    # A cordoned Kubernetes node (serving=False) leaves the pilot pools for the
+    # quarantine limits but is still read; its GPU count keeps the pool floor.
+    snapshots = FixtureSnapshots()
+    snapshots.threshold_rows.append(threshold(InfraAlertType.GPU_COUNT, 1, "gpus"))
+    nodes = ("dgxb200-test-a", "dgxb200-test-b", "dgxb200-test-c")
+    snapshots.gpu_totals = [
+        gpu_count_reading("dgxb200-test-a", 8),
+        gpu_count_reading("dgxb200-test-b", 8),
+    ]
+    runtime, store, _, _, clock = runtime_for(FixtureHosts(), snapshots)
+
+    for gpus_on_03 in (None, 7, 7):
+        snapshots.host_fault_rows = [
+            HostFaultObservation(
+                name, None, None, None, clock.now(), serving=name != "dgxb200-test-c"
+            )
+            for name in nodes
+        ]
+        if gpus_on_03 is not None:
+            snapshots.gpu_totals = [
+                gpu_count_reading("dgxb200-test-a", 8, reported_at=clock.now()),
+                gpu_count_reading("dgxb200-test-b", 8, reported_at=clock.now()),
+                gpu_count_reading("dgxb200-test-c", gpus_on_03, reported_at=clock.now()),
+            ]
+        scan(runtime, clock.now())
+        clock.advance(minutes=5)
+
+    [episode] = [e for e in store.episodes() if e.alert_type == "gpu_count"]
+    assert episode.subject_key == "gpu-count:dgxb200-test-c"
+
+
+def test_gpu_count_pool_floor_needs_most_peers_to_agree() -> None:
+    # Peers that disagree (one 8, one 4) give no floor, so the new host keeps
+    # the old first-sighting rule and does not alert. A lone peer with a
+    # baseline (gpu-node-01 on the second scan) must not decide for the pool.
+    snapshots = FixtureSnapshots()
+    snapshots.threshold_rows.append(threshold(InfraAlertType.GPU_COUNT, 1, "gpus"))
+    snapshots.agents = [
+        ("gpu-node-01", "h200_35gb"),
+        ("gpu-node-02", "h200_35gb"),
+        ("gpu-node-03", "h200_35gb"),
+    ]
+    snapshots.gpu_totals = [
+        gpu_count_reading("gpu-node-01", 8),
+        gpu_count_reading("gpu-node-02", 4),
+    ]
+    runtime, store, _, _, clock = runtime_for(FixtureHosts(), snapshots)
+    scan(runtime, clock.now())
+
+    for _ in range(3):
+        clock.advance(minutes=5)
+        snapshots.gpu_totals = [
+            gpu_count_reading("gpu-node-01", 8, reported_at=clock.now()),
+            gpu_count_reading("gpu-node-02", 4, reported_at=clock.now()),
+            gpu_count_reading("gpu-node-03", 7, reported_at=clock.now()),
+        ]
+        scan(runtime, clock.now())
+
+    assert [e for e in store.episodes() if e.alert_type == "gpu_count"] == []
+    baselines = {
+        state.subject_key: state.details["baseline_gpus"]
+        for state in store.infra_state().states
+        if state.alert_type == "gpu_count"
+    }
+    assert baselines == {
+        "gpu-count:gpu-node-01": 8,
+        "gpu-count:gpu-node-02": 4,
+        "gpu-count:gpu-node-03": 7,
+    }
+
+
+def test_gpu_count_pool_floor_ignores_other_pools() -> None:
+    snapshots = FixtureSnapshots()
+    snapshots.threshold_rows.append(threshold(InfraAlertType.GPU_COUNT, 1, "gpus"))
+    snapshots.agents = [
+        ("gpu-node-01", "h200_35gb"),
+        ("gpu-node-02", "h200_35gb"),
+        ("gpu-node-03", "h200_18gb"),
+    ]
+    snapshots.gpu_totals = [
+        gpu_count_reading("gpu-node-01", 8),
+        gpu_count_reading("gpu-node-02", 8),
+    ]
+    runtime, store, _, _, clock = runtime_for(FixtureHosts(), snapshots)
+    scan(runtime, clock.now())
+
+    for _ in range(3):
+        clock.advance(minutes=5)
+        snapshots.gpu_totals = [
+            gpu_count_reading("gpu-node-01", 8, reported_at=clock.now()),
+            gpu_count_reading("gpu-node-02", 8, reported_at=clock.now()),
+            gpu_count_reading("gpu-node-03", 7, reported_at=clock.now()),
+        ]
+        scan(runtime, clock.now())
+
+    assert [e for e in store.episodes() if e.alert_type == "gpu_count"] == []
+
+
 def test_gpu_count_added_capacity_raises_the_baseline() -> None:
     snapshots = FixtureSnapshots()
     snapshots.threshold_rows.append(threshold(InfraAlertType.GPU_COUNT, 1, "gpus"))
