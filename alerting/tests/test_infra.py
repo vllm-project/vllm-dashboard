@@ -1046,31 +1046,31 @@ def test_gpu_count_pool_floor_covers_a_node_that_takes_no_jobs() -> None:
     # quarantine limits but is still read; its GPU count keeps the pool floor.
     snapshots = FixtureSnapshots()
     snapshots.threshold_rows.append(threshold(InfraAlertType.GPU_COUNT, 1, "gpus"))
-    nodes = ("dgxb200-01", "dgxb200-02", "dgxb200-03")
+    nodes = ("dgxb200-test-a", "dgxb200-test-b", "dgxb200-test-c")
     snapshots.gpu_totals = [
-        gpu_count_reading("dgxb200-01", 8),
-        gpu_count_reading("dgxb200-02", 8),
+        gpu_count_reading("dgxb200-test-a", 8),
+        gpu_count_reading("dgxb200-test-b", 8),
     ]
     runtime, store, _, _, clock = runtime_for(FixtureHosts(), snapshots)
 
     for gpus_on_03 in (None, 7, 7):
         snapshots.host_fault_rows = [
             HostFaultObservation(
-                name, None, None, None, clock.now(), serving=name != "dgxb200-03"
+                name, None, None, None, clock.now(), serving=name != "dgxb200-test-c"
             )
             for name in nodes
         ]
         if gpus_on_03 is not None:
             snapshots.gpu_totals = [
-                gpu_count_reading("dgxb200-01", 8, reported_at=clock.now()),
-                gpu_count_reading("dgxb200-02", 8, reported_at=clock.now()),
-                gpu_count_reading("dgxb200-03", gpus_on_03, reported_at=clock.now()),
+                gpu_count_reading("dgxb200-test-a", 8, reported_at=clock.now()),
+                gpu_count_reading("dgxb200-test-b", 8, reported_at=clock.now()),
+                gpu_count_reading("dgxb200-test-c", gpus_on_03, reported_at=clock.now()),
             ]
         scan(runtime, clock.now())
         clock.advance(minutes=5)
 
     [episode] = [e for e in store.episodes() if e.alert_type == "gpu_count"]
-    assert episode.subject_key == "gpu-count:dgxb200-03"
+    assert episode.subject_key == "gpu-count:dgxb200-test-c"
 
 
 def test_gpu_count_pool_floor_needs_most_peers_to_agree() -> None:
