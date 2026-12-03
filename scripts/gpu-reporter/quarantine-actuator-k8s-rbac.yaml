@@ -62,6 +62,9 @@ subjects:
     namespace: gpu-operator
 ---
 # CI job pods on a quarantined node ("drained" once none is Running/Pending).
+# If CI job pods run in namespaces outside `buildkite` (configured via
+# QUARANTINE_CI_NAMESPACES), apply a matching Role and RoleBinding in each job
+# namespace as well.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
