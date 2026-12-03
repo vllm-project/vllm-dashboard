@@ -1002,8 +1002,8 @@ def test_gpu_count_first_sighting_of_a_short_host_never_alerts() -> None:
 
 def test_gpu_count_new_host_short_of_its_pool_alerts() -> None:
     # A node re-created under a new name while a GPU is already missing
-    # (inf-4x8h100-2-4-r1, 2026-12-01) reports 7 from its first scan. Its own
-    # readings never show 8, so only its pool peers can say 7 is short.
+    # reports 7 from its first scan. Its own readings never show 8, so only
+    # its pool peers can say 7 is short.
     snapshots = FixtureSnapshots()
     snapshots.threshold_rows.append(threshold(InfraAlertType.GPU_COUNT, 1, "gpus"))
     snapshots.agents = [
@@ -1031,6 +1031,14 @@ def test_gpu_count_new_host_short_of_its_pool_alerts() -> None:
     assert episode.subject_key == "gpu-count:gpu-node-03"
     assert episode.details["baseline_gpus"] == 8
     assert episode.details["missing_gpus"] == 1
+    # The floor is stored, so the hang check and the quarantine return wait,
+    # which read the stored baseline, also expect 8 from the next scan on.
+    [stored] = [
+        state
+        for state in store.infra_state().states
+        if state.subject_key == "gpu-count:gpu-node-03"
+    ]
+    assert stored.details["baseline_gpus"] == 8
 
 
 def test_gpu_count_pool_floor_covers_a_node_that_takes_no_jobs() -> None:
