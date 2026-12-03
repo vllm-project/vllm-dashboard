@@ -1607,6 +1607,29 @@ def test_a_resolve_waits_for_a_clean_reading_before_the_host_returns() -> None:
     assert details["verify_note"] == "the GPU query hung after its resolve"
     assert len(slack.deliveries) == 4
 
+    # So is one full-disk reading, although the disk rule's streak is longer.
+    request_resolve()
+    snapshots.threshold_rows = [threshold(InfraAlertType.DISK_USAGE, 90, "percent")]
+    snapshots.disks = [
+        DiskMountObservation(
+            "gpu-node-7",
+            "/mnt/local",
+            "/dev/nvme0n1",
+            "ext4",
+            "workspace",
+            95,
+            100,
+            None,
+            clock.now() + timedelta(minutes=5),
+        )
+    ]
+    details = scan_with("None")
+    assert details["stage"] == "quarantined"
+    assert details["verify_note"] == "disk /mnt/local at 95% used after its resolve"
+    assert len(slack.deliveries) == 5
+    snapshots.threshold_rows = []
+    snapshots.disks = []
+
     # A fault read before the request is what the resolve fixed: it waits.
     snapshots.faults = [
         GpuFaultObservation("gpu-node-7", 3, "Reset", False, clock.now())
@@ -1621,10 +1644,10 @@ def test_a_resolve_waits_for_a_clean_reading_before_the_host_returns() -> None:
     details = scan_with("None")
     assert details["stage"] == "resolving"
     assert details["resolving_at"] == clock.now().isoformat()
-    assert len(slack.deliveries) == 4
+    assert len(slack.deliveries) == 5
     # The actuator's confirm timer runs from the hand-over, not the request.
     scan_with(None)
-    assert len(slack.deliveries) == 4
+    assert len(slack.deliveries) == 5
     scan_with(None)
     assert "has not confirmed returning" in slack.deliveries[-1].payload["text"]
 
