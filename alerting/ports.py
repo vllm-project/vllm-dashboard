@@ -56,6 +56,7 @@ class AlertPath(StrEnum):
     INFRA = "infra"
     SELECTOR = "selector"
     TRIAGE = "triage"
+    PR_SECURITY = "pr_security"
 
 
 class DeliveryMode(StrEnum):
