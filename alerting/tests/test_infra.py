@@ -18,6 +18,7 @@ from alerting.infra import (
     _render_quarantine,
     AGENT_FRESHNESS,
     RETIREMENT_AGE,
+    _render_resolve,
     DiskMountObservation,
     GpuCountObservation,
     GpuDeadMemoryObservation,
@@ -26,6 +27,7 @@ from alerting.infra import (
     HostFaultObservation,
     HostReport,
     InfraAlertType,
+    InfraSubjectState,
     InfraScanHandler,
     InfraThreshold,
     KubectlNodesSource,
@@ -313,6 +315,114 @@ def test_reopened_episode_after_resolution_sends_a_new_pair() -> None:
     assert "stopped reporting" in slack.deliveries[1].payload["text"]
 
 
+def test_an_operator_retirement_holds_until_the_host_reports_again() -> None:
+    # A node re-created under a new name: the old name went silent an hour
+    # ago, so its reports keep it expected for another seven days.
+    hosts = FixtureHosts(set())
+    snapshots = FixtureSnapshots()
+    last_report = START - timedelta(hours=1)
+    snapshots.gpu_reports["gpu-node-old"] = last_report
+    runtime, store, outbox, slack, clock = runtime_for(hosts, snapshots)
+    scan(runtime, clock.now())
+    clock.advance(minutes=5)
+    scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+    assert [episode.status for episode in store.episodes()] == ["open"]
+
+    # The operator sets retired_at: the next scan closes the episode and
+    # says who retired it, and later scans stay quiet.
+    state = store.subject_state("unreporting", "gpu-node-old")
+    assert state is not None
+    retired_at = clock.now() + timedelta(minutes=1)
+    store._states[("unreporting", "gpu-node-old")] = replace(
+        state, retired_at=retired_at
+    )
+    for _ in range(3):
+        clock.advance(minutes=5)
+        scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+    assert [episode.status for episode in store.episodes()] == ["resolved"]
+    assert store.episodes()[0].details["resolution"] == "operator_retired"
+    assert "was retired by an operator" in _render_resolve(store.episodes()[0])
+    # People see the delivered alert struck through, as for any resolve.
+    assert slack.updates[-1]["payload"]["text"].endswith("~")
+    state = store.subject_state("unreporting", "gpu-node-old")
+    assert state is not None
+    assert state.retired_at == retired_at
+    assert outbox.count() == 2
+
+    # A report exactly at the retirement time is not a report since it.
+    snapshots.gpu_reports["gpu-node-old"] = retired_at
+    clock.advance(minutes=5)
+    scan(runtime, clock.now())
+    state = store.subject_state("unreporting", "gpu-node-old")
+    assert state is not None
+    assert state.retired_at == retired_at
+
+    # The name reports again (a replacement reusing it): it is watched
+    # again from a clean count, and going silent alerts like any host.
+    snapshots.gpu_reports["gpu-node-old"] = clock.now()
+    clock.advance(minutes=5)
+    scan(runtime, clock.now())
+    state = store.subject_state("unreporting", "gpu-node-old")
+    assert state is not None
+    assert state.retired_at is None
+    assert state.last_reported_at == clock.now() - timedelta(minutes=5)
+
+    # Silent again: it alerts, and a second hand retirement closes it again.
+    for _ in range(4):
+        clock.advance(minutes=5)
+        scan(runtime, clock.now())
+    assert [episode.status for episode in store.episodes()] == ["resolved", "open"]
+    state = store.subject_state("unreporting", "gpu-node-old")
+    assert state is not None
+    store._states[("unreporting", "gpu-node-old")] = replace(
+        state, retired_at=clock.now()
+    )
+    clock.advance(minutes=5)
+    scan(runtime, clock.now())
+    assert [episode.status for episode in store.episodes()] == ["resolved", "resolved"]
+
+
+def test_an_operator_retirement_holds_while_old_reports_keep_the_host_expected() -> None:
+    hosts = FixtureHosts(set())
+    snapshots = FixtureSnapshots()
+    last_report = START - timedelta(hours=1)
+    snapshots.gpu_reports["gpu-node-old"] = last_report
+    runtime, store, _, _, _ = runtime_for(hosts, snapshots)
+    scan(runtime, START)
+    state = store.subject_state("unreporting", "gpu-node-old")
+    assert state is not None
+    retired = replace(state, retired_at=START + timedelta(minutes=1))
+    store._states[("unreporting", "gpu-node-old")] = retired
+
+    # The last scan that still counts the old report as recent.
+    scan(runtime, last_report + RETIREMENT_AGE)
+    assert store.subject_state("unreporting", "gpu-node-old") == retired
+    assert store.episodes() == []
+
+    # Past the window only a configured source can list the name. One that
+    # does (a replacement that never reports) is watched and alerts.
+    hosts.hosts.add("gpu-node-old")
+    scan(runtime, last_report + RETIREMENT_AGE + timedelta(minutes=5))
+    state = store.subject_state("unreporting", "gpu-node-old")
+    assert state is not None
+    assert state.retired_at is None
+    scan(runtime, last_report + RETIREMENT_AGE + timedelta(minutes=10))
+    assert [episode.status for episode in store.episodes()] == ["open"]
+
+
+def test_an_operator_retired_host_that_never_reported_alerts_once_listed() -> None:
+    hosts = FixtureHosts({"gpu-node-new"})
+    runtime, store, _, _, _ = runtime_for(hosts, FixtureSnapshots())
+    store._states[("unreporting", "gpu-node-new")] = InfraSubjectState(
+        "unreporting", "gpu-node-new", retired_at=START - timedelta(minutes=1)
+    )
+    scan(runtime, START)
+    scan(runtime, START + timedelta(minutes=5))
+    assert [episode.status for episode in store.episodes()] == ["open"]
+
+
 def test_absent_and_silent_host_is_auto_retired_after_seven_days() -> None:
     hosts = FixtureHosts({"h200-bare-1"})
     snapshots = FixtureSnapshots()
@@ -356,6 +466,9 @@ def test_absent_and_silent_host_is_auto_retired_after_seven_days() -> None:
     scan(runtime, retire_scan + timedelta(minutes=5))
     scan(runtime, retire_scan + timedelta(minutes=10))
     assert outbox.count() == 2
+    state = store.subject_state("unreporting", "h200-bare-1")
+    assert state is not None
+    assert state.retired_at == retire_scan
 
     # A replacement node reusing the hostname rejoins the expected set and
     # alerts again from a clean consecutive-scan count.
