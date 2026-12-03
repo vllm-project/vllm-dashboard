@@ -734,6 +734,43 @@ def _plan_gpu_dead_memory(
     )
 
 
+def _pool_gpu_floor(
+    host: str,
+    pools: Mapping[str, tuple[str, str]],
+    states: Mapping[tuple[str, str], InfraSubjectState],
+) -> int:
+    """The GPU-count baseline most of a host's pool peers keep, else 0.
+
+    A host's own baseline starts at its first reading, so a node created or
+    renamed with a GPU already missing would learn the short count as normal.
+
+    Args:
+        host: The host whose floor to find.
+        pools: host -> (cluster, pool) for every pilot host.
+        states: Durable subject state, holding each host's `baseline_gpus`.
+
+    Returns:
+        The baseline more than half of the host's pool peers keep, else 0.
+        A peer with no baseline yet counts as 0, so one early peer cannot
+        decide for the pool.
+    """
+    if host not in pools:
+        return 0
+    pool = pools[host][1]
+    peer_baselines: list[int] = []
+    for other, (_, other_pool) in pools.items():
+        if other == host or other_pool != pool:
+            continue
+        state = states.get((InfraAlertType.GPU_COUNT.value, f"gpu-count:{other}"))
+        peer_baselines.append(
+            int(state.details.get("baseline_gpus") or 0) if state else 0
+        )
+    if not peer_baselines:
+        return 0
+    value, votes = Counter(peer_baselines).most_common(1)[0]
+    return value if votes * 2 > len(peer_baselines) else 0
+
+
 def _plan_gpu_count(
     *,
     now: datetime,
@@ -741,6 +778,7 @@ def _plan_gpu_count(
     gpu_counts: list[GpuCountObservation],
     states: Mapping[tuple[str, str], InfraSubjectState],
     open_episodes: Mapping[tuple[str, str], InfraAlertEpisode],
+    pools: Mapping[str, tuple[str, str]],
 ) -> InfraScanPlan:
     out_states: list[InfraSubjectState] = []
     opened: list[InfraAlertEpisode] = []
@@ -756,9 +794,12 @@ def _plan_gpu_count(
         # rolling-window baseline would absorb the missing GPU once the window
         # passed and silently resolve the episode — the exact blindness this
         # alert exists to remove. Ratcheting also means a host's first scan can
-        # never breach, and genuinely added capacity raises the bar instead.
+        # never breach on its own readings; the pool floor covers a host that
+        # first reports short. Genuinely added capacity raises the bar instead.
         baseline = max(
-            int(state.details.get("baseline_gpus") or 0), reading.observed_gpus
+            int(state.details.get("baseline_gpus") or 0),
+            reading.observed_gpus,
+            _pool_gpu_floor(reading.hostname, pools, states),
         )
         missing = baseline - reading.observed_gpus
         details = {
@@ -1296,6 +1337,7 @@ def plan_trigger_rules(
             baseline = max(
                 int(previous.details.get("baseline_gpus") or 0) if previous else 0,
                 observed.observed_gpus,
+                _pool_gpu_floor(host, pools, states),
             )
             missing = baseline - observed.observed_gpus
             if check(
@@ -2062,6 +2104,7 @@ def plan_infra_scan(
                 gpu_counts=gpu_counts,
                 states=states,
                 open_episodes=open_episodes,
+                pools={**(out_of_ci_pools or {}), **(pools or {})},
             )
         )
     return InfraScanPlan(
