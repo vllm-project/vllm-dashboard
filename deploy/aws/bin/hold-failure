@@ -12,6 +12,10 @@ once the unit has kept failing for 10 minutes; a run holds only when every
 error it recorded is a timeout. Anything else posts at once:
 another error, a daily unit (which would otherwise wait a day), or an episode
 whose message is already open.
+
+triage-ingest holds GitHub's 502/503/504 for 30 minutes: the worker already
+retries each query, so a run that still fails means an outage of minutes, and
+ingest catches up on its next good run.
 """
 
 import json
@@ -20,18 +24,19 @@ import sys
 import time
 from datetime import datetime, timezone
 
-HOLD_SECONDS = 600
-# Units that run at least every 5 minutes, so a held timeout either clears or
-# posts within the hold.
-HOLD_UNITS = {
-    "alerting-infra.service",
-    "alerting-main-ci.service",
-    "alerting-h200-pauser.service",
-}
-TIMEOUTS = (
+DB_TIMEOUTS = (
     "canceling statement due to statement timeout",
     "The read operation timed out",
 )
+GITHUB_5XX = ("GraphQL: HTTP 502", "GraphQL: HTTP 503", "GraphQL: HTTP 504")
+# Units that run at least every 5 minutes, so a held blip either clears or
+# posts within the hold: how long each holds, and which errors count.
+HOLDS = {
+    "alerting-infra.service": (600, DB_TIMEOUTS),
+    "alerting-main-ci.service": (600, DB_TIMEOUTS),
+    "alerting-h200-pauser.service": (600, DB_TIMEOUTS),
+    "alerting-triage-ingest.service": (1800, GITHUB_5XX),
+}
 
 unit, failure_file, state_path = sys.argv[1:4]
 now = float(os.environ.get("HOLD_FAILURE_NOW") or time.time())
@@ -51,10 +56,10 @@ except OSError:
 since_epoch = float(state.get("since_epoch", now))
 if (
     "ts" in state
-    or unit not in HOLD_UNITS
+    or unit not in HOLDS
     or not errors
-    or not all(any(timeout in error for timeout in TIMEOUTS) for error in errors)
-    or now - since_epoch >= HOLD_SECONDS
+    or not all(any(blip in error for blip in HOLDS[unit][1]) for error in errors)
+    or now - since_epoch >= HOLDS[unit][0]
 ):
     sys.exit(1)
 

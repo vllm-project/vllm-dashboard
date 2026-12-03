@@ -624,6 +624,31 @@ def test_only_timeouts_of_the_frequent_units_wait(tmp_path: Path) -> None:
     assert _hold(tmp_path, "alerting-infra.service", "HTTP 401", held, T0 + 60) == (1, held)
 
 
+def test_triage_ingest_waits_out_a_github_outage_for_thirty_minutes(tmp_path: Path) -> None:
+    """GraphQL 502s failed three runs over 10 minutes, then the unit passed on
+    its own: a 10-minute hold would still have posted at the third run."""
+    unit = "alerting-triage-ingest.service"
+    state = None
+    for minutes, error in ((0, "GraphQL: HTTP 502"), (10, "GraphQL: HTTP 504"), (29, "GraphQL: HTTP 503")):
+        code, state = _hold(tmp_path, unit, error, state, T0 + minutes * 60)
+        assert code == 0, minutes
+    assert state["count"] == 3
+    assert _hold(tmp_path, unit, "GraphQL: HTTP 502", state, T0 + 1800) == (1, state)
+
+    # Other GitHub errors are not a blip, and other units don't hold a 5xx.
+    assert _hold(tmp_path, unit, "GraphQL: HTTP 401", None, T0) == (1, None)
+    assert _hold(tmp_path, unit, "GraphQL: Something went wrong", None, T0) == (1, None)
+    # Ingest holds only GitHub's 5xx, not the database timeouts the scans hold.
+    assert _hold(tmp_path, unit, TIMEOUT, None, T0) == (1, None)
+    assert _hold(tmp_path, unit, "GraphQL: The read operation timed out", None, T0) == (1, None)
+    # ...and the scans don't hold GitHub's 5xx.
+    assert _hold(tmp_path, "alerting-infra.service", "GraphQL: HTTP 502", None, T0) == (1, None)
+    assert _hold(tmp_path, "alerting-triage-route.service", "GraphQL: HTTP 502", None, T0) == (1, None)
+    # The 10-minute units keep their 10 minutes.
+    held = {"since": "2026-10-22 07:20 UTC", "since_epoch": T0, "count": 1}
+    assert _hold(tmp_path, "alerting-infra.service", TIMEOUT, held, T0 + 600) == (1, held)
+
+
 def test_an_open_message_is_always_updated(tmp_path: Path) -> None:
     posted = {"ts": "1.2", "channel": "C1", "text": "x", "since": "s", "count": 3}
     assert _hold(tmp_path, "alerting-infra.service", TIMEOUT, posted, T0) == (1, posted)
