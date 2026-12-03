@@ -800,6 +800,10 @@ K8S_NODE_QUEUES = {"inf-4x8h100-": "mithril-h100-pool", "dgxb200-": "b200-k8s"}
 READING_MAX_AGE = timedelta(seconds=60)
 # Host faults need this many consecutive scans that each fail a fresh reading.
 HOST_FAULT_CHECKS = 2
+# A full disk needs one more. A Kubernetes node's disk fills during image
+# pulls until the kubelet's next image cleanup (every 5 minutes), and two
+# scans 5 minutes apart can both land inside one such spike.
+DISK_FAULT_CHECKS = 3
 # A Kubernetes node's nvidia-smi can block for minutes behind another
 # process's driver teardown while its GPUs keep working. DCGM reads the GPUs
 # by another path, so a hang counts only when some GPU's DCGM power reading
@@ -915,7 +919,7 @@ def plan_trigger_rules(
 
     GPU hardware faults trip on first sight: one fresh reading, or one Xid
     in the last day. Host faults trip on HOST_FAULT_CHECKS consecutive scans
-    that each see the fault on a fresh reading no earlier scan used; a missing
+    (DISK_FAULT_CHECKS for a full disk) that each see the fault on a fresh reading no earlier scan used; a missing
     or reused reading neither advances nor resets the streak, kept per host
     and rule in subject state. Hardware decisions come first, so they win
     when one host trips several rules.
@@ -956,7 +960,13 @@ def plan_trigger_rules(
         if episode.details.get("stage") == "resolve_requested"
     }
 
-    def check(host: str, rule: str, failing: bool | None, at: datetime | None) -> bool:
+    def check(
+        host: str,
+        rule: str,
+        failing: bool | None,
+        at: datetime | None,
+        needed: int = HOST_FAULT_CHECKS,
+    ) -> bool:
         """Advance one host-fault streak; True when it trips this scan."""
         key = (kind, f"rule:{rule}:{host}")
         state = states.get(key, InfraSubjectState(*key))
@@ -973,7 +983,7 @@ def plan_trigger_rules(
         out_states.append(
             replace(state, consecutive_breaches=streak, last_reported_at=at)
         )
-        return streak >= (1 if host in waiting else HOST_FAULT_CHECKS)
+        return streak >= (1 if host in waiting else needed)
 
     for fault in sorted(gpu_faults, key=lambda r: (r.hostname, r.gpu_index)):
         if fault.hostname not in pools or not fresh(fault.reported_at):
@@ -1161,13 +1171,20 @@ def plan_trigger_rules(
             ]
             full = [m for m in mounts if m.used_percent >= disk.threshold_value]
             at = max((m.reported_at for m in mounts), default=None)
-            if check(host, "disk", bool(full) if mounts else None, at) and at:
+            failing = bool(full) if mounts else None
+            if check(host, "disk", failing, at, DISK_FAULT_CHECKS) and at:
                 worst = max(full, key=lambda m: m.used_percent)
+                disk_checks = (
+                    checks
+                    if host in waiting
+                    else f"on {DISK_FAULT_CHECKS} consecutive checks"
+                )
                 decide(
                     host,
                     "disk",
-                    f"disk {worst.mount_point} at {worst.used_percent:.0f}% "
-                    f"used {checks}",
+                    # A Kubernetes node's reporter sends no mount point.
+                    f"disk {worst.mount_point or worst.device} at "
+                    f"{worst.used_percent:.0f}% used {disk_checks}",
                     mount_point=worst.mount_point,
                     used_percent=round(worst.used_percent, 1),
                     threshold_percent=disk.threshold_value,

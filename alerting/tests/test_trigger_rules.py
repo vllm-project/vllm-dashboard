@@ -669,11 +669,33 @@ def disk_mount(
     )
 
 
-def test_a_full_local_disk_trips_on_two_checks_and_a_shared_volume_never() -> None:
+def test_a_full_local_disk_trips_on_three_checks_and_a_shared_volume_never() -> None:
     scans = Scans()
     assert scans.run(disk_mounts=[disk_mount(scans)]) == []
+    assert scans.run(disk_mounts=[disk_mount(scans)]) == []
     [decision] = scans.run(disk_mounts=[disk_mount(scans)])
-    assert decision.reason == "disk /mnt/local at 95% used on 2 consecutive checks"
+    assert decision.reason == "disk /mnt/local at 95% used on 3 consecutive checks"
+
+
+def test_a_disk_spike_seen_by_two_checks_does_not_trip() -> None:
+    # An image pull fills the disk until the kubelet's next image cleanup,
+    # which two scans five minutes apart can both catch.
+    scans = Scans()
+    for _ in range(2):
+        assert scans.run(disk_mounts=[disk_mount(scans)]) == []
+        assert scans.run(disk_mounts=[disk_mount(scans)]) == []
+        assert scans.run(disk_mounts=[disk_mount(scans, used=40.0)]) == []
+
+
+def test_a_disk_with_no_mount_point_is_named_by_its_device() -> None:
+    scans = Scans()
+    for _ in range(2):
+        assert scans.run(disk_mounts=[disk_mount(scans, mount_point="")]) == []
+    [decision] = scans.run(disk_mounts=[disk_mount(scans, mount_point="")])
+    assert decision.reason == (
+        "disk /dev/nvme0n1 at 95% used on 3 consecutive checks"
+    )
+    assert decision.evidence["mount_point"] == ""
 
     shared = Scans()
     for _ in range(3):
@@ -685,8 +707,24 @@ def test_a_full_local_disk_trips_on_two_checks_and_a_shared_volume_never() -> No
         assert disabled.run(disk_mounts=[disk_mount(disabled)]) == []
 
 
+def test_a_full_disk_after_a_resolve_trips_on_one_check() -> None:
+    scans = Scans()
+    scans.open_episodes[("quarantine", "gpu-node-7")] = InfraAlertEpisode(
+        alert_type="quarantine",
+        subject_key="gpu-node-7",
+        opened_at=START,
+        details={
+            "stage": "resolve_requested",
+            "resolve_requested_at": (START - timedelta(minutes=1)).isoformat(),
+        },
+    )
+    [decision] = scans.run(disk_mounts=[disk_mount(scans)])
+    assert decision.reason == "disk /mnt/local at 95% used after its resolve"
+
+
 def test_a_disk_at_exactly_the_threshold_trips() -> None:
     scans = Scans()
+    assert scans.run(disk_mounts=[disk_mount(scans, used=90.0)]) == []
     assert scans.run(disk_mounts=[disk_mount(scans, used=90.0)]) == []
     assert rules(scans.run(disk_mounts=[disk_mount(scans, used=90.0)])) == [
         ("gpu-node-7", "disk")
@@ -703,8 +741,9 @@ def test_the_disk_decision_names_the_fullest_mount() -> None:
         ]
 
     assert scans.run(disk_mounts=mounts()) == []
+    assert scans.run(disk_mounts=mounts()) == []
     [decision] = scans.run(disk_mounts=mounts())
-    assert decision.reason == "disk /mnt/scratch at 97% used on 2 consecutive checks"
+    assert decision.reason == "disk /mnt/scratch at 97% used on 3 consecutive checks"
     assert decision.evidence["rule"] == "disk"
     assert decision.evidence["used_percent"] == 97.1
     assert decision.evidence["threshold_percent"] == 90
@@ -715,6 +754,7 @@ def test_a_zero_size_mount_is_unread_but_any_real_size_counts() -> None:
     for _ in range(3):
         assert scans.run(disk_mounts=[disk_mount(scans, used=0, total=0)]) == []
     tiny = Scans()
+    assert tiny.run(disk_mounts=[disk_mount(tiny, used=100, total=1)]) == []
     assert tiny.run(disk_mounts=[disk_mount(tiny, used=100, total=1)]) == []
     assert len(tiny.run(disk_mounts=[disk_mount(tiny, used=100, total=1)])) == 1
 

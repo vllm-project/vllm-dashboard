@@ -113,7 +113,9 @@ from migration 0036), whatever domain it used.
   on 3 of one Xid on one GPU in 24 h, or on 1 within 24 h of the host's
   last resolve (`xid_probation`).
 - Host faults, on 2 consecutive scans that each read a fresh (≤ 60 s),
-  unused reading: GPU hang, all network probes failing while most of the
+  unused reading (3 for a local disk at the alert threshold, so an image
+  pull that fills a Kubernetes node until the kubelet's next cleanup
+  doesn't count): GPU hang, all network probes failing while most of the
   pool passes, disk and dead-process GPU memory at the alert thresholds,
   an unhealthy GPU fabric (Kubernetes pools; the reporter's `fabric_ok`:
   every GPU's fabric state is Completed with status Success, health not
