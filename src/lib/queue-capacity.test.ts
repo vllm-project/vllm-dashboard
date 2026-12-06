@@ -34,22 +34,25 @@ function metric(
 
 test("node reallocations update queue limits and conserve GPU equivalents", () => {
   for (const [queue, maxInFlight] of Object.entries({
-    amd_mi250: 26,
-    amd_mi300_1: 240,
+    amd_mi300_1: 192,
     amd_mi300_2: 30,
-    amd_mi355_1: 64,
+    amd_mi300_4: 15,
+    amd_mi300_8: 2,
+    amd_mi300_dpx: 120,
+    amd_mi355_1: 56,
     amd_mi355_2: 28,
-    amd_mi355_4: 38,
-    amd_mi355_8: 2,
+    amd_mi355_4: 36,
+    amd_mi355_8: 4,
     mi355_perf_eval: 3,
     mi300_perf_eval: 1,
   })) {
     assert.equal(getQueueCapacity(queue)!.maxInFlight, maxInFlight, queue);
   }
   const mi355 = getQueueCapacity("amd_mi355_4")!;
-  assert.equal(mi355.gpuCount, 152);
-  assert.equal(mi355.nodeEquivalent, 19);
+  assert.equal(mi355.gpuCount, 144);
+  assert.equal(mi355.nodeEquivalent, 18);
   assert.equal(mi355.allocations.length, 1);
+  assert.equal(getQueueCapacity("amd_mi300_dpx")!.nodeEquivalent, 7.5);
 
   const familyTotals = new Map<string, number>();
   for (const row of QUEUE_CAPACITY) {
@@ -61,9 +64,41 @@ test("node reallocations update queue limits and conserve GPU equivalents", () =
   assert.deepEqual(Object.fromEntries(familyTotals), {
     MI250: 25.75,
     "AMD CPU": 3.75,
-    MI300: 49,
+    MI300: 49.5,
     MI355: 54,
   });
+});
+
+test("a unified queue's limit is the sum of its pool's per-size limits", () => {
+  for (const [queue, maxInFlight, gpuCount] of [
+    ["amd_mi250", 120, 206],
+    ["amd_mi300", 239, 328],
+    ["amd_mi355", 124, 288],
+  ] as const) {
+    const capacity = getQueueCapacity(queue)!;
+    assert.equal(capacity.maxInFlight, maxInFlight, queue);
+    assert.equal(capacity.gpuCount, gpuCount, queue);
+    assert.equal(capacity.nodeEquivalent, gpuCount / 8, queue);
+    assert.equal(capacity.gpusPerJob, null, queue);
+    assert.equal(capacity.allocations.length, 4, queue);
+  }
+  assert.equal(new Set(QUEUE_CAPACITY.map((row) => row.id)).size, QUEUE_CAPACITY.length);
+});
+
+test("a unified queue and its per-size queues count their shared pool once", () => {
+  const perSize = ["amd_mi300_1", "amd_mi300_2", "amd_mi300_4", "amd_mi300_8"];
+  const split = summarizeQueues(perSize.map((queue) => metric(queue)));
+  const both = summarizeQueues(
+    [...perSize, "amd_mi300"].map((queue) => metric(queue)),
+  );
+  assert.equal(split.maxInFlight, 239);
+  assert.equal(both.maxInFlight, 239);
+  assert.equal(both.knownQueueCount, 5);
+  assert.equal(both.knownRunning, 25);
+  assert.equal(
+    summarizeQueues([metric("amd_mi300"), metric("amd_mi300_2")]).maxInFlight,
+    239,
+  );
 });
 
 test("DPX records 15 eight-GPU nodes independently of its 240-job limit", () => {
@@ -223,7 +258,7 @@ test("wait P95 accepts real zero and rejects missing or invalid measurements", (
   );
 });
 
-test("ROCm view preserves exclusions and the reallocated 687-job limit", () => {
+test("ROCm view preserves exclusions and the reallocated 843-job limit", () => {
   const excluded = [
     "amd_gfx950",
     "amd_mi250_1",
@@ -262,8 +297,8 @@ test("ROCm view preserves exclusions and the reallocated 687-job limit", () => {
 
   const inventory = QUEUE_CAPACITY.map((row) => metric(row.queue));
   const rocm = summarizeQueues(filterQueues(inventory, "rocm"));
-  assert.equal(rocm.maxInFlight, 687);
-  assert.equal(summarizeQueues(inventory).maxInFlight, 721);
+  assert.equal(rocm.maxInFlight, 843);
+  assert.equal(summarizeQueues(inventory).maxInFlight, 877);
 });
 
 test("utilization compares running jobs with supplied queue concurrency limits", () => {
@@ -278,7 +313,7 @@ test("utilization compares running jobs with supplied queue concurrency limits",
   ];
   const summary = summarizeQueues(rows);
   assert.equal(summary.running, 45);
-  assert.equal(summary.jobLimitUtilization, (45 / 58) * 100);
+  assert.equal(summary.jobLimitUtilization, (45 / 152) * 100);
   assert.equal(summary.knownQueueCount, 3);
   assert.equal(summary.nearLimitQueueCount, 2);
 });
@@ -414,14 +449,14 @@ test("history uses the latest per-queue reading and ignores unselected queues", 
 test("new, retired, and unobserved queues do not erase available traffic or inflate capacity", () => {
   const history = buildTrafficHistory(
     [
-      snapshot("amd_mi250", "12:00:00", 13),
-      snapshot("amd_mi355_4", "12:10:00", 19),
+      snapshot("amd_mi250", "12:00:00", 60),
+      snapshot("amd_mi355_4", "12:10:00", 18),
     ],
     5,
     ["amd_mi250", "amd_mi355_4", "amd_mi300_1"],
   );
-  assert.deepEqual(history.map((point) => point.running), [13, null, 19]);
-  assert.deepEqual(history.map((point) => point.maxInFlight), [26, null, 38]);
+  assert.deepEqual(history.map((point) => point.running), [60, null, 18]);
+  assert.deepEqual(history.map((point) => point.maxInFlight), [120, null, 36]);
   assert.deepEqual(history.map((point) => point.limitUtilization), [50, null, 50]);
   assert.deepEqual(history.map((point) => point.observedQueueCount), [1, 0, 1]);
   assert.ok(history.every((point) => point.expectedQueueCount === 3));

@@ -32,7 +32,10 @@ export interface QueueMetric {
 
 export interface CapacityAllocation {
   id: string;
+  /** Queue the allocation is listed under; the first of `queues`. */
   queue: string;
+  /** Every queue whose jobs run on this allocation. */
+  queues: readonly string[];
   family: AmdHardwareFamily;
   maxInFlight: number;
   gpusPerJob: number | null;
@@ -41,17 +44,19 @@ export interface CapacityAllocation {
 }
 
 function allocation(
-  queue: string,
+  id: string,
   family: AmdHardwareFamily,
   maxInFlight: number,
   gpusPerJob: number | null,
   gpuCount: number | null = gpusPerJob === null
     ? null
     : maxInFlight * gpusPerJob,
+  queues: readonly string[] = [id],
 ): CapacityAllocation {
   return {
-    id: queue,
-    queue,
+    id,
+    queue: queues[0],
+    queues,
     family,
     maxInFlight,
     gpusPerJob,
@@ -65,20 +70,31 @@ function allocation(
   };
 }
 
+/** One allocation per GPU size of a pool that a unified queue draws on. */
+function sized(
+  family: AmdHardwareFamily,
+  prefix: string,
+  limits: readonly [number, number, number, number],
+  queues: (id: string) => readonly string[],
+): CapacityAllocation[] {
+  return [1, 2, 4, 8].map((gpus, index) => {
+    const id = `${prefix}_${gpus}`;
+    return allocation(id, family, limits[index], gpus, undefined, queues(id));
+  });
+}
+
 // User-supplied allocation table. GPU node equivalents assume eight GPUs;
-// CPU host equivalents use the table's eight jobs per host.
+// CPU host equivalents use the table's eight jobs per host. A unified queue
+// (amd_mi250, amd_mi300, amd_mi355) runs every GPU size on one node pool, so
+// its limit is the sum of the pool's per-size limits: the most jobs the pool
+// holds at the planned size mix.
 export const QUEUE_CAPACITY: readonly CapacityAllocation[] = [
-  allocation("amd_mi250", "MI250", 26, null, 206),
+  ...sized("MI250", "amd_mi250", [78, 24, 16, 2], () => ["amd_mi250"]),
   allocation("amd-cpu", "AMD CPU", 30, null),
-  allocation("amd_mi300_1", "MI300", 240, 1),
-  allocation("amd_mi300_2", "MI300", 30, 2),
-  allocation("amd_mi300_4", "MI300", 17, 4),
-  allocation("amd_mi300_8", "MI300", 2, 8),
+  ...sized("MI300", "amd_mi300", [192, 30, 15, 2], (id) => ["amd_mi300", id]),
+  allocation("amd_mi300_dpx", "MI300", 120, null, 60),
   allocation("mi300_perf_eval", "MI300", 1, 8),
-  allocation("amd_mi355_1", "MI355", 64, 1),
-  allocation("amd_mi355_2", "MI355", 28, 2),
-  allocation("amd_mi355_4", "MI355", 38, 4),
-  allocation("amd_mi355_8", "MI355", 2, 8),
+  ...sized("MI355", "amd_mi355", [56, 28, 36, 4], (id) => ["amd_mi355", id]),
   allocation("amd_mi355_dpx", "MI355", 240, null, 120),
   allocation("mi355_perf_eval", "MI355", 3, 8),
 ];
@@ -101,14 +117,18 @@ export function canonicalQueue(queue: string): string {
 /** Look up supplied allocations; unknown limits remain unknown. */
 export function getQueueCapacity(queue: string): QueueCapacity | null {
   const canonical = canonicalQueue(queue);
-  const allocations = QUEUE_CAPACITY.filter(
-    (row) => row.queue === canonical,
+  const allocations = QUEUE_CAPACITY.filter((row) =>
+    row.queues.includes(canonical),
   );
   if (allocations.length === 0) return null;
   return {
     family: allocations[0].family,
     maxInFlight: allocations.reduce((sum, row) => sum + row.maxInFlight, 0),
-    gpusPerJob: allocations[0].gpusPerJob,
+    gpusPerJob: allocations.every(
+      (row) => row.gpusPerJob === allocations[0].gpusPerJob,
+    )
+      ? allocations[0].gpusPerJob
+      : null,
     gpuCount: allocations.every((row) => row.gpuCount !== null)
       ? allocations.reduce((sum, row) => sum + row.gpuCount!, 0)
       : null,
@@ -284,6 +304,7 @@ export function summarizeQueues(
   let nearLimitQueueCount = 0;
   let waitingQueueCount = 0;
   const unknownQueues: string[] = [];
+  const counted = new Set<string>();
   const readings = uniqueQueueReadings(rows);
 
   for (const row of readings) {
@@ -301,7 +322,12 @@ export function summarizeQueues(
       continue;
     }
     knownQueueCount += 1;
-    maxInFlight += capacity.maxInFlight;
+    // A unified queue and its per-size queues share allocations.
+    for (const share of capacity.allocations) {
+      if (counted.has(share.id)) continue;
+      counted.add(share.id);
+      maxInFlight += share.maxInFlight;
+    }
     knownRunning += row.jobs_running;
     if (row.jobs_running / capacity.maxInFlight >= 0.9)
       nearLimitQueueCount += 1;
