@@ -36,7 +36,7 @@ export interface CapacityAllocation {
   queue: string;
   /** Every queue whose jobs run on this allocation. */
   queues: readonly string[];
-  family: AmdHardwareFamily;
+  family: AmdHardwareFamily | "Other ROCm";
   maxInFlight: number;
   gpusPerJob: number | null;
   gpuCount: number | null;
@@ -45,7 +45,7 @@ export interface CapacityAllocation {
 
 function allocation(
   id: string,
-  family: AmdHardwareFamily,
+  family: AmdHardwareFamily | "Other ROCm",
   maxInFlight: number,
   gpusPerJob: number | null,
   gpuCount: number | null = gpusPerJob === null
@@ -64,7 +64,9 @@ function allocation(
     nodeEquivalent:
       family === "AMD CPU"
         ? maxInFlight / 8
-        : gpuCount === null
+        : family === "Other ROCm"
+          ? maxInFlight
+          : gpuCount === null
           ? null
           : gpuCount / 8,
   };
@@ -87,7 +89,8 @@ function sized(
 // CPU host equivalents use the table's eight jobs per host. A unified queue
 // (amd_mi250, amd_mi300, amd_mi355) runs every GPU size on one node pool, so
 // its limit is the sum of the pool's per-size limits: the most jobs the pool
-// holds at the planned size mix.
+// holds at the planned size mix. The gfx queues are assumed to be three
+// single-GPU nodes each, one job per node.
 export const QUEUE_CAPACITY: readonly CapacityAllocation[] = [
   ...sized("MI250", "amd_mi250", [78, 24, 16, 2], () => ["amd_mi250"]),
   allocation("amd-cpu", "AMD CPU", 30, null),
@@ -97,10 +100,12 @@ export const QUEUE_CAPACITY: readonly CapacityAllocation[] = [
   ...sized("MI355", "amd_mi355", [56, 28, 36, 4], (id) => ["amd_mi355", id]),
   allocation("amd_mi355_dpx", "MI355", 240, null, 120),
   allocation("mi355_perf_eval", "MI355", 3, 8),
+  allocation("amd_gfx1151", "Other ROCm", 3, 1),
+  allocation("amd_gfx1201", "Other ROCm", 3, 1),
 ];
 
 export interface QueueCapacity {
-  family: AmdHardwareFamily;
+  family: AmdHardwareFamily | "Other ROCm";
   maxInFlight: number;
   gpusPerJob: number | null;
   gpuCount: number | null;

@@ -66,7 +66,14 @@ test("node reallocations update queue limits and conserve GPU equivalents", () =
     "AMD CPU": 3.75,
     MI300: 49.5,
     MI355: 54,
+    "Other ROCm": 6,
   });
+  for (const queue of ["amd_gfx1151", "amd_gfx1201"]) {
+    const gfx = getQueueCapacity(queue)!;
+    assert.equal(gfx.maxInFlight, 3, queue);
+    assert.equal(gfx.nodeEquivalent, 3, queue);
+    assert.equal(queueFamily(queue), "Other ROCm", queue);
+  }
 });
 
 test("a unified queue's limit is the sum of its pool's per-size limits", () => {
@@ -258,7 +265,7 @@ test("wait P95 accepts real zero and rejects missing or invalid measurements", (
   );
 });
 
-test("ROCm view preserves exclusions and the reallocated 843-job limit", () => {
+test("ROCm view preserves exclusions and the reallocated 849-job limit", () => {
   const excluded = [
     "amd_gfx950",
     "amd_mi250_1",
@@ -297,8 +304,8 @@ test("ROCm view preserves exclusions and the reallocated 843-job limit", () => {
 
   const inventory = QUEUE_CAPACITY.map((row) => metric(row.queue));
   const rocm = summarizeQueues(filterQueues(inventory, "rocm"));
-  assert.equal(rocm.maxInFlight, 843);
-  assert.equal(summarizeQueues(inventory).maxInFlight, 877);
+  assert.equal(rocm.maxInFlight, 849);
+  assert.equal(summarizeQueues(inventory).maxInFlight, 883);
 });
 
 test("utilization compares running jobs with supplied queue concurrency limits", () => {
