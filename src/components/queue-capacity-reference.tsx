@@ -23,14 +23,12 @@ export function QueueCapacityReference({
   family,
   queue,
 }: QueueCapacityReferenceProps) {
-  const selectedQueue = queue
-    ? getQueueCapacity(queue)?.allocations[0].queue
-    : null;
+  const selected = queue ? (getQueueCapacity(queue)?.allocations ?? []) : null;
   const inventory = filterQueues(QUEUE_CAPACITY, group);
   const rows = inventory.filter(
     (row) =>
       (family === "all" || row.family === family) &&
-      (!queue || row.queue === selectedQueue),
+      (!selected || selected.includes(row)),
   );
   const families = [...new Set(rows.map((row) => row.family))];
   const groupLabel =
@@ -54,14 +52,17 @@ export function QueueCapacityReference({
         </span>
         <span className="text-xs text-zinc-500 dark:text-zinc-400">
           {groupLabel} view inventory · {rows.length}{" "}
-          {rows.length === 1 ? "queue" : "queues"}
+          {rows.length === 1 ? "allocation" : "allocations"}
         </span>
       </summary>
 
       <div className="border-t border-zinc-100 px-5 pb-5 pt-4 dark:border-zinc-800">
         <p className="max-w-4xl text-xs leading-5 text-zinc-500 dark:text-zinc-400">
           These configured limits are concurrent jobs. Historical load uses the
-          current limits; earlier limit changes are not available.
+          current limits; earlier limit changes are not available. A unified
+          queue (mi250, mi300, mi355) shares one pool with its per-size queues:
+          its limit is the sum of the per-size limits, totals count the pool
+          once, and one GPU size can be full while the queue is below 100%.
         </p>
 
         {families.length > 0 && (
@@ -104,7 +105,7 @@ export function QueueCapacityReference({
                       <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
                         GPU count not configured for{" "}
                         {missingGpuAllocations
-                          .map((row) => sourceQueueLabel(row.queue))
+                          .map((row) => sourceQueueLabel(row.id))
                           .join(", ")}
                         .
                       </p>
@@ -145,7 +146,8 @@ export function QueueCapacityReference({
               </thead>
               <tbody>
                 {rows.map((row) => {
-                  const sourceLabel = sourceQueueLabel(row.queue);
+                  const sourceLabel = sourceQueueLabel(row.id);
+                  const queues = row.queues.join(", ");
                   return (
                     <tr
                       key={row.id}
@@ -157,7 +159,7 @@ export function QueueCapacityReference({
                         </span>
                         <span className="mt-0.5 block text-[11px] text-zinc-400">
                           {row.family === "AMD CPU" ? "MI250-CPU" : row.family}
-                          {sourceLabel !== row.queue && ` · ${row.queue}`}
+                          {sourceLabel !== queues && ` · ${queues}`}
                         </span>
                       </th>
                       <td className="px-3 py-2.5 text-right font-medium tabular-nums text-zinc-700 dark:text-zinc-200">
