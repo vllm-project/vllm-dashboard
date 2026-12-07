@@ -1,15 +1,21 @@
 import { NextResponse } from "next/server";
 import { queryGpuLatest } from "@/lib/gpu-data";
-import { queryHostLatest } from "@/lib/gpu-host-data";
+import { queryHostLatest, queryRetiredHosts } from "@/lib/gpu-host-data";
+import { withoutRetiredHosts } from "@/lib/gpu-host-view";
 
 export async function GET() {
   try {
-    const [latest, hosts] = await Promise.all([
+    const [latest, hosts, retiredAt] = await Promise.all([
       queryGpuLatest(),
       queryHostLatest(),
+      queryRetiredHosts(),
     ]);
     return NextResponse.json(
-      { latest, hosts, checked_at: new Date().toISOString() },
+      {
+        latest: withoutRetiredHosts(latest, retiredAt),
+        hosts: withoutRetiredHosts(hosts, retiredAt),
+        checked_at: new Date().toISOString(),
+      },
       {
         headers: {
           "Cache-Control": "public, max-age=0, must-revalidate",

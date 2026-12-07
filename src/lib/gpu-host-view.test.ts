@@ -4,6 +4,7 @@ import {
   HOST_STALE_MINUTES,
   HOST_UNREPORTING_MINUTES,
   buildHostRows,
+  withoutRetiredHosts,
   diskUsedPct,
   hostReportStatus,
   indexHostsByName,
@@ -330,4 +331,39 @@ test("sortHostRows sorts hostnames alphabetically and never mutates the input", 
     ["h200-ci-2", "h200-ci-1", "dgxb200-01"],
   );
   assert.deepEqual(rows.map((r) => r.hostname), before);
+});
+
+test("withoutRetiredHosts drops a retired host that has not reported since", () => {
+  const retiredAt = new Map([["inf-4x8h100-2", "2026-12-03T19:33:23.000Z"]]);
+  const rows = [
+    // Old name, last report before retirement: hidden.
+    { hostname: "inf-4x8h100-2", reported_at: "2026-12-01T07:24:13.000Z" },
+    // New name for the same machine, never retired: shown.
+    { hostname: "inf-4x8h100-2-r1", reported_at: "2026-12-07T16:50:00.000Z" },
+  ];
+  assert.deepEqual(
+    withoutRetiredHosts(rows, retiredAt).map((r) => r.hostname),
+    ["inf-4x8h100-2-r1"],
+  );
+});
+
+test("withoutRetiredHosts keeps a retired host that reported again", () => {
+  const retiredAt = new Map([["dgxb200-15", "2026-12-03T19:33:23.000Z"]]);
+  const rows = [
+    { hostname: "dgxb200-15", reported_at: "2026-12-07T16:50:00.000Z" },
+  ];
+  assert.equal(withoutRetiredHosts(rows, retiredAt).length, 1);
+});
+
+test("withoutRetiredHosts matches mixed-case hostnames and the exact retirement time", () => {
+  // The worker stores retired names lowercased; reporters may not.
+  const retiredAt = new Map([["dgxb200-09", "2026-12-03T19:33:23.000Z"]]);
+  const rows = [
+    { hostname: "dgxB200-09", reported_at: "2026-12-03T19:33:23.000Z" },
+    { hostname: "dgxB200-090", reported_at: "2026-12-01T00:00:00.000Z" },
+  ];
+  assert.deepEqual(
+    withoutRetiredHosts(rows, retiredAt).map((r) => r.hostname),
+    ["dgxB200-090"],
+  );
 });

@@ -57,6 +57,28 @@ function maxNullable(current: number | null, value: number | null): number | nul
   return current == null ? value : Math.max(current, value);
 }
 
+/**
+ * Drops rows of hosts the alert worker has retired (by hand after a rename, or
+ * after a week silent) and that have not reported since. A host that reports
+ * again after its retirement comes back.
+ *
+ * Args:
+ *   rows: Latest GPU or host rows.
+ *   retiredAt: Retirement time (ISO) keyed by lowercased hostname.
+ *
+ * Returns:
+ *   The rows whose host is not retired, or reported after its retirement.
+ */
+export function withoutRetiredHosts<T extends { hostname: string; reported_at: string }>(
+  rows: T[],
+  retiredAt: Map<string, string>,
+): T[] {
+  return rows.filter((row) => {
+    const retired = retiredAt.get(row.hostname.toLowerCase());
+    return retired === undefined || Date.parse(row.reported_at) > Date.parse(retired);
+  });
+}
+
 /** Collapses per-GPU rows into one row per host, sorted by hostname. */
 export function buildHostRows(
   latest: GpuLatest[],
