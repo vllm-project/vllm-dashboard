@@ -1,7 +1,8 @@
 import { unstable_cache } from "next/cache";
 import { getDb } from "@/lib/db";
 import { joinGpuHostsToAgents } from "@/lib/buildkite-agent-query";
-import { queryHostLatest } from "@/lib/gpu-host-data";
+import { queryHostLatest, queryRetiredHosts } from "@/lib/gpu-host-data";
+import { withoutRetiredHosts } from "@/lib/gpu-host-view";
 import type {
   GpuHistoryResponse,
   GpuHostAgent,
@@ -303,15 +304,22 @@ const getCachedInitialHistory = unstable_cache(
   { revalidate: 60, tags: ["gpu-history"] },
 );
 
+/** Current GPU and host rows, without hosts the alert worker retired. */
+export async function queryLatestGpuResponse(): Promise<GpuLatestResponse> {
+  const [latest, hosts, retiredAt] = await Promise.all([
+    queryGpuLatest(),
+    queryHostLatest(),
+    queryRetiredHosts(),
+  ]);
+  return {
+    ...withoutRetiredHosts(latest, hosts, retiredAt),
+    checked_at: new Date().toISOString(),
+  };
+}
+
 const getCachedInitialLatest = unstable_cache(
-  async (): Promise<GpuLatestResponse> => {
-    const [latest, hosts] = await Promise.all([
-      queryGpuLatest(),
-      queryHostLatest(),
-    ]);
-    return { latest, hosts, checked_at: new Date().toISOString() };
-  },
-  ["gpu-initial-latest-v4"],
+  queryLatestGpuResponse,
+  ["gpu-initial-latest-v5"],
   { revalidate: 30, tags: ["gpu-latest"] },
 );
 
