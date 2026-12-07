@@ -193,15 +193,11 @@ link labels or backticks render as literal text in Slack.
 
 ## Phase D — Update outputs
 
-Write `.logs/failed_tests_cache.json` with current `build_number`, current
-`commit`, and a sorted unique `failed_tests` list containing this run's hard
-failures (new + recurring) plus any baseline name still awaiting a verdict in
-this build. Do not include soft failures, and do not carry forward a baseline
-name whose job is absent from this build. Verify all three output files exist and contain
+The adapter records the next failure baseline itself, so do not write
+`.logs/failed_tests_cache.json`. Verify both output files exist and contain
 valid data:
 
 - `.logs/ci_report.txt`
-- `.logs/failed_tests_cache.json`
 - `.logs/suspicious_prs.json`
 
 Then update memory, which is the step that makes the next run better than this

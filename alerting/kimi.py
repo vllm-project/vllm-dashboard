@@ -36,7 +36,7 @@ KIMI_ANALYZER_PROMPT = (
     "all phases (A through D) from the instructions. Read "
     ".logs/nightly_full.json only for Buildkite job ID lookups. Write "
     ".logs/ci_report.txt and keep it at or below 2800 characters, and update "
-    ".logs/failed_tests_cache.json and .logs/suspicious_prs.json. "
+    ".logs/suspicious_prs.json. "
     "Credentials are added to Buildkite and GitHub API requests for you; "
     "never ask for or include them. REVERT_THRESHOLD is "
     "available in the environment (default 1)."
