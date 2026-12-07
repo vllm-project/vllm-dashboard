@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeHostRow } from "./gpu-host-data";
+import { normalizeHostRow, queryRetiredHosts } from "./gpu-host-data";
 
 function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -94,4 +94,36 @@ test("normalizeHostRow keeps valid node_conditions", () => {
 test("normalizeHostRow keeps the MIG slice count, null when unread", () => {
   assert.equal(normalizeHostRow(row({ mig_slices: 32 })).mig_slices, 32);
   assert.equal(normalizeHostRow(row({ mig_slices: null })).mig_slices, null);
+});
+
+type RetiredDb = Parameters<typeof queryRetiredHosts>[0];
+
+function stubDb(run: () => Promise<unknown>): RetiredDb {
+  return (async () => run()) as unknown as RetiredDb;
+}
+
+test("queryRetiredHosts maps each retired name to its retirement time", async () => {
+  const db = stubDb(async () => [
+    { subject_key: "node-a", retired_at: new Date("2026-01-10T12:00:00.000Z") },
+  ]);
+  assert.deepEqual(
+    [...(await queryRetiredHosts(db))],
+    [["node-a", "2026-01-10T12:00:00.000Z"]],
+  );
+});
+
+test("queryRetiredHosts treats a database without the alerting tables as none retired", async () => {
+  const db = stubDb(async () => {
+    throw Object.assign(new Error('relation "alerting_infra_host_states" does not exist'), {
+      code: "42P01",
+    });
+  });
+  assert.equal((await queryRetiredHosts(db)).size, 0);
+});
+
+test("queryRetiredHosts lets any other database error reach the caller", async () => {
+  const db = stubDb(async () => {
+    throw new Error("connection terminated");
+  });
+  await assert.rejects(queryRetiredHosts(db), /connection terminated/);
 });

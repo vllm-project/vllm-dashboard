@@ -333,37 +333,66 @@ test("sortHostRows sorts hostnames alphabetically and never mutates the input", 
   assert.deepEqual(rows.map((r) => r.hostname), before);
 });
 
-test("withoutRetiredHosts drops a retired host that has not reported since", () => {
-  const retiredAt = new Map([["inf-4x8h100-2", "2026-12-03T19:33:23.000Z"]]);
-  const rows = [
-    // Old name, last report before retirement: hidden.
-    { hostname: "inf-4x8h100-2", reported_at: "2026-12-01T07:24:13.000Z" },
-    // New name for the same machine, never retired: shown.
-    { hostname: "inf-4x8h100-2-r1", reported_at: "2026-12-07T16:50:00.000Z" },
-  ];
-  assert.deepEqual(
-    withoutRetiredHosts(rows, retiredAt).map((r) => r.hostname),
-    ["inf-4x8h100-2-r1"],
+const RETIRED_AT = "2026-01-10T12:00:00.000Z";
+const BEFORE = "2026-01-08T00:00:00.000Z";
+const AFTER = "2026-01-12T00:00:00.000Z";
+
+function visibleNames(
+  latest: GpuLatest[],
+  hosts: HostLatest[],
+  retiredAt: Map<string, string>,
+): { latest: string[]; hosts: string[]; table: string[] } {
+  const out = withoutRetiredHosts(latest, hosts, retiredAt);
+  return {
+    latest: out.latest.map((r) => r.hostname),
+    hosts: out.hosts.map((r) => r.hostname),
+    // The page's host table is built from the GPU rows.
+    table: buildHostRows(out.latest, gpuType).map((r) => r.hostname),
+  };
+}
+
+test("withoutRetiredHosts hides a retired host that has not reported since", () => {
+  const retiredAt = new Map([["node-a", RETIRED_AT]]);
+  const names = visibleNames(
+    [gpu({ hostname: "node-a", reported_at: BEFORE }), gpu({ hostname: "node-b", reported_at: AFTER })],
+    [hostLatest({ hostname: "node-a", reported_at: BEFORE }), hostLatest({ hostname: "node-b", reported_at: AFTER })],
+    retiredAt,
   );
+  assert.deepEqual(names, { latest: ["node-b"], hosts: ["node-b"], table: ["node-b"] });
 });
 
-test("withoutRetiredHosts keeps a retired host that reported again", () => {
-  const retiredAt = new Map([["dgxb200-15", "2026-12-03T19:33:23.000Z"]]);
-  const rows = [
-    { hostname: "dgxb200-15", reported_at: "2026-12-07T16:50:00.000Z" },
-  ];
-  assert.equal(withoutRetiredHosts(rows, retiredAt).length, 1);
+test("withoutRetiredHosts walks a host through retired, back, and retired again", () => {
+  const gpus = [gpu({ hostname: "node-a", reported_at: BEFORE })];
+  const host = [hostLatest({ hostname: "node-a", reported_at: BEFORE })];
+  // Not retired: shown though silent (it stays badged Unreporting).
+  assert.deepEqual(visibleNames(gpus, host, new Map()).table, ["node-a"]);
+  // Retired, still silent: hidden.
+  assert.deepEqual(visibleNames(gpus, host, new Map([["node-a", RETIRED_AT]])).table, []);
+  // Back with only a heartbeat (no GPU report since): its stale GPU rows show too.
+  const heartbeat = [hostLatest({ hostname: "node-a", reported_at: AFTER })];
+  assert.deepEqual(visibleNames(gpus, heartbeat, new Map([["node-a", RETIRED_AT]])), {
+    latest: ["node-a"],
+    hosts: ["node-a"],
+    table: ["node-a"],
+  });
+  // Back with only GPU rows: shown, host row too.
+  const freshGpus = [gpu({ hostname: "node-a", reported_at: AFTER })];
+  assert.deepEqual(visibleNames(freshGpus, host, new Map([["node-a", RETIRED_AT]])).hosts, ["node-a"]);
+  // Retired again after that report: hidden again.
+  const later = "2026-01-13T00:00:00.000Z";
+  assert.deepEqual(visibleNames(freshGpus, heartbeat, new Map([["node-a", later]])).table, []);
 });
 
-test("withoutRetiredHosts matches mixed-case hostnames and the exact retirement time", () => {
+test("withoutRetiredHosts matches mixed case, whole names only, and the exact retirement time", () => {
   // The worker stores retired names lowercased; reporters may not.
-  const retiredAt = new Map([["dgxb200-09", "2026-12-03T19:33:23.000Z"]]);
-  const rows = [
-    { hostname: "dgxB200-09", reported_at: "2026-12-03T19:33:23.000Z" },
-    { hostname: "dgxB200-090", reported_at: "2026-12-01T00:00:00.000Z" },
-  ];
-  assert.deepEqual(
-    withoutRetiredHosts(rows, retiredAt).map((r) => r.hostname),
-    ["dgxB200-090"],
+  const retiredAt = new Map([["node-a", RETIRED_AT]]);
+  const names = visibleNames(
+    [gpu({ hostname: "Node-A", reported_at: RETIRED_AT }), gpu({ hostname: "node-a2", reported_at: BEFORE })],
+    [],
+    retiredAt,
   );
+  assert.deepEqual(names.latest, ["node-a2"]);
+  // A mixed-case host that reported after its retirement is back.
+  const back = visibleNames([gpu({ hostname: "Node-A", reported_at: AFTER })], [], retiredAt);
+  assert.deepEqual(back.latest, ["Node-A"]);
 });

@@ -114,8 +114,9 @@ export async function queryHostLatest(): Promise<HostLatest[]> {
  * Retirement time of every host the alert worker retired, keyed by its
  * lowercased name (the worker's `subject_key`).
  */
-export async function queryRetiredHosts(): Promise<Map<string, string>> {
-  const db = getDb();
+export async function queryRetiredHosts(
+  db: ReturnType<typeof getDb> = getDb(),
+): Promise<Map<string, string>> {
   let rows;
   try {
     rows = await db`

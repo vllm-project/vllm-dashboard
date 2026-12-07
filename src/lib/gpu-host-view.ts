@@ -58,25 +58,38 @@ function maxNullable(current: number | null, value: number | null): number | nul
 }
 
 /**
- * Drops rows of hosts the alert worker has retired (by hand after a rename, or
- * after a week silent) and that have not reported since. A host that reports
- * again after its retirement comes back.
+ * Drops hosts the alert worker has retired (by hand after a rename, or after a
+ * week silent) that have not reported since. A host's newest report across
+ * its GPU rows and its host row decides, so a host that comes back with only
+ * a heartbeat (or only GPU rows) shows again.
  *
  * Args:
- *   rows: Latest GPU or host rows.
+ *   latest: Latest per-GPU rows.
+ *   hosts: Latest host rows.
  *   retiredAt: Retirement time (ISO) keyed by lowercased hostname.
  *
  * Returns:
- *   The rows whose host is not retired, or reported after its retirement.
+ *   Both lists without the rows of hosts still retired.
  */
-export function withoutRetiredHosts<T extends { hostname: string; reported_at: string }>(
-  rows: T[],
+export function withoutRetiredHosts(
+  latest: GpuLatest[],
+  hosts: HostLatest[],
   retiredAt: Map<string, string>,
-): T[] {
-  return rows.filter((row) => {
-    const retired = retiredAt.get(row.hostname.toLowerCase());
-    return retired === undefined || Date.parse(row.reported_at) > Date.parse(retired);
-  });
+): { latest: GpuLatest[]; hosts: HostLatest[] } {
+  const newestMs = new Map<string, number>();
+  for (const row of [...latest, ...hosts]) {
+    const key = row.hostname.toLowerCase();
+    newestMs.set(key, Math.max(newestMs.get(key) ?? -Infinity, Date.parse(row.reported_at)));
+  }
+  const visible = (hostname: string): boolean => {
+    const key = hostname.toLowerCase();
+    const retired = retiredAt.get(key);
+    return retired === undefined || (newestMs.get(key) ?? -Infinity) > Date.parse(retired);
+  };
+  return {
+    latest: latest.filter((row) => visible(row.hostname)),
+    hosts: hosts.filter((row) => visible(row.hostname)),
+  };
 }
 
 /** Collapses per-GPU rows into one row per host, sorted by hostname. */
