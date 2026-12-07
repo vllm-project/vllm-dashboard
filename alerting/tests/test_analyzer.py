@@ -1265,6 +1265,7 @@ def test_baseline_comes_from_the_build_not_the_analyzers_cache_file() -> None:
     assert analysis.failure_cache.failed_tests == ("Job A",)
     assert analysis.failure_cache.build_number == 2
     assert analysis.failure_cache.commit == "commit-2"
+    assert notification_for(harness, run2.build_id).payload["text"]
 
 
 def test_oversized_analyzer_report_gets_one_bounded_rewrite() -> None:
