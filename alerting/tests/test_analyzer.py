@@ -1206,10 +1206,6 @@ def test_llm_failure_preserves_baseline_and_recovers_on_retry() -> None:
             id="oversized-report",
         ),
         pytest.param(lambda wd: None, id="no-outputs"),
-        pytest.param(
-            lambda wd: _write_cache_only(wd, failed_tests=["Wrong Job"]),
-            id="cache-mismatch",
-        ),
     ],
 )
 def test_invalid_analyzer_result_preserves_baseline(
@@ -1235,6 +1231,40 @@ def test_invalid_analyzer_result_preserves_baseline(
     assert result.status is ProcessStatus.FAILED
     assert len(harness.store.analyses()) == 1
     assert harness.new_notifications() == []
+
+
+def test_baseline_comes_from_the_build_not_the_analyzers_cache_file() -> None:
+    """Regression: the model's copy of the failure list must not decide the run.
+
+    From 2026-12-03 the Full CI model wrote a cache file that added or dropped a
+    name, and the adapter rejected the whole analysis, so the morning report
+    went out late or not at all. The adapter already knows the list, so it
+    stores its own and ignores whatever the model wrote.
+    """
+    run1 = make_run(1, RUN1_AT)
+    run2 = make_run(2, RUN2_AT)
+    harness = Harness(
+        runs=[run1, run2],
+        builds={
+            2: build_json(
+                2,
+                mostly_passing_jobs([("Job A", "failed", False)]),
+                scheduled_at=RUN2_AT,
+            )
+        },
+    )
+    harness.seed_analysis(run1, failed_tests=())
+    harness.runner.on_run(
+        lambda wd: _write_cache_only(wd, failed_tests=["Wrong Job"])
+    )
+
+    result = harness.analyze()
+
+    assert result.status is ProcessStatus.COMPLETED
+    analysis = harness.store.analyses()[-1]
+    assert analysis.failure_cache.failed_tests == ("Job A",)
+    assert analysis.failure_cache.build_number == 2
+    assert analysis.failure_cache.commit == "commit-2"
 
 
 def test_oversized_analyzer_report_gets_one_bounded_rewrite() -> None:
