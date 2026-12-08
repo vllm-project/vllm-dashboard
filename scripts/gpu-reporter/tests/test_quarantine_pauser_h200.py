@@ -553,3 +553,15 @@ def test_pauser_reports_other_paused_count_in_out_and_drained(run):
     assert run(bk_idle, dash_res_drained) == 0
     assert dash_res_drained.posts[0][1]["state"] == "drained"
     assert dash_res_drained.posts[0][1]["observed"]["otherPaused"] == 1
+
+    # An operator pause added after state already reached resolving/drained still latches once.
+    dash_post_drain = FakeDashboard([want("mithril-h200-1", "resolving", "drained")])
+    assert run(bk_idle, dash_post_drain) == 0
+    assert dash_post_drain.posts == [("mithril-h200-1", {
+        "alertId": 7, "state": "drained", "observed": {"busy": 0, "otherPaused": 1}})]
+
+    # Once hadOperatorPause is latched, resolving/drained does not repost.
+    latched = {**want("mithril-h200-1", "resolving", "drained"), "hadOperatorPause": True}
+    dash_latched = FakeDashboard([latched])
+    assert run(bk_idle, dash_latched) == 0
+    assert dash_latched.posts == []

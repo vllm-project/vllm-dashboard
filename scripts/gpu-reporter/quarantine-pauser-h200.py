@@ -284,12 +284,17 @@ class Pauser:
         if fresh:
             print(f"  DRIFT: {host}: paused {len(fresh)} new agent(s)")
         renew_ok = self.renew(agents, want)
+        other_paused = sum(1 for a in agents if a.get("paused") and not ours(a))
+        if state == "drained" and other_paused and not want.get("hadOperatorPause"):
+            if pause_ok and renew_ok:
+                self.post(host, want["alertId"], "drained",
+                          {"busy": 0, "otherPaused": other_paused})
+            return
         if state in CHECK_STATES:
             return
         if not (pause_ok and renew_ok):
             return
         busy = [a for a in agents if a.get("job")]
-        other_paused = sum(1 for a in agents if a.get("paused") and not ours(a))
         if busy:
             jobs = [a["job"].get("web_url") or a["name"] for a in busy]
             note = (f"waiting for {len(busy)} CI job(s) to finish: "

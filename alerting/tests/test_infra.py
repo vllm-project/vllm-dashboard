@@ -2454,3 +2454,99 @@ def test_open_quarantine_retains_pool_membership_past_seven_day_agent_cutoff() -
         out_of_ci_pools={},
     )
     assert preserved == {"h200-ci-1": ("h200", "h200")}
+
+
+def test_handler_retains_open_quarantine_for_xid_lookup_past_seven_day_cutoff() -> None:
+    """Handler passes >7d stopped quarantined host to xid_events so a new Xid blocks resolve."""
+    requested_at = START + timedelta(days=10)
+    reading_at = requested_at + timedelta(seconds=30)
+    now = requested_at + timedelta(minutes=1)
+
+    clock = FixedClock(now)
+    executions = InMemoryAutomationExecutionStore()
+    outbox = InMemoryOutboxStore()
+    slack = RecordingSlackPort()
+    store = InMemoryInfraStore(executions=executions, outbox=outbox)
+    store._states[(InfraAlertType.GPU_COUNT.value, "h200-ci-1")] = InfraSubjectState(
+        alert_type=InfraAlertType.GPU_COUNT.value,
+        subject_key="h200-ci-1",
+        details={"baseline_gpus": 1},
+    )
+    store._episodes.append(
+        InfraAlertEpisode(
+            alert_type=InfraAlertType.QUARANTINE.value,
+            subject_key="h200-ci-1",
+            opened_at=START,
+            details={
+                "cluster": "h200",
+                "pool": "h200",
+                "stage": "resolve_requested",
+                "reason": "Xid 79",
+                "resolve_requested_at": requested_at.isoformat(),
+                "evidence": {"rule": "xid", "gpu_index": 0},
+                "out_of_ci": False,
+            },
+            alert_id=42,
+        )
+    )
+    store._active[(InfraAlertType.QUARANTINE.value, "h200-ci-1")] = 0
+    snapshots = FixtureSnapshots()
+    snapshots.threshold_rows = []
+    snapshots.polled_at = now
+    snapshots.agents = []
+    # Last Buildkite agent snapshot is 10 days old (expired past 7-day RETIREMENT_AGE).
+    snapshots.past_agents = [("h200-ci-1-1", "h200_queue", START)]
+    snapshots.host_reports = {"h200-ci-1": reading_at}
+    snapshots.gpu_reports = {"h200-ci-1": reading_at}
+    snapshots.faults = [
+        GpuFaultObservation(
+            hostname="h200-ci-1",
+            gpu_index=0,
+            reported_at=reading_at,
+            recovery_action=None,
+            remapped_rows_failure=False,
+        )
+    ]
+    snapshots.host_fault_rows = [
+        HostFaultObservation(
+            hostname="h200-ci-1",
+            gpu_query_hung=False,
+            network_probes=None,
+            root_owned_slots=[],
+            reported_at=reading_at,
+        )
+    ]
+    snapshots.xids = [
+        XidEvent(hostname="h200-ci-1", bus_id="0000:1b:00.0", xid=79, at=reading_at)
+    ]
+    xid_lookups: list[list[str]] = []
+    orig_xid_events = snapshots.xid_events
+
+    def record_xid_events(*, hostnames: Iterable[str], since: datetime) -> list[XidEvent]:
+        names = sorted(hostnames)
+        xid_lookups.append(names)
+        return orig_xid_events(hostnames=names, since=since)
+
+    snapshots.xid_events = record_xid_events  # type: ignore[method-assign]
+
+    runtime = AlertingRuntime(
+        executions=executions,
+        outbox=outbox,
+        slack=slack,
+        clock=clock,
+        handlers={
+            "infra_scan": InfraScanHandler(
+                hosts=FixtureHosts(["h200-ci-1"]),
+                snapshots=snapshots,
+                store=store,
+                clock=clock,
+                quarantine_live_clusters=frozenset({"h200"}),
+            )
+        },
+        alert_path=None,
+    )
+    scan(runtime, now)
+    assert xid_lookups == [["h200-ci-1"]]
+    [episode] = store.open_episodes()
+    assert episode.details["stage"] == "quarantined"
+    assert episode.details["verify_check"] == "reading"
