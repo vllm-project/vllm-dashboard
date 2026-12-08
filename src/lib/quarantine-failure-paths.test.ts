@@ -146,7 +146,7 @@ test("the desired set lists only open episodes, so a returned host drops out", a
 });
 
 test("desired set reports hostLocked only when host_locked_alert_id matches alert_id", async () => {
-  const { db } = recordingDb(
+  const { db, calls } = recordingDb(
     [],
     [
       {
@@ -193,6 +193,7 @@ test("desired set reports hostLocked only when host_locked_alert_id matches aler
   );
   const result = await desiredQuarantines(db, "h200");
   assert.equal(result.status, 200);
+  assert.match(calls[1].sql, /details->>'host_locked_alert_id' AS host_locked_alert_id/);
   const nodes = result.body.nodes as { host: string; hostLocked: boolean }[];
   assert.deepEqual(
     nodes.map((n) => [n.host, n.hostLocked]),
@@ -214,15 +215,19 @@ test("host lock ack stores host_locked_* without overwriting actuator_state and 
   const [setClause, whereClause] = calls[0].sql.split("WHERE");
   assert.doesNotMatch(setClause, /'actuator_state'/);
   assert.match(setClause, /details - 'host_marker_unconfirmed'/);
-  assert.match(setClause, /'host_locked_alert_id'/);
+  assert.match(setClause, /'host_locked_alert_id', \?::bigint/);
   assert.match(setClause, /'host_locked_at', now\(\)/);
+  assert.match(setClause, /'host_locked_observed', \?::jsonb/);
   assert.match(whereClause, /alert_type = 'quarantine'/);
   assert.match(whereClause, /subject_key = \?/);
   assert.match(whereClause, /status = 'open'/);
   assert.match(whereClause, /alert_id = \?/);
   assert.match(whereClause, /stage' IN \('quarantining', 'quarantined', 'resolve_requested'\)/);
-  assert.ok(calls[0].values.includes("h200-1"));
-  assert.equal(calls[0].values.filter((v) => v === 7).length, 2);
+  assert.deepEqual(calls[0].values, [7, { json: { stoppedService: true } }, "h200-1", 7]);
+
+  const withNull = recordingDb([{ alert_id: "7" }]);
+  assert.deepEqual(await recordActuatorState(withNull.db, "h200-1", 7, "locked", null), ok);
+  assert.deepEqual(withNull.calls[0].values, [7, null, "h200-1", 7]);
 
   // Reject resolving stage even while verifying.
   const rejected = recordingDb([], [{ alert_id: "7", stage: "resolving", actuator_state: "verifying" }]);
