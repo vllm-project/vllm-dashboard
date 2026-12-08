@@ -1,33 +1,39 @@
 #!/usr/bin/env python3
 """
-Return check for an H200 bare-metal host, run on the host itself.
+On-host quarantine lock and return check for an H200 bare-metal host.
 
-Runs every minute as root next to gpu-reporter. It acts only when the
-dashboard says this host is resolving and the pauser (quarantine-pauser-h200.py)
-has posted "drained": every agent is paused and none runs a job. Then it
-checks the GPUs before the pauser may lift the pauses:
+Runs every minute as root next to gpu-reporter.
 
-  1. No process holds a GPU.
-  2. nvidia-smi's recovery action and row-remap failure are clean on every
-     GPU ([N/A] counts as unsupported, not a fault).
-  3. `dcgmi diag -r QUARANTINE_VERIFY_LEVEL` passes, in the DCGM container
-     (Docker), so it doesn't depend on whatever DCGM the host has.
-     - MIG off: one diag across all GPUs.
-     - MIG on: DCGM's diag refuses a GPU split into slices, and the
-       privileged container it needs with MIG sees every GPU. So every GPU
-       has its slices removed and one whole-GPU instance created (profile
-       0), each GPU gets its own diag, and every GPU's original slices are
-       recreated. MIG mode stays on, so nothing resets the GPU. The agents find their slice by
-       order in `nvidia-smi -L` when a job starts, so new slice IDs are fine
-       as long as every GPU gets its slices back, which is checked at the
-       end.
+1. Persistent quarantine marker (while the episode is quarantining, quarantined,
+   or resolve_requested):
+   - Writes /var/lib/gpu-reporter/quarantined.json atomically and posts "locked"
+     to the dashboard. A systemd drop-in on buildkite-agent.service
+     (ConditionPathExists=!/var/lib/gpu-reporter/quarantined.json) prevents the
+     agent from starting across crashes, restarts, or reboots while the marker
+     is present.
+   - Once the dashboard reports actuatorState == "drained" and no local
+     buildkite-agent bootstrap process is running in the agent's cgroup,
+     records stoppedByQuarantine=true in the marker and stops
+     buildkite-agent.service so a pauser outage or lease expiry cannot let jobs
+     land on a broken host. An agent already stopped by a person before
+     quarantine stays marked stoppedByQuarantine=false.
 
-While it runs it posts "verifying" every minute, then "verified" or
-"verify_failed" with a note. A failure keeps the host out until a person
-resolves again, including slices that didn't come back. The result is
-saved under /var/lib/gpu-reporter, so one the dashboard didn't get is sent
-again on the next run; a check cut off midway (a reboot) is reported as a
-failure, so the host can't wait on it forever.
+2. Return check (when stage == "resolving" and actuatorState is "drained" or
+   "verifying"):
+   - Keeps the marker on disk and checks the GPUs before the pauser may lift
+     its pauses:
+     1. No process holds a GPU.
+     2. nvidia-smi's recovery action and row-remap failure are clean on every
+        GPU ([N/A] counts as unsupported, not a fault).
+     3. `dcgmi diag -r QUARANTINE_VERIFY_LEVEL` passes, in the DCGM container
+        (Docker), rebuilding MIG slices on MIG hosts.
+   - Posts "verifying" every minute, then "verified" or "verify_failed".
+
+3. Release (once no active quarantine targets this host, or stage is "would" /
+   "held", or stage == "resolving" and actuatorState == "returned"):
+   - Removes /var/lib/gpu-reporter/quarantined.json and starts
+     buildkite-agent.service only if stoppedByQuarantine is true. Fails closed
+     if the dashboard is unreachable or the marker cannot be parsed.
 
 Usage (env from /etc/gpu-reporter.env, as gpu-reporter.service):
   python3 quarantine-check-host.py [--dry-run]
@@ -38,17 +44,22 @@ Environment variables:
   QUARANTINE_HOST          - this host's name there (default: short hostname)
   QUARANTINE_VERIFY_LEVEL  - dcgmi diag run level (default 2; 0 skips the check)
   QUARANTINE_VERIFY_IMAGE  - DCGM image for the diag
+  QUARANTINE_MARKER_PATH   - persistent marker path
+                             (default /var/lib/gpu-reporter/quarantined.json)
+  QUARANTINE_AGENT_SERVICE - Buildkite systemd unit (default buildkite-agent.service)
 
---dry-run runs nothing and posts nothing; it logs whether it would check.
+--dry-run runs nothing and posts nothing; it logs what it would do.
 """
 
 import argparse
+import datetime
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 import urllib.request
@@ -60,6 +71,14 @@ HOST = os.environ.get("QUARANTINE_HOST") or socket.gethostname().lower().split("
 VERIFY_LEVEL = os.environ.get("QUARANTINE_VERIFY_LEVEL", "2")
 VERIFY_IMAGE = os.environ.get(
     "QUARANTINE_VERIFY_IMAGE", "nvcr.io/nvidia/cloud-native/dcgm:4.4.2-1-ubuntu22.04")
+MARKER_PATH = os.environ.get(
+    "QUARANTINE_MARKER_PATH", "/var/lib/gpu-reporter/quarantined.json")
+AGENT_SERVICE = os.environ.get(
+    "QUARANTINE_AGENT_SERVICE", "buildkite-agent.service")
+OUT_STAGES = ("quarantining", "quarantined", "resolve_requested")
+RELEASE_STAGES = ("would", "held")
+CGROUP_ROOT = "/sys/fs/cgroup"
+PROC_ROOT = "/proc"
 # The worker calls a check stuck once its reports stop for 10 minutes.
 HEARTBEAT_SECONDS = 60
 COMMAND_TIMEOUT = 120
@@ -253,6 +272,212 @@ def save_state(alert_id, result):
     os.replace(tmp, STATE_PATH)
 
 
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def marker_exists():
+    return os.path.lexists(MARKER_PATH)
+
+
+def load_marker(*, strict=False):
+    """Read the persistent quarantine marker.
+
+    Args:
+        strict: When True, raise on missing, unreadable, or non-object JSON
+            (fail closed on release). When False, return {} so a fresh live
+            quarantine can atomically replace a missing or damaged file.
+
+    Returns:
+        Parsed marker dict.
+    """
+    try:
+        with open(MARKER_PATH) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return {}
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError(f"{MARKER_PATH} must contain a JSON object")
+        return {}
+    return data
+
+
+def write_marker(payload):
+    """Atomically write MARKER_PATH via a unique temp file + fsync + replace."""
+    parent = os.path.dirname(MARKER_PATH) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".quarantined.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, MARKER_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass  # temp file may already be gone or uncreated
+        raise
+
+
+def remove_marker():
+    try:
+        os.unlink(MARKER_PATH)
+    except FileNotFoundError:
+        pass  # safe to run twice
+
+
+def agent_is_active():
+    """Return True if AGENT_SERVICE is active/activating, False if inactive/failed."""
+    code, out = run_cmd(["systemctl", "is-active", AGENT_SERVICE], COMMAND_TIMEOUT)
+    status = out.strip()
+    if code == 0 and status in ("active", "activating"):
+        return True
+    if status in ("inactive", "failed", "deactivating"):
+        return False
+    raise RuntimeError(
+        f"unexpected systemctl is-active {AGENT_SERVICE} result: rc={code} out={status!r}"
+    )
+
+
+def has_running_bootstrap():
+    """Return True if any buildkite-agent bootstrap runs in AGENT_SERVICE's cgroup."""
+    code, out = run_cmd(
+        ["systemctl", "show", "-p", "ControlGroup", "--value", AGENT_SERVICE],
+        COMMAND_TIMEOUT,
+    )
+    if code != 0:
+        raise RuntimeError(
+            f"systemctl show ControlGroup for {AGENT_SERVICE} failed: rc={code} {tail(out)}"
+        )
+    cgroup = out.strip()
+    if not cgroup:
+        return False
+    procs_path = os.path.join(CGROUP_ROOT, cgroup.lstrip("/"), "cgroup.procs")
+    try:
+        with open(procs_path) as f:
+            pids = f.read().split()
+    except FileNotFoundError:
+        return False
+    for pid in pids:
+        cmdline_path = os.path.join(PROC_ROOT, pid, "cmdline")
+        try:
+            with open(cmdline_path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue  # process exited between listing cgroup.procs and reading cmdline
+        argv = [part for part in raw.split(b"\x00") if part]
+        if argv and os.path.basename(argv[0]) == b"buildkite-agent" and b"bootstrap" in argv[1:]:
+            return True
+    return False
+
+
+def enforce_marker(want, dry_run):
+    """Write persistent marker, stop buildkite-agent after drain, and post locked."""
+    existing = load_marker(strict=False)
+    stopped_by_us = bool(existing.get("stoppedByQuarantine"))
+    needs_write = (not marker_exists()) or (existing.get("alertId") != want["alertId"])
+    needs_lock_post = not bool(want.get("hostLocked"))
+    drained = want.get("actuatorState") == "drained"
+
+    if dry_run:
+        actions = []
+        if needs_write:
+            actions.append(f"write {MARKER_PATH}")
+        if drained:
+            actions.append(f"stop {AGENT_SERVICE} if active and idle")
+        if needs_lock_post:
+            actions.append("post locked")
+        summary = ", ".join(actions) or "no-op"
+        print(f"DRY RUN: would {summary} on {HOST}")
+        return 0
+
+    if needs_write:
+        marker = {
+            "alertId": want["alertId"],
+            "host": HOST,
+            "reason": want.get("reason") or "",
+            "lockedAt": now_iso(),
+            "stoppedByQuarantine": stopped_by_us,
+        }
+        write_marker(marker)
+    else:
+        marker = existing
+
+    try:
+        active = agent_is_active()
+        if drained and active:
+            if has_running_bootstrap():
+                print(f"{HOST}: drained in Buildkite but local bootstrap still running; waiting")
+            else:
+                # Record stoppedByQuarantine before stopping so a crash mid-stop
+                # still restarts the agent on release.
+                marker = {**marker, "stoppedByQuarantine": True}
+                write_marker(marker)
+                code, out = run_cmd(["systemctl", "stop", AGENT_SERVICE], COMMAND_TIMEOUT)
+                if code != 0:
+                    print(
+                        f"ERROR: systemctl stop {AGENT_SERVICE} failed: rc={code} {tail(out)}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                active = False
+                stopped_by_us = True
+                print(f"{HOST}: stopped {AGENT_SERVICE} after drain")
+    except Exception as e:
+        print(f"ERROR: managing {AGENT_SERVICE} on {HOST} failed: {e}", file=sys.stderr)
+        return 1
+
+    if needs_lock_post:
+        reporter = Reporter(want["alertId"])
+        reporter.post(
+            "locked",
+            {
+                "markerPath": MARKER_PATH,
+                "agentActive": active,
+                "stoppedByQuarantine": stopped_by_us,
+            },
+        )
+        if not reporter.ok:
+            return 1
+    return 0
+
+
+def release_marker(dry_run):
+    """Remove persistent marker and restart buildkite-agent if quarantine stopped it."""
+    if not marker_exists():
+        print(f"{HOST}: nothing to check")
+        return 0
+    if dry_run:
+        print(f"DRY RUN: would release quarantine marker on {HOST}")
+        return 0
+    try:
+        marker = load_marker(strict=True)
+    except Exception as e:
+        print(f"ERROR: refusing to release unreadable marker {MARKER_PATH}: {e}", file=sys.stderr)
+        return 1
+    stopped_by_us = bool(marker.get("stoppedByQuarantine"))
+    remove_marker()
+    if stopped_by_us:
+        code, out = run_cmd(["systemctl", "start", AGENT_SERVICE], COMMAND_TIMEOUT)
+        if code != 0:
+            print(
+                f"ERROR: systemctl start {AGENT_SERVICE} failed after removing marker: "
+                f"rc={code} {tail(out)}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{HOST}: released quarantine marker and started {AGENT_SERVICE}")
+    else:
+        print(f"{HOST}: released quarantine marker (agent was not stopped by quarantine)")
+    return 0
+
+
 class Reporter:
     """Posts "verifying" every HEARTBEAT_SECONDS until stopped."""
 
@@ -294,9 +519,17 @@ def main(argv=None):
         print(f"ERROR: desired set unavailable: {e}", file=sys.stderr)
         return 1
     want = next((w for w in desired if w["host"] == HOST), None)
+    stage = (want or {}).get("stage")
     state = (want or {}).get("actuatorState")
-    if want is None or want["stage"] != "resolving" or state not in (
-            "drained", "verifying"):
+    if want is not None and stage in OUT_STAGES:
+        return enforce_marker(want, args.dry_run)
+    if (
+        want is None
+        or stage in RELEASE_STAGES
+        or (stage == "resolving" and state == "returned")
+    ):
+        return release_marker(args.dry_run)
+    if stage != "resolving" or state not in ("drained", "verifying"):
         print(f"{HOST}: nothing to check")
         return 0
     if args.dry_run:
