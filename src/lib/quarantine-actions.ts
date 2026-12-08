@@ -206,6 +206,7 @@ export async function desiredQuarantines(
       reason: string | null;
       actuator_state: string | null;
       host_locked_alert_id: string | null;
+      had_operator_pause: string | null;
       resolved_while_held: string | null;
       resolve_requested_at: string | null;
     }[]
@@ -214,6 +215,7 @@ export async function desiredQuarantines(
            details->>'reason' AS reason,
            details->>'actuator_state' AS actuator_state,
            details->>'host_locked_alert_id' AS host_locked_alert_id,
+           details->>'had_operator_pause' AS had_operator_pause,
            details->>'resolved_while_held' AS resolved_while_held,
            details->>'resolve_requested_at' AS resolve_requested_at
     FROM alerting_infra_alerts
@@ -240,6 +242,11 @@ export async function desiredQuarantines(
           row.host_locked_alert_id !== null &&
           row.host_locked_alert_id !== undefined &&
           Number(row.host_locked_alert_id) === Number(row.alert_id),
+        // H200: whether the pauser observed any non-quarantine (operator-owned)
+        // paused Buildkite agent during this episode. Sticky per episode so
+        // stopping buildkite-agent.service never causes release to silently
+        // discard a human's Buildkite pause.
+        hadOperatorPause: row.had_operator_pause === "true",
         // A host resolved while held was never taken out: the H200 pauser
         // returns it without a check.
         resolvedWhileHeld: row.resolved_while_held === "true",
@@ -290,6 +297,10 @@ export async function recordActuatorState(
 ): Promise<ActionResult> {
   const isReturnState = RETURN_ACTUATOR_STATES.has(state);
   const isHostLock = state === "locked";
+  const hasOperatorPause =
+    typeof observed?.otherPaused === "number" &&
+    Number.isFinite(observed.otherPaused) &&
+    observed.otherPaused > 0;
   const updated = isHostLock
     ? await db`
         UPDATE alerting_infra_alerts
@@ -327,6 +338,8 @@ export async function recordActuatorState(
           SET details = details || jsonb_build_object(
                 'actuator_state', ${state}::text,
                 'actuator_state_at', now(),
+                'had_operator_pause',
+                  COALESCE((details->>'had_operator_pause')::boolean, false) OR ${hasOperatorPause}::boolean,
                 'actuator_observed', ${observed === null ? null : db.json(observed as never)}::jsonb
               ),
               updated_at = now()

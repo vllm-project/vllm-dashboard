@@ -532,3 +532,24 @@ def test_invalid_pause_config_raises_loudly():
         mod._pause_config(
             {"QUARANTINE_PAUSE_MINUTES": "10", "QUARANTINE_RENEW_BEFORE_MINUTES": "12"}
         )
+
+
+def test_pauser_reports_other_paused_count_in_out_and_drained(run):
+    # One agent paused by a human, one paused by quarantine, one running a job.
+    bk = FakeBuildkite([agent(1, paused="other"), agent(2, paused="ours"), agent(3, job="j1")])
+    dash_out = FakeDashboard([want("mithril-h200-1", "quarantining")])
+    assert run(bk, dash_out) == 0
+    assert dash_out.posts[0][1]["state"] == "out"
+    assert dash_out.posts[0][1]["observed"]["otherPaused"] == 1
+
+    # Also reported during resolving (both busy out and drained).
+    dash_res_out = FakeDashboard([want("mithril-h200-1", "resolving")])
+    assert run(bk, dash_res_out) == 0
+    assert dash_res_out.posts[0][1]["state"] == "out"
+    assert dash_res_out.posts[0][1]["observed"]["otherPaused"] == 1
+
+    bk_idle = FakeBuildkite([agent(1, paused="other"), agent(2, paused="ours")])
+    dash_res_drained = FakeDashboard([want("mithril-h200-1", "resolving")])
+    assert run(bk_idle, dash_res_drained) == 0
+    assert dash_res_drained.posts[0][1]["state"] == "drained"
+    assert dash_res_drained.posts[0][1]["observed"]["otherPaused"] == 1

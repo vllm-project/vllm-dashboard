@@ -254,9 +254,12 @@ class Pauser:
         if reapplied:
             print(f"  DRIFT: {host}: paused {len(fresh)} new agent(s)")
         busy = sum(bool(a.get("job")) for a in agents)
-        self.post(host, want["alertId"], "out" if busy else "drained",
-                  {"agents": len(agents), "paused": len(agents), "busy": busy,
-                   "reapplied": reapplied})
+        observed = {"agents": len(agents), "paused": len(agents), "busy": busy,
+                    "reapplied": reapplied}
+        other_paused = sum(1 for a in agents if a.get("paused") and not ours(a))
+        if other_paused:
+            observed["otherPaused"] = other_paused
+        self.post(host, want["alertId"], "out" if busy else "drained", observed)
 
     def bring_back(self, host, want, agents):
         state = want.get("actuatorState")
@@ -286,15 +289,21 @@ class Pauser:
         if not (pause_ok and renew_ok):
             return
         busy = [a for a in agents if a.get("job")]
+        other_paused = sum(1 for a in agents if a.get("paused") and not ours(a))
         if busy:
             jobs = [a["job"].get("web_url") or a["name"] for a in busy]
             note = (f"waiting for {len(busy)} CI job(s) to finish: "
                     + ", ".join(jobs[:3]) + (", ..." if len(jobs) > 3 else ""))
             print(f"  {host}: {note}")
-            self.post(host, want["alertId"], "out",
-                      {"ciPods": len(busy), "note": note})
+            observed = {"ciPods": len(busy), "note": note}
+            if other_paused:
+                observed["otherPaused"] = other_paused
+            self.post(host, want["alertId"], "out", observed)
         else:
-            self.post(host, want["alertId"], "drained", {"busy": 0})
+            observed = {"busy": 0}
+            if other_paused:
+                observed["otherPaused"] = other_paused
+            self.post(host, want["alertId"], "drained", observed)
 
     def lift(self, host, want, agents):
         resume_ok = True

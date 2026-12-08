@@ -156,6 +156,7 @@ test("desired set reports hostLocked only when host_locked_alert_id matches aler
         reason: "Xid 79",
         actuator_state: "drained",
         host_locked_alert_id: "11",
+        had_operator_pause: "true",
         resolved_while_held: null,
         resolve_requested_at: null,
       },
@@ -166,6 +167,7 @@ test("desired set reports hostLocked only when host_locked_alert_id matches aler
         reason: "Xid 79",
         actuator_state: "drained",
         host_locked_alert_id: "10",
+        had_operator_pause: "false",
         resolved_while_held: null,
         resolve_requested_at: null,
       },
@@ -176,6 +178,7 @@ test("desired set reports hostLocked only when host_locked_alert_id matches aler
         reason: "Xid 79",
         actuator_state: null,
         host_locked_alert_id: null,
+        had_operator_pause: null,
         resolved_while_held: null,
         resolve_requested_at: null,
       },
@@ -186,6 +189,7 @@ test("desired set reports hostLocked only when host_locked_alert_id matches aler
         reason: "Xid 79",
         actuator_state: null,
         host_locked_alert_id: "",
+        had_operator_pause: null,
         resolved_while_held: null,
         resolve_requested_at: null,
       },
@@ -194,14 +198,19 @@ test("desired set reports hostLocked only when host_locked_alert_id matches aler
   const result = await desiredQuarantines(db, "h200");
   assert.equal(result.status, 200);
   assert.match(calls[1].sql, /details->>'host_locked_alert_id' AS host_locked_alert_id/);
-  const nodes = result.body.nodes as { host: string; hostLocked: boolean }[];
+  assert.match(calls[1].sql, /details->>'had_operator_pause' AS had_operator_pause/);
+  const nodes = result.body.nodes as {
+    host: string;
+    hostLocked: boolean;
+    hadOperatorPause: boolean;
+  }[];
   assert.deepEqual(
-    nodes.map((n) => [n.host, n.hostLocked]),
+    nodes.map((n) => [n.host, n.hostLocked, n.hadOperatorPause]),
     [
-      ["h200-1", true],
-      ["h200-2", false],
-      ["h200-3", false],
-      ["h200-4", false],
+      ["h200-1", true, true],
+      ["h200-2", false, false],
+      ["h200-3", false, false],
+      ["h200-4", false, false],
     ],
   );
 });
@@ -244,6 +253,26 @@ test("host lock ack stores host_locked_* without overwriting actuator_state and 
   const missing = recordingDb([], []);
   const missingRes = await recordActuatorState(missing.db, "h200-other", 7, "locked", {});
   assert.equal(missingRes.status, 404);
+});
+
+test("out/drained reports latch had_operator_pause when otherPaused > 0", async () => {
+  const { db, calls } = recordingDb([{ alert_id: "7" }], [{ alert_id: "7" }]);
+  assert.deepEqual(
+    await recordActuatorState(db, "h200-1", 7, "drained", { otherPaused: 2 }),
+    ok,
+  );
+  assert.match(
+    calls[0].sql,
+    /'had_operator_pause', COALESCE\(\(details->>'had_operator_pause'\)::boolean, false\) OR \?::boolean/,
+  );
+  assert.deepEqual(calls[0].values, ["drained", true, { json: { otherPaused: 2 } }, "h200-1", 7]);
+
+  // A subsequent report with otherPaused: 0 binds false so the COALESCE OR keeps true latched.
+  assert.deepEqual(
+    await recordActuatorState(db, "h200-1", 7, "drained", { otherPaused: 0 }),
+    ok,
+  );
+  assert.deepEqual(calls[1].values, ["drained", false, { json: { otherPaused: 0 } }, "h200-1", 7]);
 });
 
 const goodAuth = { authorization: "Bearer secret" };
