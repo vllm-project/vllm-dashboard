@@ -202,12 +202,36 @@ quarantining ──drained──▶ quarantined ──resolve──▶ resolve_r
     It leaves a person's pause alone; pauses are told apart by their note,
     `vllm-quarantine <alert id>: <reason>`.
   - The host check (`quarantine-check-host.py`, a root timer next to
-    gpu-reporter on each host) runs the return check. When resolving, the
-    pauser posts `out` naming the jobs still running, then `drained`; the
-    host check starts on `drained`, posts `verifying` every minute, then
-    `verified` or `verify_failed`. On `verified` the pauser lifts only its
-    own pauses and posts `returned`. The pauser never posts over the host
-    check's states.
+    gpu-reporter on each host) owns both the persistent on-host quarantine lock
+    and the return check:
+    - While an episode is `quarantining`, `quarantined`, or
+      `resolve_requested`, it atomically writes
+      `/var/lib/gpu-reporter/quarantined.json` (recording `restartOnRelease`
+      from whether `buildkite-agent.service` was active before locking, so
+      reboots during drain still restart on release while leaving pre-stopped
+      agents and hosts with operator-owned Buildkite pauses stopped) and posts
+      `locked` (stored in `host_locked_*` without overwriting `actuator_state`). A systemd drop-in on
+      `buildkite-agent.service`
+      (`scripts/gpu-reporter/buildkite-agent-quarantine-marker.conf`,
+      `ConditionPathExists=!/var/lib/gpu-reporter/quarantined.json`) blocks
+      agent restarts and reboots while the marker is present. Once the pauser
+      posts `drained` and no local `buildkite-agent bootstrap` process runs in
+      the agent's cgroup, it stops `buildkite-agent.service` so a pauser outage
+      or lease expiry cannot let jobs land on a broken host. While the episode
+      is open, the worker retains the host's recorded cluster and pool even
+      after Buildkite's 7-day `last_agent_queues` window expires so
+      `resolve_requested` still evaluates all fault rules.
+    - When resolving, the pauser posts `out` naming jobs still running, then
+      `drained`; unless `resolvedWhileHeld` is set, the host check finishes
+      writing the marker and stopping `buildkite-agent.service` once drained
+      before starting `dcgmi diag`, keeps the marker on disk, posts `verifying`
+      every minute, then `verified` or `verify_failed`. On `verified` the pauser
+      lifts only its own pauses and posts `returned`. Once the episode is
+      `returned` or closed, the host check persists a `.release-pending` file
+      when `restartOnRelease` is true, removes `quarantined.json`, and starts
+      `buildkite-agent.service` (retrying on the next timer tick if `start`
+      fails, and leaving a human-stopped agent stopped). The pauser never posts
+      over the host check's states.
   - The check: no process on a GPU, clean recovery action and row remap,
     then `dcgmi diag -r 2` in the DCGM container (`--network none`, with
     bash as its entrypoint, since the image's is nv-hostengine). DCGM
