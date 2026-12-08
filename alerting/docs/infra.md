@@ -217,7 +217,10 @@ quarantining ──drained──▶ quarantined ──resolve──▶ resolve_r
       agent restarts and reboots while the marker is present. Once the pauser
       posts `drained` and no local `buildkite-agent bootstrap` process runs in
       the agent's cgroup, it stops `buildkite-agent.service` so a pauser outage
-      or lease expiry cannot let jobs land on a broken host.
+      or lease expiry cannot let jobs land on a broken host. While the episode
+      is open, the worker retains the host's recorded cluster and pool even
+      after Buildkite's 7-day `last_agent_queues` window expires so
+      `resolve_requested` still evaluates all fault rules.
     - When resolving, the pauser posts `out` naming jobs still running, then
       `drained`; unless `resolvedWhileHeld` is set, the host check finishes
       writing the marker and stopping `buildkite-agent.service` once drained

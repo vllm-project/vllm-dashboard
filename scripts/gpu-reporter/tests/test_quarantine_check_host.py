@@ -1129,18 +1129,80 @@ def test_marker_path_matches_systemd_dropin_and_state_directory(monkeypatch):
     assert "StateDirectory=gpu-reporter" in unit
 
 
-def test_write_and_unlink_fsync_parent_directory(run, monkeypatch):
-    synced = []
-    real_fsync_dir = run.mod.fsync_dir
-    monkeypatch.setattr(run.mod, "fsync_dir",
-                        lambda p: (synced.append(("dir", p)), real_fsync_dir(p)))
+def test_write_and_release_durability_order_and_failure_injection(run, monkeypatch):
+    import stat
+
+    events = []
+    real_fsync = run.mod.os.fsync
+    real_chmod = run.mod.os.chmod
+    real_replace = run.mod.os.replace
+    real_unlink = run.mod.os.unlink
+
+    def trace_fsync(fd):
+        kind = "fsync_dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync_file"
+        events.append(kind)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(run.mod.os, "fsync", trace_fsync)
+    monkeypatch.setattr(run.mod.os, "chmod", lambda p, mode: (events.append("chmod"), real_chmod(p, mode)))
+    monkeypatch.setattr(run.mod.os, "replace", lambda a, b: (events.append(("replace", b)), real_replace(a, b)))
+    monkeypatch.setattr(run.mod.os, "unlink", lambda p: (events.append(("unlink", p)), real_unlink(p)))
+
+    marker = run.mod.MARKER_PATH
+    pending = run.mod.release_pending_path()
+
+    # 1. Atomic write orders file fsync -> chmod -> replace -> parent dir fsync.
     run.mod.write_marker({"alertId": 7, "restartOnRelease": True})
-    assert synced == [("dir", run.mod.MARKER_PATH)]
+    assert events == [
+        "fsync_file",
+        "chmod",
+        ("replace", marker),
+        "fsync_dir",
+    ]
+
+    # 2. Failure injected into pending-file write preserves MARKER_PATH untouched.
+    real_write = run.mod.write_json_atomic
+
+    def fail_pending(path, payload):
+        if path == pending:
+            raise OSError("ENOSPC")
+        return real_write(path, payload)
+
+    host = FakeHost(mig=False)
+    host.agent_state = "inactive"
+    monkeypatch.setattr(run.mod, "write_json_atomic", fail_pending)
+    assert run(host, FakeDashboard([])) == 1
+    assert os.path.exists(marker)
+    assert not os.path.exists(pending)
+    assert host.agent_state == "inactive"
+    monkeypatch.setattr(run.mod, "write_json_atomic", real_write)
+
+    # 3. Successful release orders pending durable write BEFORE marker unlink BEFORE start BEFORE pending unlink.
+    events.clear()
+    real_host = host.__call__
+
+    def trace_host(cmd, timeout):
+        if cmd[:2] == ["systemctl", "start"]:
+            events.append("systemctl_start")
+        return real_host(cmd, timeout)
+
+    assert run(trace_host, FakeDashboard([])) == 0
+    assert events == [
+        "fsync_file",
+        "chmod",
+        ("replace", pending),
+        "fsync_dir",
+        ("unlink", marker),
+        "fsync_dir",
+        "systemctl_start",
+        ("unlink", pending),
+        "fsync_dir",
+    ]
+
+    # Second unlink when absent does not fsync again.
+    events.clear()
     run.mod.remove_marker()
-    assert synced == [("dir", run.mod.MARKER_PATH), ("dir", run.mod.MARKER_PATH)]
-    # Second unlink when absent is a no-op and does not fsync again.
-    run.mod.remove_marker()
-    assert len(synced) == 2
+    assert events == [("unlink", marker)]
 
 
 def test_operator_paused_agents_keep_service_stopped_on_release(run, capsys):

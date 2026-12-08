@@ -537,14 +537,21 @@ def release_marker(dry_run):
         if _marker_wants_restart(marker):
             # Persist restart intent outside MARKER_PATH before unlinking it so
             # a crash or failed systemctl start retries on the next timer tick.
-            write_json_atomic(
-                release_pending_path(),
-                {
-                    "alertId": marker.get("alertId"),
-                    "host": HOST,
-                    "releasedAt": now_iso(),
-                },
-            )
+            try:
+                write_json_atomic(
+                    release_pending_path(),
+                    {
+                        "alertId": marker.get("alertId"),
+                        "host": HOST,
+                        "releasedAt": now_iso(),
+                    },
+                )
+            except Exception as e:
+                print(
+                    f"ERROR: failed to persist release state before removing {MARKER_PATH}: {e}",
+                    file=sys.stderr,
+                )
+                return 1
             has_pending = True
         remove_marker()
     if has_pending:
