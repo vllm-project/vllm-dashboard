@@ -1915,7 +1915,9 @@ def _open_quarantine_pools(
             continue
         cluster = episode.details.get("cluster")
         pool = episode.details.get("pool")
-        if isinstance(cluster, str) and cluster and isinstance(pool, str) and pool:
+        if cluster != "h200":
+            continue
+        if isinstance(pool, str) and pool:
             preserved[host] = (cluster, pool)
     return preserved
 

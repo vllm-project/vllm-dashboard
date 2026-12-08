@@ -2440,7 +2440,8 @@ def test_open_quarantine_retains_pool_membership_past_seven_day_agent_cutoff() -
     assert change.patch["stage"] == "quarantined"
     assert change.patch["verify_check"] == "reading"
 
-    # A 'held' or 'would' episode must NOT be added to out_of_ci_pools (keeps pool caps intact).
+    # A 'held' episode or a non-H200 (K8s) episode must NOT be added to out_of_ci_pools
+    # (keeps pool caps and K8s DNS-safeguard peer sets untouched).
     held = InfraAlertEpisode(
         alert_type=InfraAlertType.QUARANTINE.value,
         subject_key="h200-ci-2",
@@ -2448,8 +2449,19 @@ def test_open_quarantine_retains_pool_membership_past_seven_day_agent_cutoff() -
         details={"cluster": "h200", "pool": "h200", "stage": "held"},
         alert_id=43,
     )
+    k8s_ep = InfraAlertEpisode(
+        alert_type=InfraAlertType.QUARANTINE.value,
+        subject_key="dgxb200-15",
+        opened_at=START,
+        details={"cluster": "b200", "pool": "b200", "stage": "quarantined"},
+        alert_id=44,
+    )
     preserved = _open_quarantine_pools(
-        {(episode.alert_type, episode.subject_key): episode, (held.alert_type, held.subject_key): held},
+        {
+            (episode.alert_type, episode.subject_key): episode,
+            (held.alert_type, held.subject_key): held,
+            (k8s_ep.alert_type, k8s_ep.subject_key): k8s_ep,
+        },
         pools={},
         out_of_ci_pools={},
     )
