@@ -44,8 +44,6 @@ Environment variables:
   QUARANTINE_HOST          - this host's name there (default: short hostname)
   QUARANTINE_VERIFY_LEVEL  - dcgmi diag run level (default 2; 0 skips the check)
   QUARANTINE_VERIFY_IMAGE  - DCGM image for the diag
-  QUARANTINE_MARKER_PATH   - persistent marker path
-                             (default /var/lib/gpu-reporter/quarantined.json)
   QUARANTINE_AGENT_SERVICE - Buildkite systemd unit (default buildkite-agent.service)
 
 --dry-run runs nothing and posts nothing; it logs what it would do.
@@ -71,8 +69,10 @@ HOST = os.environ.get("QUARANTINE_HOST") or socket.gethostname().lower().split("
 VERIFY_LEVEL = os.environ.get("QUARANTINE_VERIFY_LEVEL", "2")
 VERIFY_IMAGE = os.environ.get(
     "QUARANTINE_VERIFY_IMAGE", "nvcr.io/nvidia/cloud-native/dcgm:4.4.2-1-ubuntu22.04")
-MARKER_PATH = os.environ.get(
-    "QUARANTINE_MARKER_PATH", "/var/lib/gpu-reporter/quarantined.json")
+# Fixed path matching scripts/gpu-reporter/buildkite-agent-quarantine-marker.conf
+# (ConditionPathExists=!/var/lib/gpu-reporter/quarantined.json). Not env-overridable
+# so a misconfigured env cannot write a different path than systemd checks.
+MARKER_PATH = "/var/lib/gpu-reporter/quarantined.json"
 AGENT_SERVICE = os.environ.get(
     "QUARANTINE_AGENT_SERVICE", "buildkite-agent.service")
 OUT_STAGES = ("quarantining", "quarantined", "resolve_requested")
@@ -289,8 +289,18 @@ def release_pending_exists():
     return os.path.lexists(release_pending_path())
 
 
+def fsync_dir(path):
+    """Sync the parent directory entry after atomic replace or unlink."""
+    parent = os.path.dirname(os.path.abspath(path))
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def write_json_atomic(path, payload):
-    """Atomically write JSON to path via a unique temp file + fsync + replace."""
+    """Atomically write JSON to path via temp file + fsync + replace + dir fsync."""
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".quarantined.", suffix=".tmp", dir=parent)
@@ -301,6 +311,7 @@ def write_json_atomic(path, payload):
             os.fsync(f.fileno())
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
+        fsync_dir(path)
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -313,36 +324,21 @@ def unlink_if_exists(path):
     try:
         os.unlink(path)
     except FileNotFoundError:
-        pass  # safe to run twice
+        return  # safe to run twice
+    fsync_dir(path)
 
 
-def load_marker(*, strict=False):
-    """Read the persistent quarantine marker.
-
-    Args:
-        strict: When True, raise on missing, unreadable, or non-object JSON
-            (fail closed on release). When False, return {} so a fresh live
-            quarantine can atomically replace a missing or damaged file.
-
-    Returns:
-        Parsed marker dict.
-    """
-    try:
-        with open(MARKER_PATH) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        if strict:
-            raise
-        return {}
+def load_marker():
+    """Read the persistent quarantine marker, failing closed on any error."""
+    with open(MARKER_PATH) as f:
+        data = json.load(f)
     if not isinstance(data, dict):
-        if strict:
-            raise ValueError(f"{MARKER_PATH} must contain a JSON object")
-        return {}
+        raise ValueError(f"{MARKER_PATH} must contain a JSON object")
     return data
 
 
 def write_marker(payload):
-    """Atomically write MARKER_PATH via a unique temp file + fsync + replace."""
+    """Atomically write MARKER_PATH via temp file + fsync + replace + dir fsync."""
     write_json_atomic(MARKER_PATH, payload)
 
 
@@ -350,14 +346,16 @@ def remove_marker():
     unlink_if_exists(MARKER_PATH)
 
 
-def agent_is_active():
-    """Return True if AGENT_SERVICE is active/activating, False if inactive/failed."""
+def agent_service_state():
+    """Return 'active', 'deactivating', or 'inactive' for AGENT_SERVICE."""
     code, out = run_cmd(["systemctl", "is-active", AGENT_SERVICE], COMMAND_TIMEOUT)
     status = out.strip()
     if code == 0 and status in ("active", "activating"):
-        return True
-    if status in ("inactive", "failed", "deactivating"):
-        return False
+        return "active"
+    if status == "deactivating":
+        return "deactivating"
+    if status in ("inactive", "failed"):
+        return "inactive"
     raise RuntimeError(
         f"unexpected systemctl is-active {AGENT_SERVICE} result: rc={code} out={status!r}"
     )
@@ -405,16 +403,26 @@ def enforce_marker(want, dry_run, *, post_lock=True):
 
     Returns:
         Tuple of (exit_code, agent_inactive) where agent_inactive is True once
-        buildkite-agent.service is confirmed not running.
+        buildkite-agent.service is confirmed fully inactive/failed.
     """
-    existing = load_marker(strict=False)
+    has_marker = marker_exists()
+    existing = {}
+    if has_marker:
+        try:
+            existing = load_marker()
+        except Exception as e:
+            print(
+                f"ERROR: refusing to overwrite unreadable marker {MARKER_PATH}: {e}",
+                file=sys.stderr,
+            )
+            return 1, False
     had_pending_release = release_pending_exists()
     needs_lock_post = post_lock and not bool(want.get("hostLocked"))
     drained = want.get("actuatorState") == "drained"
 
     if dry_run:
         actions = []
-        if (not marker_exists()) or (existing.get("alertId") != want["alertId"]):
+        if (not has_marker) or (existing.get("alertId") != want["alertId"]):
             actions.append(f"write {MARKER_PATH}")
         if drained:
             actions.append(f"stop {AGENT_SERVICE} if active and idle")
@@ -428,16 +436,31 @@ def enforce_marker(want, dry_run, *, post_lock=True):
         # Check agent state before writing the initial marker so restart intent
         # survives a reboot during drain (when ConditionPathExists blocks start)
         # while still leaving an operator-stopped agent stopped on release.
-        active = agent_is_active()
+        svc_state = agent_service_state()
     except Exception as e:
         print(f"ERROR: inspecting {AGENT_SERVICE} on {HOST} failed: {e}", file=sys.stderr)
         return 1, False
 
-    restart_on_release = _marker_wants_restart(existing) or had_pending_release or active
+    same_episode = existing.get("alertId") == want["alertId"]
+    operator_paused = bool(want.get("hadOperatorPause")) or (
+        same_episode and bool(existing.get("operatorPausedBeforeStop"))
+    )
+    if operator_paused:
+        # Stopping buildkite-agent.service disconnects Buildkite sessions and
+        # would clear operator-owned pauses on restart, so leave it stopped on
+        # release until an operator starts it.
+        restart_on_release = False
+    else:
+        restart_on_release = (
+            _marker_wants_restart(existing)
+            or had_pending_release
+            or (svc_state == "active")
+        )
     needs_write = (
-        (not marker_exists())
-        or (existing.get("alertId") != want["alertId"])
-        or (restart_on_release and not bool(existing.get("restartOnRelease")))
+        (not has_marker)
+        or (not same_episode)
+        or (bool(existing.get("restartOnRelease")) != restart_on_release)
+        or (operator_paused and not bool(existing.get("operatorPausedBeforeStop")))
     )
     if needs_write:
         marker = {
@@ -447,13 +470,17 @@ def enforce_marker(want, dry_run, *, post_lock=True):
             "lockedAt": now_iso(),
             "restartOnRelease": restart_on_release,
         }
+        if operator_paused:
+            marker["operatorPausedBeforeStop"] = True
         write_marker(marker)
     if had_pending_release:
-        # Restart intent is now durably persisted in MARKER_PATH.
+        # Restart intent (or operator-pause hold) is now durably persisted in MARKER_PATH.
         unlink_if_exists(release_pending_path())
 
     try:
-        if drained and active:
+        if drained and svc_state == "deactivating":
+            print(f"{HOST}: {AGENT_SERVICE} is still deactivating; waiting")
+        elif drained and svc_state == "active":
             if has_running_bootstrap():
                 print(f"{HOST}: drained in Buildkite but local bootstrap still running; waiting")
             else:
@@ -464,25 +491,26 @@ def enforce_marker(want, dry_run, *, post_lock=True):
                         file=sys.stderr,
                     )
                     return 1, False
-                active = False
+                svc_state = "inactive"
                 print(f"{HOST}: stopped {AGENT_SERVICE} after drain")
     except Exception as e:
         print(f"ERROR: managing {AGENT_SERVICE} on {HOST} failed: {e}", file=sys.stderr)
         return 1, False
 
+    agent_inactive = svc_state == "inactive"
     if needs_lock_post:
         reporter = Reporter(want["alertId"])
         reporter.post(
             "locked",
             {
                 "markerPath": MARKER_PATH,
-                "agentActive": active,
+                "agentActive": not agent_inactive,
                 "restartOnRelease": restart_on_release,
             },
         )
         if not reporter.ok:
-            return 1, not active
-    return 0, not active
+            return 1, agent_inactive
+    return 0, agent_inactive
 
 
 def release_marker(dry_run):
@@ -495,15 +523,17 @@ def release_marker(dry_run):
     if dry_run:
         print(f"DRY RUN: would release quarantine marker on {HOST}")
         return 0
+    operator_paused = False
     if has_marker:
         try:
-            marker = load_marker(strict=True)
+            marker = load_marker()
         except Exception as e:
             print(
                 f"ERROR: refusing to release unreadable marker {MARKER_PATH}: {e}",
                 file=sys.stderr,
             )
             return 1
+        operator_paused = bool(marker.get("operatorPausedBeforeStop"))
         if _marker_wants_restart(marker):
             # Persist restart intent outside MARKER_PATH before unlinking it so
             # a crash or failed systemctl start retries on the next timer tick.
@@ -528,6 +558,11 @@ def release_marker(dry_run):
             return 1
         unlink_if_exists(release_pending_path())
         print(f"{HOST}: released quarantine marker and started {AGENT_SERVICE}")
+    elif operator_paused:
+        print(
+            f"{HOST}: released quarantine marker (leaving {AGENT_SERVICE} stopped "
+            "to preserve operator Buildkite pauses)"
+        )
     else:
         print(f"{HOST}: released quarantine marker (agent was not stopped by quarantine)")
     return 0

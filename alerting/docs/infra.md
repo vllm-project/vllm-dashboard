@@ -209,8 +209,8 @@ quarantining ──drained──▶ quarantined ──resolve──▶ resolve_r
       `/var/lib/gpu-reporter/quarantined.json` (recording `restartOnRelease`
       from whether `buildkite-agent.service` was active before locking, so
       reboots during drain still restart on release while leaving pre-stopped
-      agents stopped) and posts `locked` (stored in `host_locked_*` without
-      overwriting `actuator_state`). A systemd drop-in on
+      agents and hosts with operator-owned Buildkite pauses stopped) and posts
+      `locked` (stored in `host_locked_*` without overwriting `actuator_state`). A systemd drop-in on
       `buildkite-agent.service`
       (`scripts/gpu-reporter/buildkite-agent-quarantine-marker.conf`,
       `ConditionPathExists=!/var/lib/gpu-reporter/quarantined.json`) blocks

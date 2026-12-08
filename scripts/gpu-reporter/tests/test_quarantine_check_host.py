@@ -121,10 +121,12 @@ class FakeDashboard:
 
 
 def want(stage="resolving", actuator_state="drained", host=HOST,
-         alert_id=7, host_locked=False, resolved_while_held=False):
+         alert_id=7, host_locked=False, resolved_while_held=False,
+         had_operator_pause=False):
     return {"host": host, "alertId": alert_id, "stage": stage,
             "reason": "Xid 79", "actuatorState": actuator_state,
-            "hostLocked": host_locked, "resolvedWhileHeld": resolved_while_held}
+            "hostLocked": host_locked, "resolvedWhileHeld": resolved_while_held,
+            "hadOperatorPause": had_operator_pause}
 
 
 @pytest.fixture()
@@ -1114,7 +1116,10 @@ def test_bootstrap_inspection_error_prevents_stopping_agent(run, monkeypatch):
     assert not any(c[:2] == ["systemctl", "stop"] for c in host.calls)
 
 
-def test_marker_path_matches_systemd_dropin_and_state_directory():
+def test_marker_path_matches_systemd_dropin_and_state_directory(monkeypatch):
+    # Even if QUARANTINE_MARKER_PATH is set in env, MARKER_PATH stays fixed to
+    # the systemd drop-in's ConditionPathExists path.
+    monkeypatch.setenv("QUARANTINE_MARKER_PATH", "/tmp/bypass.json")
     mod = load_module("check_marker_paths", "quarantine-check-host.py")
     assert mod.MARKER_PATH == "/var/lib/gpu-reporter/quarantined.json"
     scripts_dir = load_module.__globals__["SCRIPTS_DIR"]
@@ -1122,3 +1127,68 @@ def test_marker_path_matches_systemd_dropin_and_state_directory():
     assert f"ConditionPathExists=!{mod.MARKER_PATH}" in dropin
     unit = (scripts_dir / "quarantine-check-host.service").read_text()
     assert "StateDirectory=gpu-reporter" in unit
+
+
+def test_write_and_unlink_fsync_parent_directory(run, monkeypatch):
+    synced = []
+    real_fsync_dir = run.mod.fsync_dir
+    monkeypatch.setattr(run.mod, "fsync_dir",
+                        lambda p: (synced.append(("dir", p)), real_fsync_dir(p)))
+    run.mod.write_marker({"alertId": 7, "restartOnRelease": True})
+    assert synced == [("dir", run.mod.MARKER_PATH)]
+    run.mod.remove_marker()
+    assert synced == [("dir", run.mod.MARKER_PATH), ("dir", run.mod.MARKER_PATH)]
+    # Second unlink when absent is a no-op and does not fsync again.
+    run.mod.remove_marker()
+    assert len(synced) == 2
+
+
+def test_operator_paused_agents_keep_service_stopped_on_release(run, capsys):
+    host = FakeHost(mig=False)
+    # Tick 1 before pauser runs: agent active, hadOperatorPause still False -> restartOnRelease=True.
+    dash1 = FakeDashboard([want(stage="quarantining", actuator_state=None, host_locked=False)])
+    assert run(host, dash1) == 0
+    assert read_marker(run)["restartOnRelease"] is True
+
+    # Tick 2 after pauser observed operator-owned Buildkite pauses: clears restartOnRelease before stop.
+    dash2 = FakeDashboard([want(stage="quarantining", actuator_state="drained",
+                                host_locked=True, had_operator_pause=True)])
+    assert run(host, dash2) == 0
+    m = read_marker(run)
+    assert m["restartOnRelease"] is False
+    assert m["operatorPausedBeforeStop"] is True
+    assert host.agent_state == "inactive"
+
+    # Release removes marker without starting buildkite-agent so operator pauses are not discarded.
+    assert run(host, FakeDashboard([])) == 0
+    assert not os.path.exists(run.mod.MARKER_PATH)
+    assert host.agent_state == "inactive"
+    assert not any(c[:2] == ["systemctl", "start"] for c in host.calls)
+    assert "preserve operator Buildkite pauses" in capsys.readouterr().out
+
+
+def test_deactivating_agent_defers_verification_until_inactive(run):
+    host = FakeHost(mig=False)
+    host.agent_state = "deactivating"
+    dash = FakeDashboard([want(stage="resolving", actuator_state="drained", host_locked=True)])
+    assert run(host, dash) == 0
+    assert dash.posts == []
+    assert not any(c[0] in ("nvidia-smi", "docker") for c in host.calls)
+    assert not any(c[:2] == ["systemctl", "stop"] for c in host.calls)
+
+    # Once shutdown completes (inactive), verification proceeds cleanly.
+    host.agent_state = "inactive"
+    assert run(host, dash) == 0
+    assert states(dash) == ["verifying", "verified"]
+
+
+def test_corrupt_existing_marker_fails_closed_during_quarantine(run):
+    host = FakeHost(mig=False)
+    host.agent_state = "inactive"
+    with open(run.mod.MARKER_PATH, "w") as f:
+        f.write("{corrupt")
+    dash = FakeDashboard([want(stage="quarantining", actuator_state="drained", host_locked=False)])
+    assert run(host, dash) == 1
+    with open(run.mod.MARKER_PATH) as f:
+        assert f.read() == "{corrupt"
+    assert dash.posts == []
