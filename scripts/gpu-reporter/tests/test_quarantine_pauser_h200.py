@@ -475,3 +475,60 @@ def test_indefinite_pause_is_not_renewed_and_missing_paused_at_does_not_crash(ru
             "timeout_in_minutes": 720,
         }),
     ]
+
+
+def test_pause_lease_and_renew_window_can_be_configured_from_env(monkeypatch, run):
+    mod = load_module("pauser_cfg_default", "quarantine-pauser-h200.py")
+    assert mod.PAUSE_MINUTES == 720
+    assert mod.RENEW_BEFORE == datetime.timedelta(minutes=60)
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "  "}) == (
+        720, datetime.timedelta(minutes=60),
+    )
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "120"}) == (
+        120, datetime.timedelta(minutes=60),
+    )
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "119"}) == (
+        119, datetime.timedelta(minutes=59),
+    )
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "1"}) == (
+        1, datetime.timedelta(minutes=0),
+    )
+    assert mod._pause_config(
+        {"QUARANTINE_PAUSE_MINUTES": "10", "QUARANTINE_RENEW_BEFORE_MINUTES": "0"}
+    ) == (10, datetime.timedelta(minutes=0))
+
+    monkeypatch.setenv("QUARANTINE_PAUSE_MINUTES", "2")
+    monkeypatch.delenv("QUARANTINE_RENEW_BEFORE_MINUTES", raising=False)
+    accel = load_module("pauser_cfg_accel", "quarantine-pauser-h200.py")
+    assert accel.PAUSE_MINUTES == 2
+    assert accel.RENEW_BEFORE == datetime.timedelta(minutes=1)
+
+    # Setting renew window to 0 disables renewal even when pause_left is negative.
+    monkeypatch.setattr(run.mod, "PAUSE_MINUTES", 2)
+    monkeypatch.setattr(run.mod, "RENEW_BEFORE", datetime.timedelta(0))
+    expiring = agent(1, paused="ours")
+    expiring["paused_timeout_in_minutes"] = 2
+    expiring["paused_at"] = "2026-10-16T11:57:00Z"
+    bk = FakeBuildkite([expiring])
+    assert run(bk, FakeDashboard([want("mithril-h200-1", "quarantined")])) == 0
+    assert bk.writes == []
+
+
+def test_invalid_pause_config_raises_loudly():
+    mod = load_module("pauser_cfg_invalid", "quarantine-pauser-h200.py")
+    with pytest.raises(ValueError, match="QUARANTINE_PAUSE_MINUTES must be >= 1"):
+        mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "0"})
+    with pytest.raises(ValueError, match="QUARANTINE_PAUSE_MINUTES"):
+        mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "soon"})
+    with pytest.raises(ValueError, match="QUARANTINE_RENEW_BEFORE_MINUTES"):
+        mod._pause_config({"QUARANTINE_RENEW_BEFORE_MINUTES": "-1"})
+    with pytest.raises(ValueError, match="QUARANTINE_RENEW_BEFORE_MINUTES"):
+        mod._pause_config({"QUARANTINE_RENEW_BEFORE_MINUTES": "bad"})
+    with pytest.raises(ValueError, match="< QUARANTINE_PAUSE_MINUTES"):
+        mod._pause_config(
+            {"QUARANTINE_PAUSE_MINUTES": "10", "QUARANTINE_RENEW_BEFORE_MINUTES": "10"}
+        )
+    with pytest.raises(ValueError, match="< QUARANTINE_PAUSE_MINUTES"):
+        mod._pause_config(
+            {"QUARANTINE_PAUSE_MINUTES": "10", "QUARANTINE_RENEW_BEFORE_MINUTES": "12"}
+        )

@@ -1228,6 +1228,7 @@ def quarantine_runtime(
     decisions: list[QuarantineDecision],
     *,
     live: bool = False,
+    live_clusters: frozenset[str] | None = None,
     operator_destination: str | None = None,
 ) -> tuple[AlertingRuntime, InMemoryInfraStore, RecordingSlackPort, FixedClock]:
     clock = FixedClock(START)
@@ -1239,6 +1240,11 @@ def quarantine_runtime(
     snapshots.threshold_rows = []
     # A pool of eight: the safety limits allow two out at once.
     snapshots.agents = [(f"gpu-node-{n}", "h200_35gb") for n in range(1, 9)]
+    clusters = (
+        live_clusters
+        if live_clusters is not None
+        else (frozenset({"h200"}) if live else frozenset())
+    )
     runtime = AlertingRuntime(
         executions=executions,
         outbox=outbox,
@@ -1251,7 +1257,7 @@ def quarantine_runtime(
                 store=store,
                 clock=clock,
                 quarantine_decisions=lambda: list(decisions),
-                quarantine_live_clusters=frozenset({"h200"}) if live else frozenset(),
+                quarantine_live_clusters=clusters,
                 operator_destination=operator_destination,
             )
         },
@@ -1276,11 +1282,16 @@ def test_a_tripped_breaker_also_reaches_the_operator() -> None:
     assert "detector suspect" in operator.payload["text"]
 
 
-def quarantine_decision(host: str = "GPU-Node-7") -> QuarantineDecision:
+def quarantine_decision(
+    host: str = "GPU-Node-7",
+    *,
+    cluster: str = "h200",
+    pool: str = "h200_35gb",
+) -> QuarantineDecision:
     return QuarantineDecision(
         host=host,
-        cluster="h200",
-        pool="h200_35gb",
+        cluster=cluster,
+        pool=pool,
         reason="Xid 79: GPU fell off the bus",
         evidence={"xid": 79, "gpu": 3},
     )
@@ -1388,10 +1399,22 @@ def test_live_quarantine_runs_the_whole_sequence_on_actuator_reports() -> None:
     assert store.open_episodes()[0].details["stage"] == "quarantining"
     assert len(slack.deliveries) == 1
 
+    # On H200, 'drained' alone waits for the host to confirm its marker too
+    # (before ACTUATOR_CONFIRM_TIMEOUT elapses from commanded_at).
     store.update_details("quarantine", "gpu-node-7", actuator_state="drained")
+    clock.advance(minutes=4)
+    scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+    assert store.open_episodes()[0].details["stage"] == "quarantining"
+    assert len(slack.deliveries) == 1
+
+    store.update_details(
+        "quarantine", "gpu-node-7", host_locked_alert_id=episode.alert_id
+    )
     scan_and_post(runtime, clock)
     assert store.open_episodes()[0].details["stage"] == "quarantined"
     assert "is quarantined" in slack.deliveries[-1].payload["text"]
+    assert "host marker unconfirmed" not in slack.deliveries[-1].payload["text"]
 
     # The decision going away never returns a live quarantine.
     decisions.clear()
@@ -1431,6 +1454,69 @@ def test_live_quarantine_runs_the_whole_sequence_on_actuator_reports() -> None:
         "a pre-existing cordon was left in place"
     )
     assert len(slack.deliveries) == 3
+
+
+def test_h200_quarantining_holds_for_host_lock_and_falls_back_after_timeout() -> None:
+    decisions = [quarantine_decision()]
+    runtime, store, slack, clock = quarantine_runtime(decisions, live=True)
+
+    scan_and_post(runtime, clock)
+    [episode] = store.open_episodes()
+    # Wrong alert_id, boolean, or string never counts as locked.
+    store.update_details(
+        "quarantine",
+        "gpu-node-7",
+        actuator_state="drained",
+        host_locked_alert_id=episode.alert_id - 1,
+    )
+    clock.advance(minutes=5)
+    scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+    assert store.open_episodes()[0].details["stage"] == "quarantining"
+
+    store.update_details("quarantine", "gpu-node-7", host_locked_alert_id=True)
+    clock.advance(minutes=4)
+    scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+    assert store.open_episodes()[0].details["stage"] == "quarantining"
+
+    store.update_details(
+        "quarantine", "gpu-node-7", host_locked_alert_id=float(episode.alert_id)
+    )
+    clock.advance(seconds=30)
+    scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+    assert store.open_episodes()[0].details["stage"] == "quarantining"
+
+    # At ACTUATOR_CONFIRM_TIMEOUT (10 min) from commanded_at, fall back so a
+    # hung or unreachable host still completes quarantine with a clear note.
+    clock.advance(seconds=30)
+    scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+    ep = store.open_episodes()[0]
+    assert ep.details["stage"] == "quarantined"
+    assert ep.details["host_marker_unconfirmed"] is True
+    assert "Paused via Buildkite; host marker unconfirmed" in slack.deliveries[-1].payload["text"]
+
+
+def test_k8s_quarantining_moves_to_quarantined_without_host_lock() -> None:
+    decisions = [
+        replace(
+            quarantine_decision("inf-4x8h100-1", cluster="h100", pool="mithril-h100-pool"),
+            hardware=True,
+        )
+    ]
+    runtime, store, slack, clock = quarantine_runtime(
+        decisions, live_clusters=frozenset({"h100"})
+    )
+
+    scan_and_post(runtime, clock)
+    store.update_details("quarantine", "inf-4x8h100-1", actuator_state="drained")
+    scan_and_post(runtime, clock)
+    ep = store.open_episodes()[0]
+    assert ep.details["stage"] == "quarantined"
+    assert not ep.details.get("host_marker_unconfirmed")
+    assert "host marker unconfirmed" not in slack.deliveries[-1].payload["text"]
 
 
 def test_dry_run_quarantine_posts_would_and_expires_silently() -> None:
@@ -1572,7 +1658,13 @@ def test_a_failed_return_check_sends_a_resolve_back_to_quarantined() -> None:
     decisions = [quarantine_decision()]
     runtime, store, slack, clock = quarantine_runtime(decisions, live=True)
     scan_and_post(runtime, clock)
-    store.update_details("quarantine", "gpu-node-7", actuator_state="drained")
+    [episode] = store.open_episodes()
+    store.update_details(
+        "quarantine",
+        "gpu-node-7",
+        actuator_state="drained",
+        host_locked_alert_id=episode.alert_id,
+    )
     scan_and_post(runtime, clock)
     assert len(slack.deliveries) == 2
 
@@ -1661,7 +1753,13 @@ def test_a_resolve_waiting_on_ci_jobs_names_them_once_after_an_hour(
     decisions = [quarantine_decision()]
     runtime, store, slack, clock = quarantine_runtime(decisions, live=True)
     scan_and_post(runtime, clock)
-    store.update_details("quarantine", "gpu-node-7", actuator_state="drained")
+    [episode] = store.open_episodes()
+    store.update_details(
+        "quarantine",
+        "gpu-node-7",
+        actuator_state="drained",
+        host_locked_alert_id=episode.alert_id,
+    )
     scan_and_post(runtime, clock)
     # The hour runs from the clean reading, or from the request when a person
     # skipped the reading check.
@@ -1736,7 +1834,13 @@ def test_a_verified_h200_host_is_timed_from_its_check_not_its_resolve() -> None:
     decisions = [quarantine_decision()]
     runtime, store, slack, clock = quarantine_runtime(decisions, live=True)
     scan_and_post(runtime, clock)
-    store.update_details("quarantine", "gpu-node-7", actuator_state="drained")
+    [episode] = store.open_episodes()
+    store.update_details(
+        "quarantine",
+        "gpu-node-7",
+        actuator_state="drained",
+        host_locked_alert_id=episode.alert_id,
+    )
     scan_and_post(runtime, clock)
     store.update_details(
         "quarantine",
@@ -1759,7 +1863,13 @@ def test_a_resolve_waiting_on_ci_jobs_whose_reports_stop_is_stuck() -> None:
     decisions = [quarantine_decision()]
     runtime, store, slack, clock = quarantine_runtime(decisions, live=True)
     scan_and_post(runtime, clock)
-    store.update_details("quarantine", "gpu-node-7", actuator_state="drained")
+    [episode] = store.open_episodes()
+    store.update_details(
+        "quarantine",
+        "gpu-node-7",
+        actuator_state="drained",
+        host_locked_alert_id=episode.alert_id,
+    )
     scan_and_post(runtime, clock)
     store.update_details(
         "quarantine",
@@ -1797,7 +1907,13 @@ def test_a_resolve_waits_for_a_clean_reading_before_the_host_returns() -> None:
     runtime, store, slack, clock = quarantine_runtime(decisions, live=True)
     snapshots = runtime._handlers["infra_scan"]._snapshots  # type: ignore[attr-defined]
     scan_and_post(runtime, clock)
-    store.update_details("quarantine", "gpu-node-7", actuator_state="drained")
+    [episode] = store.open_episodes()
+    store.update_details(
+        "quarantine",
+        "gpu-node-7",
+        actuator_state="drained",
+        host_locked_alert_id=episode.alert_id,
+    )
     scan_and_post(runtime, clock)
     assert len(slack.deliveries) == 2
 

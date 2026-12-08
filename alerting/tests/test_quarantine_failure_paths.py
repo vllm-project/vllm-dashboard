@@ -398,7 +398,12 @@ def test_a_resolve_nobody_confirms_posts_once_and_a_late_return_still_closes_it(
 def test_a_host_that_vanishes_stays_quarantined_and_never_returns_by_itself() -> None:
     rig = Rig()
     rig.scan()
-    rig.report(actuator_state="drained", actuator_state_at=at(rig))
+    [episode] = rig.store.open_episodes()
+    rig.report(
+        actuator_state="drained",
+        actuator_state_at=at(rig),
+        host_locked_alert_id=episode.alert_id,
+    )
     rig.scan()
     posts = len(rig.texts)
     # Its agents leave Buildkite, its reporter stops, and nothing flags it.

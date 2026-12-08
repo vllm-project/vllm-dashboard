@@ -1422,6 +1422,21 @@ def _actuator_stuck(
     return kind if now - started >= timeout else None
 
 
+def _h200_host_locked(episode: InfraAlertEpisode) -> bool:
+    """Whether an H200 host confirmed writing its persistent quarantine marker."""
+    locked_id = episode.details.get("host_locked_alert_id")
+    if not isinstance(locked_id, int) or isinstance(locked_id, bool):
+        return False
+    return locked_id == episode.alert_id
+
+
+def _h200_host_lock_timed_out(episode: InfraAlertEpisode, now: datetime) -> bool:
+    """Fallback when a hung or unreachable H200 host cannot acknowledge its marker."""
+    since = episode.details.get("commanded_at")
+    started = datetime.fromisoformat(str(since)) if since else episode.opened_at
+    return now - started >= ACTUATOR_CONFIRM_TIMEOUT
+
+
 def _read_since_resolve(episode: InfraAlertEpisode, read_at: datetime | None) -> bool:
     if read_at is None:
         return False
@@ -1725,11 +1740,28 @@ def plan_quarantine(
                     )
                 )
         elif stage == "quarantining" and actuator == "drained":
-            changes.append(
-                _stage_change(
-                    episode, {"stage": "quarantined", "quarantined_at": now.isoformat()}
+            cluster = episode.details.get("cluster")
+            if cluster != "h200" or _h200_host_locked(episode):
+                changes.append(
+                    _stage_change(
+                        episode,
+                        {
+                            "stage": "quarantined",
+                            "quarantined_at": now.isoformat(),
+                        },
+                    )
                 )
-            )
+            elif _h200_host_lock_timed_out(episode, now):
+                changes.append(
+                    _stage_change(
+                        episode,
+                        {
+                            "stage": "quarantined",
+                            "quarantined_at": now.isoformat(),
+                            "host_marker_unconfirmed": True,
+                        },
+                    )
+                )
         elif stage == "resolving" and actuator == "returned":
             changes.append(
                 _stage_change(episode, {"stage": "resolved"}, resolved_at=now)
@@ -2195,6 +2227,11 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
             f"quarantined\n{failure}\n{QUARANTINE_RUNBOOK}"
         )
     if stage == "quarantined":
+        if episode.details.get("host_marker_unconfirmed"):
+            return (
+                f":no_entry: *Quarantine* — {host} is quarantined\n"
+                f"Paused via Buildkite; host marker unconfirmed\n{QUARANTINE_RUNBOOK}"
+            )
         return f":no_entry: *Quarantine* — {host} is quarantined\n{QUARANTINE_RUNBOOK}"
     if stage == "resolved":
         by = _escape(episode.details.get("resolved_by") or "unknown")

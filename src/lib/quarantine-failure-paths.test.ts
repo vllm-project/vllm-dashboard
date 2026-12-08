@@ -145,6 +145,85 @@ test("the desired set lists only open episodes, so a returned host drops out", a
   assert.ok(calls[1].values.includes("h100"));
 });
 
+test("desired set reports hostLocked only when host_locked_alert_id matches alert_id", async () => {
+  const { db } = recordingDb(
+    [],
+    [
+      {
+        host: "h200-1",
+        alert_id: "11",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: "drained",
+        host_locked_alert_id: "11",
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+      {
+        host: "h200-2",
+        alert_id: "12",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: "drained",
+        host_locked_alert_id: "10",
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+      {
+        host: "h200-3",
+        alert_id: "13",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: null,
+        host_locked_alert_id: null,
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+      {
+        host: "h200-4",
+        alert_id: "14",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: null,
+        host_locked_alert_id: "",
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+    ],
+  );
+  const result = await desiredQuarantines(db, "h200");
+  assert.equal(result.status, 200);
+  const nodes = result.body.nodes as { host: string; hostLocked: boolean }[];
+  assert.deepEqual(
+    nodes.map((n) => [n.host, n.hostLocked]),
+    [
+      ["h200-1", true],
+      ["h200-2", false],
+      ["h200-3", false],
+      ["h200-4", false],
+    ],
+  );
+});
+
+test("host lock ack stores host_locked_* without overwriting actuator_state and rejects resolving", async () => {
+  const { db, calls } = recordingDb([{ alert_id: "7" }]);
+  assert.deepEqual(
+    await recordActuatorState(db, "h200-1", 7, "locked", { stoppedService: true }),
+    ok,
+  );
+  const setClause = calls[0].sql.split("WHERE")[0];
+  assert.doesNotMatch(setClause, /'actuator_state'/);
+  assert.match(setClause, /details - 'host_marker_unconfirmed'/);
+  assert.match(setClause, /'host_locked_alert_id'/);
+  assert.match(setClause, /'host_locked_at', now\(\)/);
+  assert.match(calls[0].sql, /stage' IN \('quarantining', 'quarantined', 'resolve_requested'\)/);
+
+  const rejected = recordingDb([], [{ alert_id: "7", stage: "resolving", actuator_state: "verifying" }]);
+  const res = await recordActuatorState(rejected.db, "h200-1", 7, "locked", {});
+  assert.equal(res.status, 409);
+  assert.match(String(res.body.error), /Cannot record 'locked' while quarantine is in stage 'resolving'/);
+});
+
 const goodAuth = { authorization: "Bearer secret" };
 
 const logged: unknown[][] = [];

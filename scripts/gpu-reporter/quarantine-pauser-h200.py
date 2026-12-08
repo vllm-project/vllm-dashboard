@@ -43,6 +43,11 @@ Environment variables:
   BUILDKITE_WRITE_TOKEN  - Buildkite API token with read_agents and
                            write_agents, from an org admin
   QUARANTINE_CLUSTER     - This pool's name in the desired set (default h200)
+  QUARANTINE_PAUSE_MINUTES - Buildkite pause lease length in minutes
+                             (default 720)
+  QUARANTINE_RENEW_BEFORE_MINUTES - Renew our pauses when fewer than this many
+                             minutes remain (0 disables renewal; default 60, or
+                             half of pause length when pause < 120)
 
 --dry-run changes nothing: pauses, resumes and dashboard posts are logged.
 """
@@ -65,8 +70,44 @@ OUT_STAGES = ("quarantining", "quarantined", "resolve_requested")
 # The host check owns the actuator state from "drained" until "verified".
 CHECK_STATES = ("drained", "verifying", "verify_failed")
 NOTE_PREFIX = "vllm-quarantine"
-PAUSE_MINUTES = 12 * 60
-RENEW_BEFORE = datetime.timedelta(hours=1)
+def _parse_int_env(name, raw, default, minimum):
+    """Parse an integer environment override; invalid values raise ValueError."""
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as e:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from e
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _pause_config(env=None):
+    """Return (pause_minutes, renew_before_timedelta) from environment."""
+    source = os.environ if env is None else env
+    pause_minutes = _parse_int_env(
+        "QUARANTINE_PAUSE_MINUTES",
+        source.get("QUARANTINE_PAUSE_MINUTES"),
+        12 * 60,
+        1,
+    )
+    default_renew = 60 if pause_minutes >= 120 else pause_minutes // 2
+    renew_minutes = _parse_int_env(
+        "QUARANTINE_RENEW_BEFORE_MINUTES",
+        source.get("QUARANTINE_RENEW_BEFORE_MINUTES"),
+        default_renew,
+        0,
+    )
+    if renew_minutes >= pause_minutes:
+        raise ValueError(
+            "QUARANTINE_RENEW_BEFORE_MINUTES must be < QUARANTINE_PAUSE_MINUTES "
+            f"({renew_minutes} >= {pause_minutes})"
+        )
+    return pause_minutes, datetime.timedelta(minutes=renew_minutes)
+
+
+PAUSE_MINUTES, RENEW_BEFORE = _pause_config()
 # Where the alerting worker's OnFailure= Slack notifier reads a failed run's
 # error (deploy/aws/bin/notify-failure), named by systemd's INVOCATION_ID.
 FAILURE_DIR = "/run/alerting/failures"
@@ -167,8 +208,10 @@ class Pauser:
                          "timeout_in_minutes": PAUSE_MINUTES})
 
     def renew(self, agents, want):
-        """Renews our pauses in their last hour. Buildkite refuses to pause
+        """Renews our pauses in their last window. Buildkite refuses to pause
         a paused agent, so this resumes and pauses again at once."""
+        if RENEW_BEFORE <= datetime.timedelta(0):
+            return True
         ok = True
         for a in agents:
             if not ours(a):
