@@ -1325,3 +1325,23 @@ def test_post_drain_operator_pause_flows_from_pauser_to_host_and_holds_restart(r
     assert run(host, shared_dash) == 0
     assert not os.path.exists(run.mod.MARKER_PATH)
     assert host.agent_state == "inactive"
+
+
+def test_stale_release_pending_cannot_override_operator_hold_on_release(run):
+    """If a crash leaves an older .release-pending alongside a restartOnRelease=False marker,
+    release clears .release-pending BEFORE removing the marker and does NOT start the agent."""
+    host = FakeHost(mig=False)
+    host.agent_state = "inactive"
+    pending = run.mod.release_pending_path()
+    run.mod.write_json_atomic(pending, {"alertId": 6, "host": HOST})
+    run.mod.write_marker({
+        "alertId": 7,
+        "restartOnRelease": False,
+        "operatorPausedBeforeStop": True,
+    })
+
+    assert run(host, FakeDashboard([])) == 0
+    assert not os.path.exists(run.mod.MARKER_PATH)
+    assert not os.path.exists(pending)
+    assert host.agent_state == "inactive"
+    assert not any(c[:2] == ["systemctl", "start"] for c in host.calls)

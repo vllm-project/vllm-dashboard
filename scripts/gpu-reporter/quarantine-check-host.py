@@ -553,6 +553,12 @@ def release_marker(dry_run):
                 )
                 return 1
             has_pending = True
+        else:
+            # Current marker is authoritative: clear any stale .release-pending
+            # left by an interrupted re-quarantine before removing the marker so
+            # an operator-stopped or operator-paused hold is never overridden.
+            unlink_if_exists(release_pending_path())
+            has_pending = False
         remove_marker()
     if has_pending:
         code, out = run_cmd(["systemctl", "start", AGENT_SERVICE], COMMAND_TIMEOUT)
