@@ -1254,3 +1254,74 @@ def test_corrupt_existing_marker_fails_closed_during_quarantine(run):
     with open(run.mod.MARKER_PATH) as f:
         assert f.read() == "{corrupt"
     assert dash.posts == []
+
+
+def test_post_drain_operator_pause_flows_from_pauser_to_host_and_holds_restart(run, monkeypatch):
+    """End-to-end pauser -> dashboard -> host check when an operator pause arrives during resolving/drained."""
+    pauser_mod = load_module("pauser_for_host_e2e", "quarantine-pauser-h200.py")
+    monkeypatch.setattr(pauser_mod, "REPORT_URL", "https://dash.example/api/gpu/report")
+    monkeypatch.setattr(pauser_mod, "BUILDKITE_TOKEN", "bk-tok")
+    monkeypatch.setattr(pauser_mod, "ORG", "vllm")
+    monkeypatch.setattr(pauser_mod, "CLUSTER", "h200")
+
+    # Shared minimal episode model reflecting PR 1's sticky had_operator_pause latch.
+    episode = {
+        "host": HOST,
+        "alertId": 7,
+        "stage": "resolving",
+        "reason": "Xid 79",
+        "actuatorState": "drained",
+        "hostLocked": True,
+        "resolvedWhileHeld": False,
+        "hadOperatorPause": False,
+    }
+
+    def shared_dash(method, path, body=None):
+        if method == "GET":
+            return {"nodes": [dict(episode)] if episode["stage"] != "closed" else []}
+        if body["state"] in ("out", "drained"):
+            if (body.get("observed") or {}).get("otherPaused", 0) > 0:
+                episode["hadOperatorPause"] = True
+        episode["actuatorState"] = body["state"]
+        return {"ok": True}
+
+    # 1. Host waits on a running local bootstrap while state is resolving/drained.
+    host = FakeHost(mig=False)
+    bootstraps = {"running": True}
+    monkeypatch.setattr(run.mod, "has_running_bootstrap", lambda: bootstraps["running"])
+    assert run(host, shared_dash) == 0
+    assert read_marker(run)["restartOnRelease"] is True
+    assert host.agent_state == "active"
+
+    # 2. Operator replaces pause with a manual Buildkite pause; pauser runs and latches hadOperatorPause.
+    monkeypatch.setattr(pauser_mod, "http_json", shared_dash)
+    monkeypatch.setattr(
+        pauser_mod,
+        "buildkite",
+        lambda method, path, body=None: [
+            {
+                "id": "a1",
+                "name": f"{HOST}-1",
+                "hostname": HOST,
+                "connection_state": "connected",
+                "paused": True,
+                "paused_note": "manual maintenance",
+                "job": None,
+            }
+        ],
+    )
+    assert pauser_mod.main([]) == 0
+    assert episode["hadOperatorPause"] is True
+
+    # 3. Bootstrap exits; host reads hadOperatorPause=True, clears restartOnRelease, stops service, runs diag.
+    bootstraps["running"] = False
+    assert run(host, shared_dash) == 0
+    assert host.agent_state == "inactive"
+    assert read_marker(run)["restartOnRelease"] is False
+    assert episode["actuatorState"] == "verified"
+
+    # 4. Episode closes -> host removes marker and leaves buildkite-agent stopped.
+    episode["stage"] = "closed"
+    assert run(host, shared_dash) == 0
+    assert not os.path.exists(run.mod.MARKER_PATH)
+    assert host.agent_state == "inactive"
