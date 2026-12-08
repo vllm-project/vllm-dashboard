@@ -692,6 +692,14 @@ class InMemoryInfraStore:
         current = self._episodes[index]
         if current.details.get("stage") != change.from_stage:
             return False
+        if change.patch.get("host_marker_unconfirmed"):
+            locked_id = current.details.get("host_locked_alert_id")
+            if (
+                isinstance(locked_id, int)
+                and not isinstance(locked_id, bool)
+                and locked_id == current.alert_id
+            ):
+                return False
         self._episodes[index] = replace(
             current,
             resolved_at=change.episode.resolved_at,

@@ -1802,13 +1802,19 @@ class PostgresAlertStore:
                 changed: list[QuarantineStageChange] = []
                 for change in plan.stage_changes:
                     episode = change.episode
+                    guard = (
+                        " AND (details->>'host_locked_alert_id')"
+                        " IS DISTINCT FROM alert_id::text"
+                        if change.patch.get("host_marker_unconfirmed")
+                        else ""
+                    )
                     updated = connection.execute(
-                        """
+                        f"""
                         UPDATE alerting_infra_alerts
                         SET status = %s, resolved_at = %s,
                             details = details || %s::jsonb, updated_at = %s
                         WHERE alert_type = %s AND subject_key = %s
-                          AND status = 'open' AND details->>'stage' = %s
+                          AND status = 'open' AND details->>'stage' = %s{guard}
                         """,
                         (
                             episode.status,

@@ -91,5 +91,19 @@ test("applied: the H200 host check's verified and locked are actuator states", a
     const err = (await res.json()).error;
     assert.match(err, /\bverified\b/);
     assert.match(err, /\blocked\b/);
+
+    // A valid "locked" request passes route validation and reaches the DB layer.
+    const prevDb = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+    try {
+      const okShape = await post(
+        JSON.stringify({ alertId: 7, state: "locked", observed: { stoppedByQuarantine: false } }),
+        auth,
+      );
+      // 500 from missing DATABASE_URL proves "locked" cleared 400 validation and reached getDb().
+      assert.equal(okShape.status, 500);
+    } finally {
+      if (prevDb !== undefined) process.env.DATABASE_URL = prevDb;
+    }
   });
 });

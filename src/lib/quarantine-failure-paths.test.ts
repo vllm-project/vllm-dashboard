@@ -205,23 +205,40 @@ test("desired set reports hostLocked only when host_locked_alert_id matches aler
   );
 });
 
-test("host lock ack stores host_locked_* without overwriting actuator_state and rejects resolving", async () => {
+test("host lock ack stores host_locked_* without overwriting actuator_state and guards predicates", async () => {
   const { db, calls } = recordingDb([{ alert_id: "7" }]);
   assert.deepEqual(
     await recordActuatorState(db, "h200-1", 7, "locked", { stoppedService: true }),
     ok,
   );
-  const setClause = calls[0].sql.split("WHERE")[0];
+  const [setClause, whereClause] = calls[0].sql.split("WHERE");
   assert.doesNotMatch(setClause, /'actuator_state'/);
   assert.match(setClause, /details - 'host_marker_unconfirmed'/);
   assert.match(setClause, /'host_locked_alert_id'/);
   assert.match(setClause, /'host_locked_at', now\(\)/);
-  assert.match(calls[0].sql, /stage' IN \('quarantining', 'quarantined', 'resolve_requested'\)/);
+  assert.match(whereClause, /alert_type = 'quarantine'/);
+  assert.match(whereClause, /subject_key = \?/);
+  assert.match(whereClause, /status = 'open'/);
+  assert.match(whereClause, /alert_id = \?/);
+  assert.match(whereClause, /stage' IN \('quarantining', 'quarantined', 'resolve_requested'\)/);
+  assert.ok(calls[0].values.includes("h200-1"));
+  assert.equal(calls[0].values.filter((v) => v === 7).length, 2);
 
+  // Reject resolving stage even while verifying.
   const rejected = recordingDb([], [{ alert_id: "7", stage: "resolving", actuator_state: "verifying" }]);
   const res = await recordActuatorState(rejected.db, "h200-1", 7, "locked", {});
   assert.equal(res.status, 409);
   assert.match(String(res.body.error), /Cannot record 'locked' while quarantine is in stage 'resolving'/);
+
+  // Reject stale episode ID and missing open quarantine on the locked path.
+  const stale = recordingDb([], [{ alert_id: "7", stage: "quarantining" }]);
+  const staleRes = await recordActuatorState(stale.db, "h200-1", 6, "locked", {});
+  assert.equal(staleRes.status, 409);
+  assert.match(String(staleRes.body.error), /not this host's open quarantine/);
+
+  const missing = recordingDb([], []);
+  const missingRes = await recordActuatorState(missing.db, "h200-other", 7, "locked", {});
+  assert.equal(missingRes.status, 404);
 });
 
 const goodAuth = { authorization: "Bearer secret" };

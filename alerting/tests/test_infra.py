@@ -1499,6 +1499,49 @@ def test_h200_quarantining_holds_for_host_lock_and_falls_back_after_timeout() ->
     assert "Paused via Buildkite; host marker unconfirmed" in slack.deliveries[-1].payload["text"]
 
 
+def test_h200_timeout_fallback_does_not_overwrite_concurrent_host_lock() -> None:
+    decisions = [quarantine_decision()]
+    runtime, store, slack, clock = quarantine_runtime(decisions, live=True)
+
+    scan_and_post(runtime, clock)
+    [episode] = store.open_episodes()
+    store.update_details("quarantine", "gpu-node-7", actuator_state="drained")
+
+    # Simulate a "locked" POST landing after infra_state() read the unconfirmed
+    # row and before commit_infra_scan() applies the 10-minute fallback.
+    real_commit = store.commit_infra_scan
+    raced = False
+
+    def race_commit(**kwargs: Any) -> None:
+        nonlocal raced
+        if not raced:
+            raced = True
+            store.update_details(
+                "quarantine", "gpu-node-7", host_locked_alert_id=episode.alert_id
+            )
+        real_commit(**kwargs)
+
+    store.commit_infra_scan = race_commit  # type: ignore[method-assign]
+    clock.advance(minutes=10)
+    scan(runtime, clock.now())
+    runtime.dispatch_due_notifications()
+
+    # Fallback was skipped: row stays quarantining with its lock intact and no
+    # false "host marker unconfirmed" Slack message.
+    ep = store.open_episodes()[0]
+    assert ep.details["stage"] == "quarantining"
+    assert ep.details["host_locked_alert_id"] == episode.alert_id
+    assert not ep.details.get("host_marker_unconfirmed")
+    assert len(slack.deliveries) == 1
+
+    # Next scan sees host_locked_alert_id and moves cleanly to quarantined.
+    scan_and_post(runtime, clock)
+    ep = store.open_episodes()[0]
+    assert ep.details["stage"] == "quarantined"
+    assert not ep.details.get("host_marker_unconfirmed")
+    assert "host marker unconfirmed" not in slack.deliveries[-1].payload["text"]
+
+
 def test_k8s_quarantining_moves_to_quarantined_without_host_lock() -> None:
     decisions = [
         replace(
