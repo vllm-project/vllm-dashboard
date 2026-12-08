@@ -121,10 +121,10 @@ class FakeDashboard:
 
 
 def want(stage="resolving", actuator_state="drained", host=HOST,
-         alert_id=7, host_locked=False):
+         alert_id=7, host_locked=False, resolved_while_held=False):
     return {"host": host, "alertId": alert_id, "stage": stage,
             "reason": "Xid 79", "actuatorState": actuator_state,
-            "hostLocked": host_locked}
+            "hostLocked": host_locked, "resolvedWhileHeld": resolved_while_held}
 
 
 @pytest.fixture()
@@ -158,11 +158,13 @@ def states(dash):
     [want(stage="held")],
     [want(actuator_state="out")],
     [want(actuator_state="verified")],
+    [want(resolved_while_held=True)],
 ])
 def test_it_checks_only_its_own_drained_resolve(run, desired):
     host, dash = FakeHost(), FakeDashboard(desired)
     assert run(host, dash) == 0
-    assert host.calls == [] and dash.posts == []
+    assert not any(c[0] in ("nvidia-smi", "docker") for c in host.calls)
+    assert dash.posts == []
 
 
 def test_a_host_without_mig_runs_one_diag_on_all_gpus(run):
@@ -286,7 +288,8 @@ def test_level_0_returns_without_a_check(run, monkeypatch):
     monkeypatch.setattr(run.mod, "VERIFY_LEVEL", "0")
     host, dash = FakeHost(), FakeDashboard([want()])
     assert run(host, dash) == 0
-    assert host.calls == []
+    assert not any(c[0] in ("nvidia-smi", "docker") for c in host.calls)
+    assert host.agent_state == "inactive"
     assert dash.posts == [{"alertId": 7, "state": "verified",
                            "observed": {"note": "QUARANTINE_VERIFY_LEVEL=0"}}]
 
@@ -310,14 +313,15 @@ def test_a_dashboard_outage_runs_nothing(run):
 def test_a_host_without_mig_runs_exactly_these_commands(run):
     host, dash = FakeHost(mig=False), FakeDashboard([want()])
     assert run(host, dash) == 0
-    assert host.calls[:3] == [
+    non_sys = [(c, t) for c, t in zip(host.calls, host.timeouts) if c[0] != "systemctl"]
+    assert [c for c, _ in non_sys[:3]] == [
         ["nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader"],
         ["nvidia-smi", "--query-gpu=index,gpu_recovery_action,remapped_rows.failure",
          "--format=csv,noheader"],
         ["nvidia-smi", "--query-gpu=index,uuid,mig.mode.current",
          "--format=csv,noheader"],
     ]
-    assert host.timeouts == [120, 120, 120, 120, 1800, 120]
+    assert [t for _, t in non_sys] == [120, 120, 120, 120, 1800, 120]
     assert dash.posts[0] == {"alertId": 7, "state": "verifying",
                              "observed": {"phase": "Started"}}
 
@@ -511,6 +515,8 @@ def test_a_long_crash_note_is_cut_to_300_characters(run):
     dash = FakeDashboard([want()])
 
     def crashes(cmd, timeout):
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return 3, "inactive\n"
         raise ValueError("x" * 400)
     assert run(crashes, dash) == 0
     assert dash.posts[-1]["observed"]["note"] == ("check crashed: " + "x" * 400)[:300]
@@ -575,7 +581,7 @@ def test_no_gpu_is_touched_until_the_dashboard_has_verifying(run):
             raise urllib.error.URLError("connection refused")
         return {"nodes": [want()]}
     assert run(host, posts_fail) == 1
-    assert host.calls == []
+    assert not any(c[0] in ("nvidia-smi", "docker") for c in host.calls)
 
 
 def test_a_timed_out_diag_has_its_container_removed_before_slices_return(run):
@@ -728,7 +734,7 @@ def test_marker_full_lifecycle_lock_stop_verify_and_release(run, monkeypatch):
     assert m["alertId"] == 7
     assert m["host"] == HOST
     assert m["reason"] == "Xid 79"
-    assert m["stoppedByQuarantine"] is False
+    assert m["restartOnRelease"] is True
     assert (os.stat(marker_path).st_mode & 0o777) == 0o644
     assert host.agent_state == "active"
 
@@ -745,7 +751,7 @@ def test_marker_full_lifecycle_lock_stop_verify_and_release(run, monkeypatch):
         "observed": {
             "markerPath": marker_path,
             "agentActive": True,
-            "stoppedByQuarantine": False,
+            "restartOnRelease": True,
         },
     }]
 
@@ -755,7 +761,7 @@ def test_marker_full_lifecycle_lock_stop_verify_and_release(run, monkeypatch):
     assert host.agent_state == "active"
     assert dash2.posts == []
 
-    # 3. local bootstrap finished: records stoppedByQuarantine=True BEFORE stopping buildkite-agent.
+    # 3. local bootstrap finished: restartOnRelease=True is already persisted BEFORE stopping buildkite-agent.
     stop_seen_marker = {}
     real_host = host.__call__
 
@@ -767,7 +773,7 @@ def test_marker_full_lifecycle_lock_stop_verify_and_release(run, monkeypatch):
     bootstraps["running"] = False
     dash3 = FakeDashboard([want(stage="quarantining", actuator_state="drained", host_locked=True)])
     assert run(capture_stop, dash3) == 0
-    assert stop_seen_marker["stoppedByQuarantine"] is True
+    assert stop_seen_marker["restartOnRelease"] is True
     assert host.agent_state == "inactive"
     assert dash3.posts == []
 
@@ -812,23 +818,24 @@ def test_pre_stopped_agent_is_not_started_on_release(run):
     host.agent_state = "inactive"
     dash = FakeDashboard([want(stage="quarantining", actuator_state="drained", host_locked=False)])
     assert run(host, dash) == 0
-    assert read_marker(run)["stoppedByQuarantine"] is False
+    assert read_marker(run)["restartOnRelease"] is False
     assert not any(c[:2] == ["systemctl", "stop"] for c in host.calls)
     assert dash.posts[0]["observed"]["agentActive"] is False
 
     # Episode closes (absent from desired): removes marker but leaves agent stopped.
     assert run(host, FakeDashboard([])) == 0
     assert not os.path.exists(run.mod.MARKER_PATH)
+    assert not os.path.exists(run.mod.release_pending_path())
     assert host.agent_state == "inactive"
     assert not any(c[:2] == ["systemctl", "start"] for c in host.calls)
 
 
-def test_re_quarantine_before_release_preserves_stopped_by_quarantine(run):
+def test_re_quarantine_before_release_preserves_restart_on_release(run):
     host = FakeHost(mig=False)
     assert run(host, FakeDashboard([
         want(stage="quarantining", actuator_state="drained", alert_id=7, host_locked=False)
     ])) == 0
-    assert read_marker(run)["stoppedByQuarantine"] is True
+    assert read_marker(run)["restartOnRelease"] is True
     assert host.agent_state == "inactive"
 
     # Episode 8 arrives before episode 7's marker was cleared.
@@ -838,9 +845,111 @@ def test_re_quarantine_before_release_preserves_stopped_by_quarantine(run):
     assert run(host, dash8) == 0
     m = read_marker(run)
     assert m["alertId"] == 8
-    assert m["stoppedByQuarantine"] is True
+    assert m["restartOnRelease"] is True
     assert dash8.posts[0]["alertId"] == 8
     assert dash8.posts[0]["state"] == "locked"
+
+
+def test_reboot_during_drain_still_restarts_agent_on_release(run):
+    host = FakeHost(mig=False)
+    # 1. Agent was active during initial quarantining + out; marker records restartOnRelease=True.
+    dash1 = FakeDashboard([want(stage="quarantining", actuator_state="out", host_locked=False)])
+    assert run(host, dash1) == 0
+    assert read_marker(run)["restartOnRelease"] is True
+    assert host.agent_state == "active"
+
+    # 2. Host reboots before explicit stop; systemd ConditionPathExists keeps agent inactive.
+    host.agent_state = "inactive"
+    dash2 = FakeDashboard([want(stage="quarantining", actuator_state="drained", host_locked=True)])
+    assert run(host, dash2) == 0
+    assert read_marker(run)["restartOnRelease"] is True
+    assert not any(c[:2] == ["systemctl", "stop"] for c in host.calls)
+
+    # 3. Release removes marker and starts the agent because quarantine owned keeping it down.
+    assert run(host, FakeDashboard([])) == 0
+    assert not os.path.exists(run.mod.MARKER_PATH)
+    assert host.agent_state == "active"
+
+
+def test_resolving_while_draining_still_enforces_marker_and_stops_before_diag(run, monkeypatch):
+    host = FakeHost(mig=False)
+    bootstraps = {"running": True}
+    monkeypatch.setattr(run.mod, "has_running_bootstrap", lambda: bootstraps["running"])
+
+    # Operator resolves while Buildkite is still draining: marker is written, no diag or lock POST.
+    dash_out = FakeDashboard([want(stage="resolving", actuator_state="out", host_locked=False)])
+    assert run(host, dash_out) == 0
+    assert os.path.exists(run.mod.MARKER_PATH)
+    assert read_marker(run)["restartOnRelease"] is True
+    assert host.agent_state == "active"
+    assert dash_out.posts == []
+    assert not any(c[0] in ("nvidia-smi", "docker") for c in host.calls)
+
+    # Buildkite reports drained while a local bootstrap still runs: wait, do not stop or run diag.
+    dash_busy = FakeDashboard([want(stage="resolving", actuator_state="drained", host_locked=False)])
+    assert run(host, dash_busy) == 0
+    assert host.agent_state == "active"
+    assert dash_busy.posts == []
+    assert not any(c[0] in ("nvidia-smi", "docker") for c in host.calls)
+
+    # Once local bootstrap exits: stop agent BEFORE running diag, and keep marker until returned.
+    bootstraps["running"] = False
+    dash_ready = FakeDashboard([want(stage="resolving", actuator_state="drained", host_locked=False)])
+    assert run(host, dash_ready) == 0
+    assert host.agent_state == "inactive"
+    assert os.path.exists(run.mod.MARKER_PATH)
+    assert states(dash_ready) == ["verifying", "verified"]
+    stop_idx = next(i for i, c in enumerate(host.calls) if c[:2] == ["systemctl", "stop"])
+    gpu_idx = next(i for i, c in enumerate(host.calls) if c[0] in ("nvidia-smi", "docker"))
+    assert stop_idx < gpu_idx
+
+
+def test_resolved_while_held_never_locks_or_stops_agent(run):
+    host = FakeHost(mig=False)
+    dash = FakeDashboard([
+        want(stage="resolving", actuator_state="drained", resolved_while_held=True)
+    ])
+    assert run(host, dash) == 0
+    assert not os.path.exists(run.mod.MARKER_PATH)
+    assert host.agent_state == "active"
+    assert host.calls == []
+    assert dash.posts == []
+
+
+def test_failed_start_on_release_recovers_on_next_tick_and_across_re_quarantine(run):
+    host = FakeHost(mig=False)
+    host.agent_state = "inactive"
+    run.mod.write_marker({"alertId": 7, "restartOnRelease": True})
+    pending = run.mod.release_pending_path()
+
+    # Tick 1: marker is removed, systemctl start fails -> exits 1, release-pending stays on disk.
+    host.start_rc = 1
+    assert run(host, FakeDashboard([])) == 1
+    assert not os.path.exists(run.mod.MARKER_PATH)
+    assert os.path.exists(pending)
+    assert host.agent_state == "inactive"
+
+    # Tick 2: transient failure clears -> retries systemctl start, removes release-pending, exits 0.
+    host.start_rc = 0
+    assert run(host, FakeDashboard([])) == 0
+    assert not os.path.exists(pending)
+    assert host.agent_state == "active"
+
+    # Tick 3: steady state no-op.
+    calls_before = len(host.calls)
+    assert run(host, FakeDashboard([])) == 0
+    assert host.calls[calls_before:] == []
+
+    # Re-quarantine arriving while release-pending exists preserves restartOnRelease=True.
+    host.agent_state = "inactive"
+    run.mod.write_marker({"alertId": 8, "restartOnRelease": True})
+    host.start_rc = 1
+    assert run(host, FakeDashboard([])) == 1
+    assert os.path.exists(pending)
+    dash9 = FakeDashboard([want(stage="quarantining", actuator_state="drained", alert_id=9, host_locked=False)])
+    assert run(host, dash9) == 0
+    assert read_marker(run)["restartOnRelease"] is True
+    assert not os.path.exists(pending)
 
 
 def test_marker_fails_closed_on_dashboard_outage_and_corrupt_marker(run):
@@ -962,19 +1071,47 @@ def test_has_running_bootstrap_reads_agent_cgroup_and_ignores_near_misses(monkey
     (cg_dir / "cgroup.procs").write_text("100\n102\n")
     assert mod.has_running_bootstrap() is True
 
-    # Missing cgroup file (service already stopped) -> False.
+    # Missing cgroup.procs raises (fail closed: never stop on incomplete cgroup inspection).
     (cg_dir / "cgroup.procs").unlink()
-    assert mod.has_running_bootstrap() is False
+    with pytest.raises(FileNotFoundError):
+        mod.has_running_bootstrap()
 
-    # Empty ControlGroup output (inactive unit) -> False even if root cgroup.procs has a bootstrap.
+    # PermissionError reading /proc/<pid>/cmdline raises (only FileNotFoundError/ProcessLookupError ignored).
+    (cg_dir / "cgroup.procs").write_text("100\n")
+    real_open = open
+
+    def deny_cmdline(path, *args, **kwargs):
+        if str(path).endswith("/100/cmdline"):
+            raise PermissionError("permission denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", deny_cmdline)
+    with pytest.raises(PermissionError):
+        mod.has_running_bootstrap()
+    monkeypatch.undo()
+    monkeypatch.setattr(mod, "CGROUP_ROOT", str(cg_root))
+    monkeypatch.setattr(mod, "PROC_ROOT", str(proc_root))
+
+    # Empty ControlGroup output raises (fail closed: never treat active service as idle).
     (cg_root / "cgroup.procs").write_text("102\n")
     monkeypatch.setattr(mod, "run_cmd", lambda cmd, timeout: (0, "\n"))
-    assert mod.has_running_bootstrap() is False
+    with pytest.raises(RuntimeError, match="empty"):
+        mod.has_running_bootstrap()
 
     # systemctl show failure raises loudly (fail closed: never stop on inspection error).
     monkeypatch.setattr(mod, "run_cmd", lambda cmd, timeout: (1, "bus error"))
     with pytest.raises(RuntimeError, match="ControlGroup"):
         mod.has_running_bootstrap()
+
+
+def test_bootstrap_inspection_error_prevents_stopping_agent(run, monkeypatch):
+    host = FakeHost(mig=False)
+    monkeypatch.setattr(run.mod, "has_running_bootstrap",
+                        lambda: (_ for _ in ()).throw(PermissionError("denied")))
+    dash = FakeDashboard([want(stage="quarantining", actuator_state="drained", host_locked=True)])
+    assert run(host, dash) == 1
+    assert host.agent_state == "active"
+    assert not any(c[:2] == ["systemctl", "stop"] for c in host.calls)
 
 
 def test_marker_path_matches_systemd_dropin_and_state_directory():
