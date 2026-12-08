@@ -2361,3 +2361,96 @@ def test_quarantine_alerts_fit_slack_header_without_truncation() -> None:
         assert sections, text
         first_line = text.partition("\n")[0]
         assert not sections[0].startswith(first_line), (header, sections[0])
+
+
+def test_open_quarantine_retains_pool_membership_past_seven_day_agent_cutoff() -> None:
+    """A host stopped >7d loses last_agent_queues; resolve_requested must still evaluate faults."""
+    from alerting.infra import _open_quarantine_pools, plan_infra_scan
+
+    requested_at = START + timedelta(days=10)
+    reading_at = requested_at + timedelta(seconds=30)
+    now = requested_at + timedelta(minutes=1)
+    episode = InfraAlertEpisode(
+        alert_type=InfraAlertType.QUARANTINE.value,
+        subject_key="h200-ci-1",
+        opened_at=START,
+        details={
+            "cluster": "h200",
+            "pool": "h200",
+            "stage": "resolve_requested",
+            "reason": "root-owned build checkout",
+            "resolve_requested_at": requested_at.isoformat(),
+            "evidence": {"rule": "root_owned_checkout"},
+            "out_of_ci": False,
+        },
+        alert_id=42,
+    )
+    gpu_baseline = InfraSubjectState(
+        alert_type=InfraAlertType.GPU_COUNT.value,
+        subject_key="h200-ci-1",
+        details={"baseline_gpus": 1},
+    )
+    # Buildkite agent_queues and last_agent_queues are both empty (>7 days stopped).
+    plan = plan_infra_scan(
+        now=now,
+        thresholds={},
+        expected_hosts=frozenset({"h200-ci-1"}),
+        latest_reports={"h200-ci-1": reading_at},
+        disk_mounts=[],
+        gpu_temperatures=[],
+        gpu_dead_memory=[],
+        gpu_counts=[],
+        states={
+            (gpu_baseline.alert_type, gpu_baseline.subject_key): gpu_baseline,
+            (
+                InfraAlertType.QUARANTINE.value,
+                "trigger:root_owned_checkout:h200-ci-1",
+            ): InfraSubjectState(
+                alert_type=InfraAlertType.QUARANTINE.value,
+                subject_key="trigger:root_owned_checkout:h200-ci-1",
+                consecutive_breaches=1,
+            ),
+        },
+        open_episodes={(episode.alert_type, episode.subject_key): episode},
+        quarantine_live_clusters=frozenset({"h200"}),
+        pools={},
+        out_of_ci_pools={},
+        gpu_faults=[
+            GpuFaultObservation(
+                hostname="h200-ci-1",
+                gpu_index=0,
+                reported_at=reading_at,
+                recovery_action=None,
+                remapped_rows_failure=False,
+            )
+        ],
+        host_faults=[
+            HostFaultObservation(
+                hostname="h200-ci-1",
+                gpu_query_hung=False,
+                network_probes=None,
+                root_owned_slots=["/var/lib/buildkite-agent/builds/slot-1"],
+                reported_at=reading_at,
+            )
+        ],
+    )
+    assert len(plan.stage_changes) == 1
+    change = plan.stage_changes[0]
+    assert change.from_stage == "resolve_requested"
+    assert change.patch["stage"] == "quarantined"
+    assert change.patch["verify_check"] == "reading"
+
+    # A 'held' or 'would' episode must NOT be added to out_of_ci_pools (keeps pool caps intact).
+    held = InfraAlertEpisode(
+        alert_type=InfraAlertType.QUARANTINE.value,
+        subject_key="h200-ci-2",
+        opened_at=START,
+        details={"cluster": "h200", "pool": "h200", "stage": "held"},
+        alert_id=43,
+    )
+    preserved = _open_quarantine_pools(
+        {(episode.alert_type, episode.subject_key): episode, (held.alert_type, held.subject_key): held},
+        pools={},
+        out_of_ci_pools={},
+    )
+    assert preserved == {"h200-ci-1": ("h200", "h200")}

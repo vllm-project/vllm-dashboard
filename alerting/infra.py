@@ -1887,6 +1887,39 @@ def _pool_sizes(
     return Counter(members.values())
 
 
+def _open_quarantine_pools(
+    open_episodes: Mapping[tuple[str, str], InfraAlertEpisode],
+    pools: Mapping[str, tuple[str, str]],
+    out_of_ci_pools: Mapping[str, tuple[str, str]],
+) -> dict[str, tuple[str, str]]:
+    """Retain (cluster, pool) for active quarantined hosts past RETIREMENT_AGE.
+
+    Once a host stops buildkite-agent.service, Buildkite stops reporting its
+    queues. After RETIREMENT_AGE (7 days), last_agent_queues expires; keeping
+    its recorded cluster/pool ensures trigger rules and Xid lookups still run
+    before resolve_requested moves to resolving. Excludes 'would' and 'held'
+    episodes so serving hosts never bypass pool caps.
+    """
+    preserved: dict[str, tuple[str, str]] = {}
+    for (kind, host), episode in open_episodes.items():
+        if kind != InfraAlertType.QUARANTINE.value:
+            continue
+        if episode.details.get("stage") not in (
+            "quarantining",
+            "quarantined",
+            "resolve_requested",
+            "resolving",
+        ):
+            continue
+        if host in pools or host in out_of_ci_pools:
+            continue
+        cluster = episode.details.get("cluster")
+        pool = episode.details.get("pool")
+        if isinstance(cluster, str) and cluster and isinstance(pool, str) and pool:
+            preserved[host] = (cluster, pool)
+    return preserved
+
+
 def plan_infra_scan(
     *,
     now: datetime,
@@ -1938,6 +1971,10 @@ def plan_infra_scan(
         **{host: pool for host, pool in (pools or {}).items() if host in idle},
     }
     pools = {host: pool for host, pool in (pools or {}).items() if host not in idle}
+    out_of_ci_pools = {
+        **out_of_ci_pools,
+        **_open_quarantine_pools(open_episodes, pools, out_of_ci_pools),
+    }
     rule_decisions, rule_states = plan_trigger_rules(
         now=now,
         pools={**(out_of_ci_pools or {}), **(pools or {})},
@@ -2677,6 +2714,11 @@ class InfraScanHandler:
             for host, pool in pilot_pools(reporting, last_queues).items():
                 if host not in pools:
                     out_of_ci[host] = pool
+        open_episodes = {
+            (episode.alert_type, episode.subject_key): episode
+            for episode in snapshot.open_episodes
+        }
+        out_of_ci.update(_open_quarantine_pools(open_episodes, pools, out_of_ci))
         job_failures, cache = self._job_failures(now, states)
         plan = plan_infra_scan(
             now=now,
@@ -2694,10 +2736,7 @@ class InfraScanHandler:
             gpu_dead_memory=self._snapshots.gpu_dead_memory(),
             gpu_counts=self._snapshots.gpu_counts(),
             states=states,
-            open_episodes={
-                (episode.alert_type, episode.subject_key): episode
-                for episode in snapshot.open_episodes
-            },
+            open_episodes=open_episodes,
             quarantine_decisions=[*job_failures, *self._quarantine_decisions()],
             quarantine_live_clusters=self._quarantine_live_clusters,
             pools=pools,
