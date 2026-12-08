@@ -145,6 +145,136 @@ test("the desired set lists only open episodes, so a returned host drops out", a
   assert.ok(calls[1].values.includes("h100"));
 });
 
+test("desired set reports hostLocked only when host_locked_alert_id matches alert_id", async () => {
+  const { db, calls } = recordingDb(
+    [],
+    [
+      {
+        host: "h200-1",
+        alert_id: "11",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: "drained",
+        host_locked_alert_id: "11",
+        had_operator_pause: "true",
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+      {
+        host: "h200-2",
+        alert_id: "12",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: "drained",
+        host_locked_alert_id: "10",
+        had_operator_pause: "false",
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+      {
+        host: "h200-3",
+        alert_id: "13",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: null,
+        host_locked_alert_id: null,
+        had_operator_pause: null,
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+      {
+        host: "h200-4",
+        alert_id: "14",
+        stage: "quarantining",
+        reason: "Xid 79",
+        actuator_state: null,
+        host_locked_alert_id: "",
+        had_operator_pause: null,
+        resolved_while_held: null,
+        resolve_requested_at: null,
+      },
+    ],
+  );
+  const result = await desiredQuarantines(db, "h200");
+  assert.equal(result.status, 200);
+  assert.match(calls[1].sql, /details->>'host_locked_alert_id' AS host_locked_alert_id/);
+  assert.match(calls[1].sql, /details->>'had_operator_pause' AS had_operator_pause/);
+  const nodes = result.body.nodes as {
+    host: string;
+    hostLocked: boolean;
+    hadOperatorPause: boolean;
+  }[];
+  assert.deepEqual(
+    nodes.map((n) => [n.host, n.hostLocked, n.hadOperatorPause]),
+    [
+      ["h200-1", true, true],
+      ["h200-2", false, false],
+      ["h200-3", false, false],
+      ["h200-4", false, false],
+    ],
+  );
+});
+
+test("host lock ack stores host_locked_* without overwriting actuator_state and guards predicates", async () => {
+  const { db, calls } = recordingDb([{ alert_id: "7" }]);
+  assert.deepEqual(
+    await recordActuatorState(db, "h200-1", 7, "locked", { stoppedService: true }),
+    ok,
+  );
+  const [setClause, whereClause] = calls[0].sql.split("WHERE");
+  assert.doesNotMatch(setClause, /'actuator_state'/);
+  assert.match(setClause, /details - 'host_marker_unconfirmed'/);
+  assert.match(setClause, /'host_locked_alert_id', \?::bigint/);
+  assert.match(setClause, /'host_locked_at', now\(\)/);
+  assert.match(setClause, /'host_locked_observed', \?::jsonb/);
+  assert.match(whereClause, /alert_type = 'quarantine'/);
+  assert.match(whereClause, /subject_key = \?/);
+  assert.match(whereClause, /status = 'open'/);
+  assert.match(whereClause, /alert_id = \?/);
+  assert.match(whereClause, /stage' IN \('quarantining', 'quarantined', 'resolve_requested'\)/);
+  assert.deepEqual(calls[0].values, [7, { json: { stoppedService: true } }, "h200-1", 7]);
+
+  const withNull = recordingDb([{ alert_id: "7" }]);
+  assert.deepEqual(await recordActuatorState(withNull.db, "h200-1", 7, "locked", null), ok);
+  assert.deepEqual(withNull.calls[0].values, [7, null, "h200-1", 7]);
+
+  // Reject resolving stage even while verifying.
+  const rejected = recordingDb([], [{ alert_id: "7", stage: "resolving", actuator_state: "verifying" }]);
+  const res = await recordActuatorState(rejected.db, "h200-1", 7, "locked", {});
+  assert.equal(res.status, 409);
+  assert.match(String(res.body.error), /Cannot record 'locked' while quarantine is in stage 'resolving'/);
+
+  // Reject stale episode ID and missing open quarantine on the locked path.
+  const stale = recordingDb([], [{ alert_id: "7", stage: "quarantining" }]);
+  const staleRes = await recordActuatorState(stale.db, "h200-1", 6, "locked", {});
+  assert.equal(staleRes.status, 409);
+  assert.match(String(staleRes.body.error), /not this host's open quarantine/);
+
+  const missing = recordingDb([], []);
+  const missingRes = await recordActuatorState(missing.db, "h200-other", 7, "locked", {});
+  assert.equal(missingRes.status, 404);
+});
+
+test("out/drained reports latch had_operator_pause when otherPaused > 0", async () => {
+  const { db, calls } = recordingDb([{ alert_id: "7" }], [{ alert_id: "7" }]);
+  assert.deepEqual(
+    await recordActuatorState(db, "h200-1", 7, "drained", { otherPaused: 2 }),
+    ok,
+  );
+  assert.match(
+    calls[0].sql,
+    /'had_operator_pause', COALESCE\(\(details->>'had_operator_pause'\)::boolean, false\) OR \?::boolean/,
+  );
+  assert.deepEqual(calls[0].values, ["drained", true, { json: { otherPaused: 2 } }, "h200-1", 7]);
+
+  // A subsequent report with otherPaused: 0 binds false so the COALESCE OR keeps true latched.
+  assert.deepEqual(
+    await recordActuatorState(db, "h200-1", 7, "drained", { otherPaused: 0 }),
+    ok,
+  );
+  assert.deepEqual(calls[1].values, ["drained", false, { json: { otherPaused: 0 } }, "h200-1", 7]);
+});
+
 const goodAuth = { authorization: "Bearer secret" };
 
 const logged: unknown[][] = [];

@@ -475,3 +475,93 @@ def test_indefinite_pause_is_not_renewed_and_missing_paused_at_does_not_crash(ru
             "timeout_in_minutes": 720,
         }),
     ]
+
+
+def test_pause_lease_and_renew_window_can_be_configured_from_env(monkeypatch, run):
+    mod = load_module("pauser_cfg_default", "quarantine-pauser-h200.py")
+    assert mod.PAUSE_MINUTES == 720
+    assert mod.RENEW_BEFORE == datetime.timedelta(minutes=60)
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "  "}) == (
+        720, datetime.timedelta(minutes=60),
+    )
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "120"}) == (
+        120, datetime.timedelta(minutes=60),
+    )
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "119"}) == (
+        119, datetime.timedelta(minutes=59),
+    )
+    assert mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "1"}) == (
+        1, datetime.timedelta(minutes=0),
+    )
+    assert mod._pause_config(
+        {"QUARANTINE_PAUSE_MINUTES": "10", "QUARANTINE_RENEW_BEFORE_MINUTES": "0"}
+    ) == (10, datetime.timedelta(minutes=0))
+
+    monkeypatch.setenv("QUARANTINE_PAUSE_MINUTES", "2")
+    monkeypatch.delenv("QUARANTINE_RENEW_BEFORE_MINUTES", raising=False)
+    accel = load_module("pauser_cfg_accel", "quarantine-pauser-h200.py")
+    assert accel.PAUSE_MINUTES == 2
+    assert accel.RENEW_BEFORE == datetime.timedelta(minutes=1)
+
+    # Setting renew window to 0 disables renewal even when pause_left is negative.
+    monkeypatch.setattr(run.mod, "PAUSE_MINUTES", 2)
+    monkeypatch.setattr(run.mod, "RENEW_BEFORE", datetime.timedelta(0))
+    expiring = agent(1, paused="ours")
+    expiring["paused_timeout_in_minutes"] = 2
+    expiring["paused_at"] = "2026-10-16T11:57:00Z"
+    bk = FakeBuildkite([expiring])
+    assert run(bk, FakeDashboard([want("mithril-h200-1", "quarantined")])) == 0
+    assert bk.writes == []
+
+
+def test_invalid_pause_config_raises_loudly():
+    mod = load_module("pauser_cfg_invalid", "quarantine-pauser-h200.py")
+    with pytest.raises(ValueError, match="QUARANTINE_PAUSE_MINUTES must be >= 1"):
+        mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "0"})
+    with pytest.raises(ValueError, match="QUARANTINE_PAUSE_MINUTES"):
+        mod._pause_config({"QUARANTINE_PAUSE_MINUTES": "soon"})
+    with pytest.raises(ValueError, match="QUARANTINE_RENEW_BEFORE_MINUTES"):
+        mod._pause_config({"QUARANTINE_RENEW_BEFORE_MINUTES": "-1"})
+    with pytest.raises(ValueError, match="QUARANTINE_RENEW_BEFORE_MINUTES"):
+        mod._pause_config({"QUARANTINE_RENEW_BEFORE_MINUTES": "bad"})
+    with pytest.raises(ValueError, match="< QUARANTINE_PAUSE_MINUTES"):
+        mod._pause_config(
+            {"QUARANTINE_PAUSE_MINUTES": "10", "QUARANTINE_RENEW_BEFORE_MINUTES": "10"}
+        )
+    with pytest.raises(ValueError, match="< QUARANTINE_PAUSE_MINUTES"):
+        mod._pause_config(
+            {"QUARANTINE_PAUSE_MINUTES": "10", "QUARANTINE_RENEW_BEFORE_MINUTES": "12"}
+        )
+
+
+def test_pauser_reports_other_paused_count_in_out_and_drained(run):
+    # One agent paused by a human, one paused by quarantine, one running a job.
+    bk = FakeBuildkite([agent(1, paused="other"), agent(2, paused="ours"), agent(3, job="j1")])
+    dash_out = FakeDashboard([want("mithril-h200-1", "quarantining")])
+    assert run(bk, dash_out) == 0
+    assert dash_out.posts[0][1]["state"] == "out"
+    assert dash_out.posts[0][1]["observed"]["otherPaused"] == 1
+
+    # Also reported during resolving (both busy out and drained).
+    dash_res_out = FakeDashboard([want("mithril-h200-1", "resolving")])
+    assert run(bk, dash_res_out) == 0
+    assert dash_res_out.posts[0][1]["state"] == "out"
+    assert dash_res_out.posts[0][1]["observed"]["otherPaused"] == 1
+
+    bk_idle = FakeBuildkite([agent(1, paused="other"), agent(2, paused="ours")])
+    dash_res_drained = FakeDashboard([want("mithril-h200-1", "resolving")])
+    assert run(bk_idle, dash_res_drained) == 0
+    assert dash_res_drained.posts[0][1]["state"] == "drained"
+    assert dash_res_drained.posts[0][1]["observed"]["otherPaused"] == 1
+
+    # An operator pause added after state already reached resolving/drained still latches once.
+    dash_post_drain = FakeDashboard([want("mithril-h200-1", "resolving", "drained")])
+    assert run(bk_idle, dash_post_drain) == 0
+    assert dash_post_drain.posts == [("mithril-h200-1", {
+        "alertId": 7, "state": "drained", "observed": {"busy": 0, "otherPaused": 1}})]
+
+    # Once hadOperatorPause is latched, resolving/drained does not repost.
+    latched = {**want("mithril-h200-1", "resolving", "drained"), "hadOperatorPause": True}
+    dash_latched = FakeDashboard([latched])
+    assert run(bk_idle, dash_latched) == 0
+    assert dash_latched.posts == []

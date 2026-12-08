@@ -204,6 +204,10 @@ class FakePostgresConnection:
             return Result(rowcount=0)
         if statement.startswith("UPDATE alerting_infra_alerts SET status = %s"):
             assert self.transaction_depth == 1
+            guard_locked = (
+                "(details->>'host_locked_alert_id') IS DISTINCT FROM alert_id::text"
+                in statement
+            )
             for alert in self.state["infra_alerts"]:
                 if (
                     alert["alert_type"] == params[4]
@@ -211,6 +215,10 @@ class FakePostgresConnection:
                     and alert["status"] == "open"
                     and alert["details"].get("stage") == params[6]
                 ):
+                    if guard_locked and str(alert["details"].get("host_locked_alert_id")) == str(
+                        alert["alert_id"]
+                    ):
+                        return Result(rowcount=0)
                     alert["status"] = params[0]
                     alert["resolved_at"] = params[1]
                     alert["details"] = {**alert["details"], **json.loads(params[2])}
@@ -397,6 +405,49 @@ def test_postgres_stage_change_merges_its_patch_and_keeps_dashboard_fields() -> 
     }
     [row] = connection.state["outbox"].values()
     assert str(row[0]).endswith(":resolved")
+
+
+def test_postgres_unconfirmed_fallback_guards_against_concurrent_host_lock() -> None:
+    connection = FakePostgresConnection()
+    connection.state["thresholds"] = []
+    connection.state["infra_alerts"].append(
+        {
+            "alert_id": 9,
+            "alert_type": "quarantine",
+            "subject_key": "h200-ci-2",
+            "status": "open",
+            "opened_at": START - timedelta(minutes=15),
+            "details": {
+                "stage": "quarantining",
+                "cluster": "h200",
+                "pool": "h200_35gb",
+                "commanded_at": (START - timedelta(minutes=15)).isoformat(),
+                "actuator_state": "drained",
+            },
+            "resolved_at": None,
+        }
+    )
+    seen_updates: list[str] = []
+    real_execute = connection.execute
+
+    def racing_execute(sql: str, params: tuple[Any, ...] = ()) -> Result:
+        stmt = " ".join(sql.split())
+        if stmt.startswith("UPDATE alerting_infra_alerts SET status = %s"):
+            seen_updates.append(stmt)
+            # Simulate a concurrent "locked" POST right before the UPDATE runs.
+            connection.state["infra_alerts"][0]["details"]["host_locked_alert_id"] = 9
+        return real_execute(sql, params)
+
+    connection.execute = racing_execute  # type: ignore[method-assign]
+    runtime, clock = runtime_for(connection, FixtureHosts(set()))
+    scan(runtime, clock.now())
+
+    assert len(seen_updates) == 1
+    assert "(details->>'host_locked_alert_id') IS DISTINCT FROM alert_id::text" in seen_updates[0]
+    [alert] = connection.state["infra_alerts"]
+    assert alert["details"]["stage"] == "quarantining"
+    assert not alert["details"].get("host_marker_unconfirmed")
+    assert connection.state["outbox"] == {}
 
 
 def test_xid_query_reads_only_the_trigger_rule_xids() -> None:

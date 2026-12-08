@@ -107,6 +107,8 @@ test("the desired set carries each host's last actuator report", async () => {
       stage: "resolving",
       reason: "Xid 79",
       actuatorState: "verify_failed",
+      hostLocked: false,
+      hadOperatorPause: false,
       resolvedWhileHeld: true,
       // Tells the actuator which resolve a return-check pod belongs to.
       resolveRequestedAt: "2026-10-21T10:00:00+00:00",
