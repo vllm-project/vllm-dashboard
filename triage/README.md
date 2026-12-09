@@ -12,8 +12,8 @@ maintainer they are most likely for. Maintainers work their queue on
 - **Status.** A pilot with three maintainers (`gau-nernst`, `khluu`,
   `AndreasKaratzas`) plus beta testers. Everyone in
   [`config/maintainers/`](config/maintainers/) is routed items.
-- **Slack is in shadow mode.** Every DM and digest is rendered and stored but
-  not sent until both delivery switches are enabled (see [Slack delivery](#8-notifications-and-slack)).
+- **Slack delivery is controlled explicitly.** Digests are stored in the outbox;
+  live delivery requires both switches in the [daily delivery runbook](docs/daily-delivery.md).
   The nine pilot maintainers are configured for daily digests; Kevin remains configured too.
 
 Deeper docs (this page links to them rather than repeating them):
