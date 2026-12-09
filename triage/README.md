@@ -13,8 +13,8 @@ maintainer they are most likely for. Maintainers work their queue on
   `AndreasKaratzas`) plus beta testers. Everyone in
   [`config/maintainers/`](config/maintainers/) is routed items.
 - **Slack is in shadow mode.** Every DM and digest is rendered and stored but
-  not sent (see [Slack delivery](#8-notifications-and-slack)). Beta testers have
-  `notify_mode: "off"` and use the dashboard only.
+  not sent until both delivery switches are enabled (see [Slack delivery](#8-notifications-and-slack)).
+  The nine pilot maintainers are configured for daily digests; Kevin remains configured too.
 
 Deeper docs (this page links to them rather than repeating them):
 
@@ -46,7 +46,7 @@ flowchart LR
   SCORES --> ROUTE
   MAINT[config/maintainers/*.yaml<br/>on main] -->|synced each route run| ROUTE
   ROUTE --> ASSIGN[triage_assignments]
-  ASSIGN -->|"P0 DM now; triage-digest hourly"| OUTBOX[alerting_notification_outbox<br/>shadow]
+  ASSIGN -->|"triage-digest hourly; optional immediate DMs"| OUTBOX[alerting_notification_outbox<br/>shadow]
   ASSIGN --> DASH[ci.vllm.ai/triage]
   DASH -->|buttons| ACT[triage_actions]
   ACT --> ROUTE
@@ -62,7 +62,7 @@ flowchart LR
 | [Relevance](#5-relevance) | extractor host, same cron run, after extract | `relevance.py` | `triage_relevance` |
 | [Route](#6-routing) | worker, `triage-route` | `pipeline.RouteHandler`, `routing.py`, `groups.py` | `triage_assignments` |
 | [Follow GitHub](#7-following-github) | worker, `triage-route` | `store.follow_github` | assignment status |
-| [Notify](#8-notifications-and-slack) | worker, `triage-route` (P0) and `triage-digest` (hourly) | `notify.py` | outbox rows (shadow) |
+| [Notify](#8-notifications-and-slack) | worker, `triage-route` (optional P0) and `triage-digest` (hourly) | `notify.py` | outbox rows (shadow) |
 | Act | dashboard and Slack buttons | `src/app/api/triage/*` | `triage_actions` |
 
 ### 1. Ingest
@@ -199,7 +199,7 @@ reach = model tier × hardware tier × config      # e.g. 1.0 × 1.0 × 1.15
 
 | Band (stored) | Shown as | Score | What happens |
 |---|---|---|---|
-| `page` | **P0** | ≥ 70 | routed (with a backup), immediate DM |
+| `page` | **P0** | ≥ 70 | routed (with a backup), daily digest; immediate DM opt-in |
 | `route` | **P1** | 40–69 | routed, daily digest |
 | `watch` | **P2** | 20–39 | dashboard only |
 | `ignore` | **P3** | < 20, or spam | dashboard only, collapsed |
@@ -329,7 +329,7 @@ and its fix PRs are a group:
 - If nobody owns the group, the item is routed as usual but at the group's
   highest score and band (a P1 PR fixing a P0 issue goes as a P0). The other
   unowned members that are routing candidates follow it in the same run, with
-  one P0 DM for the group.
+  one P0 DM for the group when immediate delivery is enabled.
 - A group takes **one** capacity slot: followers carry `reason.grouped_with`
   and aren't counted.
 
@@ -369,7 +369,7 @@ readiness checks, cutover switches, and message history.
 
 | Message | When | To |
 |---|---|---|
-| **P0 DM** | when assigned (also every assignment for `notify_mode: immediate`) | primary and backup |
+| **P0 DM (opt-in)** | when assigned, only with `TRIAGE_IMMEDIATE_ENABLED=1` (also every assignment for `notify_mode: immediate`) | primary and backup |
 | **Daily digest** | hourly timer; goes out in the hour where the person's local time is `digest_hour` (default 9) in their `timezone` (default UTC), at most once per local day | each maintainer with new items or reminders |
 | **Still waiting** (in the digest) | their open items assigned 3+ days ago and not acked, oldest first, max 5 | same |
 | **Team digest** | 15:00 UTC | `TRIAGE_DIGEST_CHANNEL` (none if unset): top 30 new P0/P1 of the day, plus the drop/slop warning |
@@ -428,7 +428,7 @@ the command, it dispatches any due outbox rows.
 | Timer | Schedule (UTC) | Does |
 |---|---|---|
 | `alerting-triage-ingest.timer` | every 5 min (`*:00/5`) | GitHub → `triage_items`; PR CI status → `triage_pr_ci` |
-| `alerting-triage-route.timer` | every 5 min, offset 2 min (`*:02/5`) | sync maintainers, expire old items, follow GitHub, rebuild stale profiles, re-score, route, P0 DMs |
+| `alerting-triage-route.timer` | every 5 min, offset 2 min (`*:02/5`) | sync maintainers, expire old items, follow GitHub, rebuild stale profiles, re-score, route, optional P0 DMs |
 | `alerting-triage-digest.timer` | hourly (`*:00`) | maintainer digests at their local hour; team digest at 15:00 |
 
 The units discard stdout and stderr (so logs don't capture credentials or
