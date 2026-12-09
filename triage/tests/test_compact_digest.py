@@ -119,3 +119,14 @@ def test_total_five_budget_shared_by_priority_and_reminders() -> None:
     assert "Open full list" in payload["blocks"][1]["text"]["text"]
     assert not any(b["type"] == "actions" for b in payload["blocks"])
     assert "Why you" not in str(payload) and "Today you have" not in str(payload)
+
+
+def test_only_displayed_roots_and_linked_fixes_count_as_notified() -> None:
+    from triage.notify import digest_assignment_ids
+
+    fixes = [replace(FIX, assignment_id=n, item_key=f"vllm-project/vllm#{n}",
+                     html_url=f"https://github.com/vllm-project/vllm/pull/{n}") for n in range(10, 15)]
+    entries = [ISSUE, *fixes]
+    notification = maintainer_digest(maintainer="r", maintainer_slack="U1", entries=entries,
+                                    day=NOW, mode=DeliveryMode.LIVE)
+    assert digest_assignment_ids(notification, entries) == [1, 10, 11, 12]

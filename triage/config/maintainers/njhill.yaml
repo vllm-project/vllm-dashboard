@@ -1,10 +1,11 @@
 # Nick Hill. Beta tester; drafted 2026-11-18 from their vLLM history (209 PRs
 # authored, 194 reviewed since May). Edit freely; see README.md in this folder.
 github_login: njhill
-# slack_user_id: U07V7KVR47J   # found in vllm-dev Slack; Kevin to confirm before it's used
+slack_user_id: U07V7KVR47J
 min_score: 40
 capacity_per_week: 10
-notify_mode: "off"         # no Slack yet: items show on the dashboard (My list) only
+notify_mode: digest
+digest_hour: 9
 timezone: America/Los_Angeles
 
 notes: |

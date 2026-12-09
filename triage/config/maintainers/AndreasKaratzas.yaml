@@ -1,9 +1,12 @@
 # Andreas Karatzas (AMD). Updated 2026-12-01 from maintainer feedback.
 # See gau-nernst.yaml for how this file is used.
 github_login: AndreasKaratzas
+slack_user_id: U09U2T0SBEF
 min_score: 40
 capacity_per_week: 10
 notify_mode: digest
+digest_hour: 9
+timezone: America/Chicago
 
 notes: |
   I work on vLLM on AMD CDNA data-center GPUs (MI300X/MI325X/MI355X,

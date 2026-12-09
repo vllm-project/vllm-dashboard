@@ -270,6 +270,21 @@ def test_not_mine_reroutes_and_drop_stops_routing(store: PostgresTriageStore, da
     assert outbox(database_url) == []
 
 
+def qualify_digest_assignments(database_url: str) -> None:
+    """Give these test assignments current high-relevance judgements."""
+    from triage.relevance import invalidation_hash
+
+    with psycopg.connect(database_url, autocommit=True) as c:
+        rows = c.execute("SELECT a.item_key, a.maintainer, i.content_hash, m.rules FROM triage_assignments a "
+                         "JOIN triage_items i USING(item_key) JOIN triage_maintainers m ON m.github_login=a.maintainer").fetchall()
+        for key, login, chash, rules in rows:
+            policy = invalidation_hash(rules.get("natural_language", ""), rules.get("language", "en"))
+            c.execute("INSERT INTO triage_relevance (item_key,maintainer,relevance,evidence_prs,reason,content_hash,profile_hash,model) "
+                      "VALUES (%s,%s,'high','[]','Owns this code',%s,%s,'fake') ON CONFLICT (item_key,maintainer) "
+                      "DO UPDATE SET relevance='high',content_hash=EXCLUDED.content_hash,profile_hash=EXCLUDED.profile_hash",
+                      (key, login, chash, policy))
+
+
 def test_digest_marks_notified_and_is_idempotent_per_day(store: PostgresTriageStore, database_url: str) -> None:
     ingest(store, issue(20, "DeepSeek startup crash"))
     seed(store, [{"github_login": "d", "slack_user_id": "U0000000009", "rules": {"areas": ["moe"]},
@@ -282,6 +297,7 @@ def test_digest_marks_notified_and_is_idempotent_per_day(store: PostgresTriageSt
     RouteHandler(store=store, config=default_config(), clock=FixedClock(NOW),
                  delivery_mode=DeliveryMode.LIVE)(ScheduledCommand("triage_route", NOW))
     assert outbox(database_url) == []  # route band + digest mode: no immediate DM
+    qualify_digest_assignments(database_url)
     digest = DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.LIVE,
                            team_channel="C1", team_digest_hour_utc=NOW.hour)
     digest(ScheduledCommand("triage_digest", NOW))
@@ -334,10 +350,11 @@ def test_digest_goes_out_at_each_maintainers_local_morning(
     assert outbox(database_url) == []
     for number, login in ((501, "vn"), (502, "la"), (503, "utc")):
         assign(database_url, number, login, assigned_at=NOW)
-    digest = DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.SHADOW,
+    digest = DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.LIVE,
                            team_channel="C1")
 
     def run_at(when: datetime) -> list[str]:
+        qualify_digest_assignments(database_url)
         digest.clock = FixedClock(when)
         digest(ScheduledCommand("triage_digest", when))
         return [d for d, *_ in outbox(database_url)]
@@ -391,7 +408,8 @@ def test_still_waiting_reminders_in_the_digest(store: PostgresTriageStore, datab
     assert [e.item_key for e in entries] == ["vllm-project/vllm#601", "vllm-project/vllm#602"] and total == 2
     assert store.waiting_assignments("r", assigned_before=ago(3), limit=1)[1] == 2
 
-    digest = DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.SHADOW, team_channel=None)
+    qualify_digest_assignments(database_url)
+    digest = DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.LIVE, team_channel=None)
     digest(ScheduledCommand("triage_digest", NOW))
     [(delivery_id, _, _, payload)] = outbox(database_url)
     assert delivery_id == f"triage:digest:r:{NOW.date().isoformat()}"
@@ -720,6 +738,7 @@ def test_closing_on_github_closes_assignments_and_reopening_restores_them(
     with psycopg.connect(database_url) as c:
         assert c.execute("SELECT count(*) FROM triage_actions").fetchone()[0] == 0
 
+    qualify_digest_assignments(database_url)
     DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.SHADOW, team_channel=None)(
         ScheduledCommand("triage_digest", NOW + timedelta(minutes=6)))
     digests = [p for d, _, _, p in outbox(database_url) if d.startswith("triage:digest:a:")]
@@ -1075,7 +1094,8 @@ def test_the_digest_shows_a_group_as_one_item(store: PostgresTriageStore, databa
     route = group_items(store, database_url, [(830, "issue", "", 60, "route"), (831, "pr", "Fixes #830", 55, "route"),
                                               (832, "issue", "", 50, "route")])
     route._route(NOW)
-    DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.SHADOW,
+    qualify_digest_assignments(database_url)
+    DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.LIVE,
                   team_channel=None)(ScheduledCommand("triage_digest", NOW))
     [(_, _, _, payload)] = outbox(database_url)
     items = [b for b in payload["blocks"] if str(b.get("block_id", "")).startswith("triage:item:")]
@@ -1176,7 +1196,7 @@ def test_main_ci_jobs(store: PostgresTriageStore, database_url: str) -> None:
     assert store.main_ci_jobs(now=NOW + timedelta(hours=2)) is None
 
 
-def test_relevance_skips_owned_items_and_survives_daily_pr_refresh(
+def test_relevance_refreshes_owner_policy_but_not_daily_pr_history(
     store: PostgresTriageStore, database_url: str
 ) -> None:
     from triage.relevance import run_relevance
@@ -1219,13 +1239,14 @@ def test_relevance_skips_owned_items_and_survives_daily_pr_refresh(
     ], now=NOW + timedelta(days=1))
     assert store.relevance_queue(limit=10, min_score=40) == []
 
-    # Routing assigns the item -> needs_relevance flips to false -> even a notes edit won't re-judge an owned item!
+    # An owner policy edit must refresh relevance before the next digest.
     route(ScheduledCommand("triage_route", NOW + timedelta(minutes=5)))
     seed(store, [
         {"github_login": "gau-nernst", "notes": "FP8 kernels and MoE"},
         {"github_login": "amd-person", "notes": "ROCm"},
     ])
-    assert store.relevance_queue(limit=10, min_score=40) == []
+    queued = store.relevance_queue(limit=10, min_score=40)
+    assert len(queued) == 1 and queued[0].maintainers == ["gau-nernst"]
 
     # When the owner clicks not_mine and triage-route runs, needs_relevance flips back to true and re-queues!
     with psycopg.connect(database_url, autocommit=True) as c:
@@ -1523,7 +1544,8 @@ def test_reconcile_revokes_stale_and_self_pr_and_daily_dm_cap(
     assert len(unnotified) == 2
 
     # Daily digest picks up the remaining 2 overflow items in a single digest DM.
-    DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.SHADOW, team_channel=None)(
+    qualify_digest_assignments(database_url)
+    DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.LIVE, team_channel=None)(
         ScheduledCommand("triage_digest", NOW)
     )
     digests = [row for row in outbox(database_url) if row[0].startswith("triage:digest:alice:")]
@@ -1761,3 +1783,68 @@ def test_prompt_upgrade_requeues_completed_reports_with_bounded_retries(store, d
     assert len(next_tasks) == 1 and next_tasks[0].item_key != tasks[0].item_key
     store.save_extraction(next_tasks[0], facets=SEVERE, result=LLMResult(SEVERE, "fake"), prompt_version=PROMPT_VERSION, now=NOW)
     assert not store.lease_extraction_batch(limit=2, now=NOW, lease_until=NOW + timedelta(minutes=30), max_attempts=3)
+
+
+@pytest.mark.parametrize("mutation", [
+    "UPDATE triage_relevance SET relevance='medium' WHERE item_key LIKE '%6001'",
+    "UPDATE triage_relevance SET content_hash='old' WHERE item_key LIKE '%6001'",
+    "UPDATE triage_relevance SET profile_hash='old' WHERE item_key LIKE '%6001'",
+    "UPDATE triage_items SET in_scope=false WHERE number=6001",
+    "UPDATE triage_items SET state='closed' WHERE number=6001",
+    "UPDATE triage_scores SET scoring_version='old' WHERE item_key LIKE '%6001'",
+    "UPDATE triage_extractions SET prompt_version='old' WHERE item_key LIKE '%6001'",
+    "INSERT INTO triage_actions(item_key,actor,action,source) VALUES ('vllm-project/vllm#6001','a','not_mine','dashboard')",
+])
+def test_daily_digest_filters_new_items_and_reminders(
+    store: PostgresTriageStore, database_url: str, mutation: str,
+) -> None:
+    seed(store, [{"github_login": "a", "slack_user_id": "U0000000001", "rules": {"areas": ["tpu"]}}])
+    scored_items(store, [6001, 6002])
+    assign(database_url, 6001, "a", assigned_at=NOW - timedelta(days=5))
+    assign(database_url, 6002, "a", assigned_at=NOW - timedelta(days=5))
+    qualify_digest_assignments(database_url)
+    assert len(store.unnotified_assignments("a", require_current_relevance=True)) == 2
+    with psycopg.connect(database_url, autocommit=True) as c:
+        c.execute(mutation)
+    assert [e.item_key for e in store.unnotified_assignments("a", require_current_relevance=True)] == ["vllm-project/vllm#6002"]
+    with psycopg.connect(database_url, autocommit=True) as c:
+        c.execute("UPDATE triage_assignments SET notified_at=assigned_at")
+    entries, total = store.waiting_assignments("a", assigned_before=NOW-timedelta(days=3), limit=5,
+                                             require_current_relevance=True)
+    assert [e.item_key for e in entries] == ["vllm-project/vllm#6002"] and total == 1
+
+
+def test_shadow_does_not_consume_items_and_live_top_five_leaves_overflow(
+    store: PostgresTriageStore, database_url: str,
+) -> None:
+    seed(store, [{"github_login": "a", "slack_user_id": "U0000000001", "digest_hour": NOW.hour,
+                  "rules": {"areas": ["tpu"]}}])
+    scored_items(store, list(range(6010, 6017)))
+    ids = [assign(database_url, n, "a", assigned_at=NOW) for n in range(6010, 6017)]
+    qualify_digest_assignments(database_url)
+    digest = DigestHandler(store=store, clock=FixedClock(NOW), delivery_mode=DeliveryMode.SHADOW, team_channel=None)
+    digest(ScheduledCommand("triage_digest", NOW))
+    assert all(notified_at(database_url, n) is None for n in ids)
+    assert len(outbox(database_url)) == 1
+    assert len([b for b in outbox(database_url)[0][3]["blocks"] if b.get("block_id", "").startswith("triage:item:")]) == 5
+    tomorrow = NOW + timedelta(days=1)
+    digest.clock = FixedClock(tomorrow)
+    digest.delivery_mode = DeliveryMode.LIVE
+    digest(ScheduledCommand("triage_digest", tomorrow))
+    assert sum(notified_at(database_url, n) == tomorrow for n in ids) == 5
+    assert len(store.unnotified_assignments("a", require_current_relevance=True)) == 2
+    digest(ScheduledCommand("triage_digest", tomorrow))
+    assert len(outbox(database_url)) == 2  # no duplicate on a same-day rerun
+    digest.clock = FixedClock(NOW + timedelta(days=2))
+    digest(ScheduledCommand("triage_digest", NOW + timedelta(days=2)))
+    assert store.unnotified_assignments("a", require_current_relevance=True) == []
+
+
+def test_daily_only_routing_does_not_page_for_p0(store: PostgresTriageStore, database_url: str) -> None:
+    seed(store, [{"github_login": "a", "slack_user_id": "U0000000001", "rules": {"areas": ["moe"]}}])
+    route = group_items(store, database_url, [(6020, "issue", "", 90, "page")])
+    route.delivery_mode = DeliveryMode.LIVE
+    route.allow_immediate = False
+    route._route(NOW)
+    assert len(assignments(database_url)) == 1
+    assert outbox(database_url) == []

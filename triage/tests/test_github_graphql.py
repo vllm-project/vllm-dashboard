@@ -11,6 +11,7 @@ from typing import Any
 from urllib.error import HTTPError
 
 import pytest
+from graphql import parse
 
 from alerting.commands import ScheduledCommand
 from triage import github_graphql
@@ -87,6 +88,7 @@ class FakeGraphQL:
 
     def __call__(self, request: Any, timeout: float = 0) -> Any:
         payload = json.loads(request.data)
+        parse(payload["query"])  # Real syntax validation catches malformed generated batches.
         self.queries.append((payload["query"], payload["variables"]))
         result = self.handler(payload["query"], payload["variables"])
         if isinstance(result, BaseException):

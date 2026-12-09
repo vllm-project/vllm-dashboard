@@ -512,7 +512,7 @@ class GraphQLGitHubClient:
             fields = "\n".join(
                 f"n{n}: issueOrPullRequest(number: {n}) {{ __typename "
                 "... on Issue { state closedAt } "
-                "... on PullRequest { state closedAt } }}"
+                "... on PullRequest { state closedAt } }"
                 for n in chunk
             )
             data = self._query(

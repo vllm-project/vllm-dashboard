@@ -1,10 +1,11 @@
 # Robert Shaw. Beta tester; drafted 2026-11-18 from their vLLM history (67 PRs
 # authored, 126 reviewed since May). Edit freely; see README.md in this folder.
 github_login: robertgshaw2-redhat
-# slack_user_id: U07QM85EQR4   # found in vllm-dev Slack; Kevin to confirm before it's used
+slack_user_id: U07QM85EQR4
 min_score: 40
 capacity_per_week: 10
-notify_mode: "off"         # no Slack yet: items show on the dashboard (My list) only
+notify_mode: digest
+digest_hour: 9
 timezone: America/New_York
 
 notes: |

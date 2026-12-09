@@ -1,10 +1,11 @@
 # Michael Goin. Beta tester; drafted 2026-11-18 from their vLLM history (190 PRs
 # authored, 195 reviewed since May). Edit freely; see README.md in this folder.
 github_login: mgoin
-# slack_user_id: U07R5UL028Z   # found in vllm-dev Slack; Kevin to confirm before it's used
+slack_user_id: U07R5UL028Z
 min_score: 40
 capacity_per_week: 10
-notify_mode: "off"         # no Slack yet: items show on the dashboard (My list) only
+notify_mode: digest
+digest_hour: 9
 timezone: America/New_York
 
 notes: |

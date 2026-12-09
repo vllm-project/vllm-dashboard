@@ -31,7 +31,7 @@ from triage.github import GitHubClient, GitHubError, IngestClient
 from triage.groups import Member, group_reason, number_of, partner_map
 from triage.model import Item, Score
 from triage.maintainers import parse_maintainer_files_partial
-from triage.notify import WAITING_AFTER_DAYS, WAITING_MAX_ITEMS, maintainer_digest, page_dm, split_digest, team_digest
+from triage.notify import WAITING_AFTER_DAYS, WAITING_MAX_ITEMS, digest_assignment_ids, maintainer_digest, page_dm, split_digest, team_digest
 from triage.prepass import (
     COMMENTS_LIMIT,
     LOGIN,
@@ -430,6 +430,7 @@ class RouteHandler:
     repo: str = "vllm-project/vllm"
     score_limit: int = 3000
     route_limit: int = 200
+    allow_immediate: bool = True
 
     def __call__(self, command: ScheduledCommand) -> None:
         now = self.clock.now()
@@ -748,7 +749,7 @@ class RouteHandler:
             wants_now = band == "page" or maintainer.notify_mode == "immediate"
             sent_today = notified_today.get(maintainer.github_login, 0)
             under_daily_cap = sent_today < max_notifications_per_day(maintainer)
-            if wants_now and maintainer.notify_mode != "off" and maintainer.slack_user_id and under_daily_cap:
+            if self.allow_immediate and wants_now and maintainer.notify_mode != "off" and maintainer.slack_user_id and under_daily_cap:
                 lang = str(maintainer.rules.get("language") or "en")
                 entries = [self._entry(row, candidate.reasons, maintainer)]
                 if role == "primary":
@@ -883,10 +884,10 @@ class DigestHandler:
             local = maintainer_local_time(maintainer, now)
             if local.hour != digest_hour(maintainer):
                 continue
-            entries = self.store.unnotified_assignments(maintainer.github_login)
+            entries = self.store.unnotified_assignments(maintainer.github_login, require_current_relevance=True)
             waiting, waiting_total = self.store.waiting_assignments(
                 maintainer.github_login, assigned_before=now - timedelta(days=WAITING_AFTER_DAYS),
-                limit=WAITING_MAX_ITEMS,
+                limit=WAITING_MAX_ITEMS, require_current_relevance=True,
             )
             if not entries and not waiting:
                 continue
@@ -899,7 +900,7 @@ class DigestHandler:
                 lang=str(maintainer.rules.get("language") or "en"),
                 waiting=waiting, waiting_total=waiting_total,
             ))
-            self.store.commit_digest(parts[0], [e.assignment_id for e in entries], now=now,
+            self.store.commit_digest(parts[0], list({a for part in parts for a in digest_assignment_ids(part, entries)}), now=now,
                                      continuations=parts[1:])
         if now.astimezone(timezone.utc).hour != self.team_digest_hour_utc:
             return
