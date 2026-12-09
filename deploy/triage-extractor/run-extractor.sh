@@ -7,7 +7,9 @@ set -euo pipefail
 
 env_file=${TRIAGE_EXTRACTOR_ENV:-$HOME/.config/vllm-triage/extractor.env}
 repo_root=$(cd "$(dirname "$0")/../.." && pwd)
-lock=${XDG_RUNTIME_DIR:-/tmp}/vllm-triage-extractor.lock
+# Cron and an interactive SSH session can have different XDG_RUNTIME_DIR values.
+# Use the same lock for both so relevance runs never overlap.
+lock=/tmp/vllm-triage-extractor.lock
 log_dir=$HOME/.local/state/vllm-triage
 mkdir -p "$log_dir"
 
