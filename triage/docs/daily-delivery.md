@@ -57,3 +57,23 @@ ORDER BY created_at DESC;
 The manually sent November 23 pilot messages predate this scheduled flow. Their
 exact payloads and Slack links are archived separately under Kevin's
 `Documents/triage-digests/2026-11-23/` directory.
+
+## Deployed worker
+
+The `vllm-alerting-worker` stack is in `us-east-1`. The extractor runs separately
+on `kevin-devbox`; renewing its Claude login does not renew the operator's AWS
+session. Run AWS deployment commands from the authenticated operator machine.
+
+The December 9 rollout installed only the triage package, preserving the other
+alerting services. Its source is staged under
+`/opt/alerting/triage-releases/<commit>/`; `current-commit` in that directory's
+parent identifies the installed triage revision. The shared
+`/opt/alerting/source` checkout can therefore have a different revision. Verify
+the installed package from outside that checkout, so Python does not import the
+checkout instead of the deployed package.
+
+The Slack enable flag is stored in the worker's Secrets Manager JSON, so it
+survives rerunning the installer. Immediate delivery stays explicitly disabled
+with `TRIAGE_IMMEDIATE_ENABLED=0`. Read the S3 control and loaded worker settings
+to determine the current mode; a successful rollout does not mean that a daily
+message has already been delivered.
