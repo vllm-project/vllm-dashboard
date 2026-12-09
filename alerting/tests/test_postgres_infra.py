@@ -9,7 +9,12 @@ from types import TracebackType
 from typing import Any, Literal
 
 from alerting.commands import ScheduledCommand
-from alerting.infra import InfraScanHandler
+from alerting.infra import (
+    DCGM_LIVE_WINDOW,
+    HANG_UNBROKEN,
+    READING_MAX_AGE,
+    InfraScanHandler,
+)
 from alerting.memory import FixedClock, RecordingSlackPort
 from alerting.postgres import PostgresAlertStore
 from alerting.runtime import AlertingRuntime, ProcessStatus
@@ -121,7 +126,8 @@ class FakePostgresConnection:
             (
                 "SELECT DISTINCT ON (hostname, gpu_index) hostname, gpu_index, "
                 "recovery_action",
-                "SELECT DISTINCT ON (hostname) hostname, gpu_query_hung",
+                "WITH latest AS ( SELECT DISTINCT ON (hostname) hostname, "
+                "gpu_query_hung",
                 "SELECT hostname, bus_id, xid, at FROM gpu_xid_events",
                 "SELECT DISTINCT hostname, queue FROM buildkite_agent_snapshots",
                 "SELECT newest.hostname, queue FROM unnest",
@@ -198,6 +204,10 @@ class FakePostgresConnection:
             return Result(rowcount=0)
         if statement.startswith("UPDATE alerting_infra_alerts SET status = %s"):
             assert self.transaction_depth == 1
+            guard_locked = (
+                "(details->>'host_locked_alert_id') IS DISTINCT FROM alert_id::text"
+                in statement
+            )
             for alert in self.state["infra_alerts"]:
                 if (
                     alert["alert_type"] == params[4]
@@ -205,6 +215,10 @@ class FakePostgresConnection:
                     and alert["status"] == "open"
                     and alert["details"].get("stage") == params[6]
                 ):
+                    if guard_locked and str(alert["details"].get("host_locked_alert_id")) == str(
+                        alert["alert_id"]
+                    ):
+                        return Result(rowcount=0)
                     alert["status"] = params[0]
                     alert["resolved_at"] = params[1]
                     alert["details"] = {**alert["details"], **json.loads(params[2])}
@@ -393,6 +407,49 @@ def test_postgres_stage_change_merges_its_patch_and_keeps_dashboard_fields() -> 
     assert str(row[0]).endswith(":resolved")
 
 
+def test_postgres_unconfirmed_fallback_guards_against_concurrent_host_lock() -> None:
+    connection = FakePostgresConnection()
+    connection.state["thresholds"] = []
+    connection.state["infra_alerts"].append(
+        {
+            "alert_id": 9,
+            "alert_type": "quarantine",
+            "subject_key": "h200-ci-2",
+            "status": "open",
+            "opened_at": START - timedelta(minutes=15),
+            "details": {
+                "stage": "quarantining",
+                "cluster": "h200",
+                "pool": "h200_35gb",
+                "commanded_at": (START - timedelta(minutes=15)).isoformat(),
+                "actuator_state": "drained",
+            },
+            "resolved_at": None,
+        }
+    )
+    seen_updates: list[str] = []
+    real_execute = connection.execute
+
+    def racing_execute(sql: str, params: tuple[Any, ...] = ()) -> Result:
+        stmt = " ".join(sql.split())
+        if stmt.startswith("UPDATE alerting_infra_alerts SET status = %s"):
+            seen_updates.append(stmt)
+            # Simulate a concurrent "locked" POST right before the UPDATE runs.
+            connection.state["infra_alerts"][0]["details"]["host_locked_alert_id"] = 9
+        return real_execute(sql, params)
+
+    connection.execute = racing_execute  # type: ignore[method-assign]
+    runtime, clock = runtime_for(connection, FixtureHosts(set()))
+    scan(runtime, clock.now())
+
+    assert len(seen_updates) == 1
+    assert "(details->>'host_locked_alert_id') IS DISTINCT FROM alert_id::text" in seen_updates[0]
+    [alert] = connection.state["infra_alerts"]
+    assert alert["details"]["stage"] == "quarantining"
+    assert not alert["details"].get("host_marker_unconfirmed")
+    assert connection.state["outbox"] == {}
+
+
 def test_xid_query_reads_only_the_trigger_rule_xids() -> None:
     seen: list[tuple[Any, ...]] = []
 
@@ -442,14 +499,19 @@ def test_recent_gpu_hosts_reads_the_rollup_over_the_whole_window() -> None:
 
 def test_host_faults_read_the_fabric_health_columns() -> None:
     error = "GPU 0-7 fabric state In Progress"
+    seen: list[tuple[str, tuple[Any, ...]]] = []
 
     class HostConnection(FakePostgresConnection):
         def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Result:
+            seen.append((sql, params))
             return Result(
                 rows=[
-                    ("k8s-node-1", False, None, None, START, None, None, False, error),
-                    ("k8s-node-2", False, None, None, START, None, None, True, None),
-                    ("gpu-node-7", False, None, None, START, True, None, None, None),
+                    ("k8s-node-1", False, None, None, START, None, None, False,
+                     error, False, 7, START),
+                    ("k8s-node-2", False, None, None, START, None, None, True,
+                     None, True, 8, None),
+                    ("gpu-node-7", False, None, None, START, True, None, None,
+                     None, None, None, None),
                 ]
             )
 
@@ -462,3 +524,18 @@ def test_host_faults_read_the_fabric_health_columns() -> None:
         # Not read is None, never a pass.
         (None, None),
     ]
+    # Cordoned or NotReady, taking jobs, and a host without node conditions.
+    assert [r.serving for r in readings] == [False, True, None]
+    assert [r.live_gpus for r in readings] == [7, 8, None]
+    assert [r.last_answered_at for r in readings] == [START, None, None]
+    [(sql, params)] = seen
+    assert params == (DCGM_LIVE_WINDOW, HANG_UNBROKEN + READING_MAX_AGE)
+    assert "AND gpu_query_hung IS FALSE" in sql
+    assert "max(reported_at) AS last_answered_at" in sql
+    assert "count(DISTINCT power_draw_w) > 1" in sql
+    assert (
+        "CASE WHEN node_conditions IS NULL THEN NULL "
+        "ELSE COALESCE((node_conditions->>'ready')::boolean, false) "
+        "AND NOT COALESCE((node_conditions->>'unschedulable')::boolean, false) "
+        "END AS serving"
+    ) in " ".join(sql.split())

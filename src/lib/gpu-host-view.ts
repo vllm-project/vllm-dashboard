@@ -57,6 +57,41 @@ function maxNullable(current: number | null, value: number | null): number | nul
   return current == null ? value : Math.max(current, value);
 }
 
+/**
+ * Drops hosts the alert worker has retired (by hand after a rename, or after a
+ * week silent) that have not reported since. A host's newest report across
+ * its GPU rows and its host row decides, so a host that comes back with only
+ * a heartbeat (or only GPU rows) shows again.
+ *
+ * Args:
+ *   latest: Latest per-GPU rows.
+ *   hosts: Latest host rows.
+ *   retiredAt: Retirement time (ISO) keyed by lowercased hostname.
+ *
+ * Returns:
+ *   Both lists without the rows of hosts still retired.
+ */
+export function withoutRetiredHosts(
+  latest: GpuLatest[],
+  hosts: HostLatest[],
+  retiredAt: Map<string, string>,
+): { latest: GpuLatest[]; hosts: HostLatest[] } {
+  const newestMs = new Map<string, number>();
+  for (const row of [...latest, ...hosts]) {
+    const key = row.hostname.toLowerCase();
+    newestMs.set(key, Math.max(newestMs.get(key) ?? -Infinity, Date.parse(row.reported_at)));
+  }
+  const visible = (hostname: string): boolean => {
+    const key = hostname.toLowerCase();
+    const retired = retiredAt.get(key);
+    return retired === undefined || (newestMs.get(key) ?? -Infinity) > Date.parse(retired);
+  };
+  return {
+    latest: latest.filter((row) => visible(row.hostname)),
+    hosts: hosts.filter((row) => visible(row.hostname)),
+  };
+}
+
 /** Collapses per-GPU rows into one row per host, sorted by hostname. */
 export function buildHostRows(
   latest: GpuLatest[],

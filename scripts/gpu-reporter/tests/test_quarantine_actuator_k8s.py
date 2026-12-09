@@ -18,9 +18,11 @@ MARK = "vllm.ci/quarantine-cordoned"
 
 
 class FakeKube:
-    def __init__(self, nodes, pods=None, checks=None):
+    def __init__(self, nodes, pods=None, checks=None, ns_pods=None):
         self.nodes = nodes  # name -> {"unschedulable": bool, "taints": [...]}
         self.pods = pods or {}  # name -> [phase, ...] in namespace buildkite
+        self.ns_pods = ns_pods  # optional (namespace, node) -> [phase, ...]
+        self.pod_queries = []  # (namespace, node) pairs queried via get pods
         # Return-check pods: pod name -> {phase, age, logs, reason, message};
         # no logs means the pod never ran and kubectl logs fails.
         self.checks = checks or {}
@@ -32,7 +34,8 @@ class FakeKube:
     def node_json(self, n):
         s = self.nodes[n]
         return {"metadata": {"name": n, "resourceVersion": str(self.rv[n]),
-                             "annotations": dict(s.get("annotations", {}))},
+                             "annotations": dict(s.get("annotations", {})),
+                             "labels": dict(s.get("labels", {}))},
                 "spec": {"unschedulable": s["unschedulable"],
                          "taints": list(s["taints"])},
                 "status": {"capacity": {
@@ -88,13 +91,22 @@ class FakeKube:
         if args[:2] == ("get", "node"):
             return json.dumps(self.node_json(args[2]))
         if args[:2] == ("get", "pods"):
-            assert args[2:4] == ("-n", "buildkite")
+            assert args[2] == "-n"
+            assert args[4] == "--field-selector" and args[5].startswith("spec.nodeName=")
+            assert args[6:] == ("-o", "json")
+            ns = args[3]
             node = args[5].split("=", 1)[1]
+            self.pod_queries.append((ns, node))
+            if self.ns_pods is not None:
+                phases = self.ns_pods.get((ns, node), [])
+            else:
+                assert ns == "buildkite"
+                phases = self.pods.get(node, [])
             return json.dumps({"items": [
                 {"metadata": {"name": f"ci-{i}", "annotations": {
                     "buildkite.com/job-url": f"https://buildkite.com/j/{i}"}},
                  "status": {"phase": p}}
-                for i, p in enumerate(self.pods.get(node, []))]})
+                for i, p in enumerate(phases)]})
         verb = args[0]
         if verb in self.fail:
             raise RuntimeError(f"kubectl {verb} failed: injected")
@@ -211,9 +223,9 @@ def test_resolve_with_our_taint_returns_node(run):
                     checks=dict(PASSED))
     dash = FakeDashboard([want("n1", "resolving")])
     assert run(kube, dash) == 0
-    assert kube.writes == [DELETE_CHECK,
-                           ("taint", "nodes", "n1", f"{KEY}:NoSchedule-"),
-                           cordon_patch("n1", 2, on=False)]
+    assert kube.writes == [("taint", "nodes", "n1", f"{KEY}:NoSchedule-"),
+                           cordon_patch("n1", 2, on=False),
+                           DELETE_CHECK]
     assert kube.nodes["n1"] == node(other=["gpu=bad"])
     assert dash.posts[0][1]["state"] == "returned"
 
@@ -387,6 +399,47 @@ def test_cordon_by_a_person_mid_run_is_never_marked_ours(run):
     assert run(kube, resolve) == 0
     assert kube.nodes["n1"]["unschedulable"] is True  # the person's cordon
     assert "pre-existing cordon" in resolve.posts[0][1]["observed"]["note"]
+
+
+# A GPU-sharing (HAMi) node advertises every card 10 times and refuses a Pod
+# that skipped HAMi's scheduler, so its check goes through HAMi for whole cards.
+HAMI = {"gpu": "on", "nvidia.com/gpu.count": "8"}
+
+
+def hami_node(labels=HAMI, shares="80"):
+    return dict(node(True, True), labels=dict(labels),
+                capacity=shares, allocatable=shares)
+
+
+def test_return_check_on_a_hami_node_asks_hami_for_every_whole_card(run):
+    # Split 20 ways: the card count comes from the label, not the split.
+    kube = FakeKube({"n1": hami_node(shares="160")})
+    dash = FakeDashboard([want("n1", "resolving")])
+    assert run(kube, dash) == 0
+    assert dash.posts[0][1]["state"] == "verifying"
+    (pod,) = kube.created
+    assert pod["metadata"]["labels"] == {"app": "vllm-quarantine-verify",
+                                         "vllm.ci/gpu-sharing": "hami"}
+    assert "nodeName" not in pod["spec"]
+    assert pod["spec"]["nodeSelector"] == {"kubernetes.io/hostname": "n1"}
+    assert pod["spec"]["tolerations"] == [{"operator": "Exists"}]
+    assert pod["spec"]["containers"][0]["resources"] == {
+        "limits": {"nvidia.com/gpu": "8"}}
+
+
+@pytest.mark.parametrize("labels", [{"gpu": "on"},
+                                    {"gpu": "on", "nvidia.com/gpu.count": "0"},
+                                    {"gpu": "on", "nvidia.com/gpu.count": "x"}])
+def test_hami_node_without_a_valid_card_count_fails_its_check(run, labels):
+    # Split 5 ways: guessing from capacity would check only some cards.
+    kube = FakeKube({"n1": hami_node(labels, shares="40")})
+    dash = FakeDashboard([want("n1", "resolving")])
+    assert run(kube, dash) == 0
+    assert kube.created == []
+    assert dash.posts == [("n1", {"alertId": 7, "state": "verify_failed",
+                                  "observed": {"note": "a GPU-sharing node "
+                                               "without a valid "
+                                               "nvidia.com/gpu.count label"}})]
 
 
 def test_resolve_runs_the_return_check_before_returning(run):
@@ -661,3 +714,148 @@ def test_kubectl_passes_input_and_returns_stdout(run, monkeypatch):
     assert calls == [(["kubectl", "create", "-f", "-"], {
         "capture_output": True, "text": True, "input": "{}",
         "timeout": run.mod.KUBECTL_TIMEOUT})]
+
+
+def admitted(pod):
+    """Whether the namespace's ValidatingAdmissionPolicy admits the pod.
+
+    Evaluates the policy's own CEL from the RBAC manifest; needs cel-python
+    and PyYAML, so it is skipped where they are not installed.
+    """
+    celpy = pytest.importorskip("celpy")
+    yaml = pytest.importorskip("yaml")
+    from conftest import SCRIPTS_DIR
+    docs = yaml.safe_load_all(
+        (SCRIPTS_DIR / "quarantine-actuator-k8s-rbac.yaml").read_text())
+    (policy,) = [d for d in docs if d and d["kind"] == "ValidatingAdmissionPolicy"]
+    env = celpy.Environment()
+    return all(
+        bool(env.program(env.compile(v["expression"])).evaluate(
+            {"object": celpy.json_to_cel(pod)}))
+        for v in policy["spec"]["validations"])
+
+
+def test_the_admission_policy_admits_both_return_check_pods():
+    mod = load_module("quarantine_actuator_k8s", "quarantine-actuator-k8s.py")
+    kube = FakeKube({"dgxb200-x": node(True, True),
+                     "inf-4x8h100-x": hami_node()})
+    plain = mod.verify_pod(json.loads(kube("get", "node", "dgxb200-x")))
+    shared = mod.verify_pod(json.loads(kube("get", "node", "inf-4x8h100-x")))
+    assert admitted(plain)
+    assert admitted(shared)
+    # After HAMi's scheduler binds it, the pod carries both fields.
+    assert admitted({**shared, "spec": {**shared["spec"],
+                                        "nodeName": "inf-4x8h100-x"}})
+    # Still only GPU nodes, either way.
+    assert not admitted({**plain, "spec": {**plain["spec"], "nodeName": "cpu-1"}})
+    assert not admitted({**shared, "spec": {
+        **shared["spec"], "nodeSelector": {"kubernetes.io/hostname": "cpu-1"}}})
+    no_placement = dict(shared["spec"])
+    del no_placement["nodeSelector"]
+    assert not admitted({**shared, "spec": no_placement})
+
+
+def test_a_one_card_hami_node_is_checked_on_its_card(run):
+    kube = FakeKube({"n1": hami_node({"gpu": "on", "nvidia.com/gpu.count": "1"},
+                                     shares="10")})
+    assert run(kube, FakeDashboard([want("n1", "resolving")])) == 0
+    assert kube.created[0]["spec"]["containers"][0]["resources"] == {
+        "limits": {"nvidia.com/gpu": "1"}}
+
+
+def test_verify_script_fails_on_empty_nvidia_smi_output():
+    mod = load_module("actuator_verify_script", "quarantine-actuator-k8s.py")
+    assert "NR == 0 || bad" in mod.VERIFY_SCRIPT
+
+
+def test_ci_namespaces_default_and_env_parsing(monkeypatch):
+    monkeypatch.delenv("QUARANTINE_CI_NAMESPACES", raising=False)
+    mod = load_module("actuator_ns_default", "quarantine-actuator-k8s.py")
+    assert mod.CI_NAMESPACES == ("buildkite",)
+
+    monkeypatch.setenv("QUARANTINE_CI_NAMESPACES", " buildkite-jobs , buildkite , buildkite-jobs , ")
+    mod2 = load_module("actuator_ns_multi", "quarantine-actuator-k8s.py")
+    assert mod2.CI_NAMESPACES == ("buildkite-jobs", "buildkite")
+
+    monkeypatch.setenv("QUARANTINE_CI_NAMESPACES", " , ")
+    mod3 = load_module("actuator_ns_empty", "quarantine-actuator-k8s.py")
+    assert mod3.CI_NAMESPACES == ()
+
+
+def test_empty_ci_namespaces_fails_closed(monkeypatch, capsys):
+    monkeypatch.setenv("QUARANTINE_CI_NAMESPACES", "")
+    mod = load_module("actuator_ns_blank", "quarantine-actuator-k8s.py")
+    monkeypatch.setattr(mod, "REPORT_URL", "https://dash.example/api/gpu/report")
+    monkeypatch.setattr(mod, "CLUSTER", "h100")
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("must not call dashboard or kubectl")
+
+    monkeypatch.setattr(mod, "http_json", boom)
+    monkeypatch.setattr(mod, "kubectl", boom)
+    assert mod.main([]) == 1
+    assert capsys.readouterr().err.strip() == (
+        "QUARANTINE_CI_NAMESPACES must name at least one namespace"
+    )
+    with pytest.raises(RuntimeError, match="^QUARANTINE_CI_NAMESPACES names no namespace$"):
+        mod.ci_pods("n1")
+
+
+def test_custom_ci_namespaces_hold_drain_and_return_check(run, monkeypatch):
+    monkeypatch.setattr(run.mod, "CI_NAMESPACES", ("buildkite-jobs", "buildkite-extra"))
+    kube = FakeKube(
+        {"n1": node(True, True)},
+        ns_pods={("buildkite-jobs", "n1"): ["Succeeded"],
+                 ("buildkite-extra", "n1"): ["Running"]},
+    )
+    # Quarantining sees the Running pod in the second namespace -> "out", not "drained".
+    dash_out = FakeDashboard([want("n1", "quarantining")])
+    assert run(kube, dash_out) == 0
+    assert kube.pod_queries == [("buildkite-jobs", "n1"), ("buildkite-extra", "n1")]
+    assert [b["state"] for _, b in dash_out.posts] == ["out"]
+
+    # Resolving holds the verify pod while that pod is still running.
+    dash_res = FakeDashboard([want("n1", "resolving")])
+    assert run(kube, dash_res) == 0
+    assert kube.created == []
+    assert [b["state"] for _, b in dash_res.posts] == ["out"]
+    assert "waiting for 1 CI job(s)" in dash_res.posts[0][1]["observed"]["note"]
+
+    # Pending pod in first namespace also holds drain.
+    kube.ns_pods[("buildkite-jobs", "n1")] = ["Pending"]
+    kube.ns_pods[("buildkite-extra", "n1")] = ["Succeeded"]
+    dash_pend = FakeDashboard([want("n1", "quarantining")])
+    assert run(kube, dash_pend) == 0
+    assert [b["state"] for _, b in dash_pend.posts] == ["out"]
+
+    # Once all configured namespaces have no active pods, it marks drained and starts verify.
+    kube.ns_pods[("buildkite-jobs", "n1")] = ["Succeeded"]
+    dash_done = FakeDashboard([want("n1", "quarantining")])
+    assert run(kube, dash_done) == 0
+    assert [b["state"] for _, b in dash_done.posts] == ["drained"]
+
+    dash_verify = FakeDashboard([want("n1", "resolving")])
+    assert run(kube, dash_verify) == 0
+    assert len(kube.created) == 1
+    assert [b["state"] for _, b in dash_verify.posts] == ["verifying"]
+
+
+def test_kubectl_error_in_second_ci_namespace_fails_closed(run, monkeypatch):
+    monkeypatch.setattr(run.mod, "CI_NAMESPACES", ("buildkite-jobs", "buildkite-forbidden"))
+    kube = FakeKube(
+        {"n1": node(True, True)},
+        ns_pods={("buildkite-jobs", "n1"): []},
+    )
+
+    def forbidden_second(*args, input=None):
+        if args[:4] == ("get", "pods", "-n", "buildkite-forbidden"):
+            raise RuntimeError("kubectl get pods failed: Forbidden")
+        return kube(*args, input=input)
+
+    dash = FakeDashboard([want("n1", "quarantining")])
+    assert run(forbidden_second, dash) == 1
+    assert dash.posts == []
+
+    dash_res = FakeDashboard([want("n1", "resolving")])
+    assert run(forbidden_second, dash_res) == 1
+    assert kube.created == [] and dash_res.posts == []

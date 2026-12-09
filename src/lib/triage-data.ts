@@ -176,7 +176,16 @@ export interface GroupLinks {
  */
 export async function groupLinks(db: Db, keys: readonly string[]): Promise<Map<string, GroupLinks>> {
   const out = new Map<string, GroupLinks>();
-  if (keys.length === 0) return out;
+  const uniqueKeys = [...new Set(keys)];
+  if (uniqueKeys.length === 0) return out;
+  const repos = [...new Set(uniqueKeys.map((key) => key.slice(0, key.lastIndexOf("#"))).filter(Boolean))];
+  const numbers = [
+    ...new Set(
+      uniqueKeys
+        .map((key) => key.slice(key.lastIndexOf("#") + 1))
+        .filter((num) => /^[0-9]{1,9}$/.test(num)),
+    ),
+  ];
   const rows = await db<
     {
       pr_key: string;
@@ -193,13 +202,13 @@ export async function groupLinks(db: Db, keys: readonly string[]): Promise<Map<s
       owner: string | null;
     }[]
   >`
-    WITH links AS (
-      SELECT p.item_key AS pr_key, t.item_key AS issue_key
+    WITH pr_side AS (
+      SELECT p.item_key AS pr_key, t.item_key AS issue_key, 'issue' AS side, t.item_key AS item_key
       FROM triage_items p
       LEFT JOIN LATERAL (
         SELECT x.facets FROM triage_extractions x WHERE x.item_key = p.item_key
         ORDER BY x.created_at DESC, x.id DESC LIMIT 1
-      ) e ON true
+      ) e ON p.extraction_status = 'done'
       CROSS JOIN LATERAL (
         SELECT DISTINCT n.num FROM jsonb_array_elements_text(
           (CASE WHEN jsonb_typeof(p.prepass->'fixes_issues') = 'array'
@@ -209,12 +218,35 @@ export async function groupLinks(db: Db, keys: readonly string[]): Promise<Map<s
         WHERE n.num ~ '^[0-9]{1,9}$'
       ) f
       JOIN triage_items t ON t.item_key = p.repo || '#' || f.num AND t.kind = 'issue'
-      WHERE p.kind = 'pr'
+      WHERE p.kind = 'pr' AND p.item_key IN ${db(uniqueKeys)}
+    ),
+    issue_side AS (
+      SELECT p.item_key AS pr_key, t.item_key AS issue_key, 'pr' AS side, p.item_key AS item_key
+      FROM triage_items p
+      LEFT JOIN LATERAL (
+        SELECT x.facets FROM triage_extractions x WHERE x.item_key = p.item_key
+        ORDER BY x.created_at DESC, x.id DESC LIMIT 1
+      ) e ON p.extraction_status = 'done'
+      CROSS JOIN LATERAL (
+        SELECT DISTINCT n.num FROM jsonb_array_elements_text(
+          (CASE WHEN jsonb_typeof(p.prepass->'fixes_issues') = 'array'
+                THEN p.prepass->'fixes_issues' ELSE '[]'::jsonb END)
+          || (CASE WHEN jsonb_typeof(e.facets->'pr'->'fixes_issues') = 'array'
+                   THEN e.facets->'pr'->'fixes_issues' ELSE '[]'::jsonb END)) AS n(num)
+        WHERE n.num = ANY(${numbers}::text[])
+      ) f
+      JOIN triage_items t ON t.item_key = p.repo || '#' || f.num
+        AND t.kind = 'issue' AND t.item_key IN ${db(uniqueKeys)}
+      WHERE p.kind = 'pr' AND p.repo = ANY(${repos}::text[])
+        AND (
+          (jsonb_typeof(p.prepass->'fixes_issues') = 'array' AND jsonb_array_length(p.prepass->'fixes_issues') > 0)
+          OR p.extraction_status = 'done'
+        )
     ),
     touching AS (
-      SELECT pr_key, issue_key, 'issue' AS side, issue_key AS item_key FROM links WHERE pr_key IN ${db(keys as string[])}
+      SELECT pr_key, issue_key, side, item_key FROM pr_side
       UNION
-      SELECT pr_key, issue_key, 'pr' AS side, pr_key AS item_key FROM links WHERE issue_key IN ${db(keys as string[])}
+      SELECT pr_key, issue_key, side, item_key FROM issue_side
     )
     SELECT l.pr_key, l.issue_key, l.side, i.item_key, i.number, i.kind, i.title, i.state, i.html_url,
            s.score, s.band,
@@ -912,8 +944,8 @@ export async function getMyPlate(login: string): Promise<TriageMyPlate> {
     JOIN triage_items i ON i.item_key = a.item_key
     ${latestExtractionJoin(db)}
     WHERE lower(a.maintainer) = lower(${login})
-      AND (a.status IN ('open', 'acked') OR a.closed_at > now() - interval '14 days')
-    ORDER BY (a.status IN ('open', 'acked')) DESC, s.score DESC NULLS LAST, a.assigned_at DESC
+      AND ((a.status IN ('open', 'acked') AND i.state = 'open') OR a.closed_at > now() - interval '14 days')
+    ORDER BY (a.status IN ('open', 'acked') AND i.state = 'open') DESC, s.score DESC NULLS LAST, a.assigned_at DESC
     LIMIT 300
   `;
   const open: TriageMyPlate["open"] = [];
@@ -923,7 +955,7 @@ export async function getMyPlate(login: string): Promise<TriageMyPlate> {
       ...toQueueItem(row),
       assignment: toAssignment({ ...row, item_key: row.a_item_key }),
     };
-    (entry.assignment.status === "open" || entry.assignment.status === "acked"
+    (entry.state === "open" && (entry.assignment.status === "open" || entry.assignment.status === "acked")
       ? open
       : recentlyClosed
     ).push(entry);
@@ -1368,8 +1400,8 @@ export async function applyTriageAction(
   const db = getDb();
   return db.begin(async (transaction) => {
     const tx = transaction as unknown as Db;
-    const [item] = await tx<{ item_key: string; kind: "issue" | "pr" }[]>`
-      SELECT item_key, kind FROM triage_items WHERE item_key = ${request.itemKey} FOR UPDATE
+    const [item] = await tx<{ item_key: string; repo: string; number: number; kind: "issue" | "pr" }[]>`
+      SELECT item_key, repo, number, kind FROM triage_items WHERE item_key = ${request.itemKey} FOR UPDATE
     `;
     if (!item) return { ok: false as const, status: 404 as const, error: "No such triage item." };
     const maintainers = await tx<{ github_login: string }[]>`
@@ -1388,16 +1420,40 @@ export async function applyTriageAction(
         ? assignments.find((a) => a.id === result.plan.update?.id)?.maintainer
         : actor;
     if (item.kind === "issue" && holder && GROUP_ACTIONS.includes(request.action)) {
-      const members = (await groupLinks(tx, [request.itemKey])).get(request.itemKey)?.fixedBy ?? [];
-      for (const member of members) {
-        await tx`SELECT item_key FROM triage_items WHERE item_key = ${member.itemKey} FOR UPDATE`;
-        const memberAssignments = await lockAssignments(tx, member.itemKey);
-        const follow = memberRequest(request, holder, member.itemKey, memberAssignments);
+      // Only inspect fix PRs that `holder` actively owns, avoiding a full-table
+      // PR scan while holding row locks in a write transaction.
+      const issueNum = String(item.number);
+      const memberRows = await tx<{ item_key: string }[]>`
+        SELECT DISTINCT p.item_key
+        FROM triage_assignments a
+        JOIN triage_items p ON p.item_key = a.item_key
+        LEFT JOIN LATERAL (
+          SELECT x.facets FROM triage_extractions x WHERE x.item_key = p.item_key
+          ORDER BY x.created_at DESC, x.id DESC LIMIT 1
+        ) e ON p.extraction_status = 'done'
+        CROSS JOIN LATERAL (
+          SELECT n.num FROM jsonb_array_elements_text(
+            (CASE WHEN jsonb_typeof(p.prepass->'fixes_issues') = 'array'
+                  THEN p.prepass->'fixes_issues' ELSE '[]'::jsonb END)
+            || (CASE WHEN jsonb_typeof(e.facets->'pr'->'fixes_issues') = 'array'
+                     THEN e.facets->'pr'->'fixes_issues' ELSE '[]'::jsonb END)) AS n(num)
+          WHERE n.num = ${issueNum}
+        ) f
+        WHERE lower(a.maintainer) = lower(${holder})
+          AND a.status IN ('open', 'acked')
+          AND p.kind = 'pr'
+          AND p.repo = ${item.repo}
+        ORDER BY p.item_key
+      `;
+      for (const member of memberRows) {
+        await tx`SELECT item_key FROM triage_items WHERE item_key = ${member.item_key} FOR UPDATE`;
+        const memberAssignments = await lockAssignments(tx, member.item_key);
+        const follow = memberRequest(request, holder, member.item_key, memberAssignments);
         if (!follow) continue;
         const planned = planTriageAction(follow, actor, memberAssignments, active);
         if (!planned.ok) continue;
         await applyPlan(tx, actor, follow, planned.plan, source, request.itemKey);
-        alsoApplied.push(member.itemKey);
+        alsoApplied.push(member.item_key);
       }
     }
     return { ok: true as const, assignmentId, actionId, alsoApplied };

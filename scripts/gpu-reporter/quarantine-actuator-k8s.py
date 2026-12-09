@@ -12,9 +12,10 @@ this cluster from the dashboard and reconciles each node:
       cordon and its ownership annotation vllm.ci/quarantine-cordoned=true
       go in one patch guarded by the node's resourceVersion.
       Neither evicts running pods. Posts "out" once both are present and
-      "drained" once no pod in namespace buildkite on the node is Running or
-      Pending. A quarantined node that lost the cordon or our taint (by hand)
-      gets both back and the post carries reapplied: true.
+      "drained" once no pod in QUARANTINE_CI_NAMESPACES (default buildkite)
+      on the node is Running or Pending. A quarantined node that lost the
+      cordon or our taint (by hand) gets both back and the post carries
+      reapplied: true.
   resolving
       First the return check, on a node we took out. While CI pods are
       still on the node it posts "out" with a note naming their jobs. Then
@@ -46,6 +47,8 @@ Environment variables:
                          used, to reach /api/alerts/quarantine/... (required)
   GPU_REPORT_SECRET    - Bearer token for auth, shared with the reporter
   QUARANTINE_CLUSTER   - This cluster's name in the desired set (required)
+  QUARANTINE_CI_NAMESPACES - Comma-separated namespaces holding CI job pods
+                         (default buildkite)
   QUARANTINE_VERIFY_LEVEL - dcgmi diag run level for the return check
                          (default 2; 0 skips the check)
   QUARANTINE_VERIFY_IMAGE - DCGM image for the return check; match the
@@ -69,9 +72,25 @@ REPORT_URL = os.environ.get("GPU_REPORT_URL", "")
 REPORT_SECRET = os.environ.get("GPU_REPORT_SECRET", "")
 CLUSTER = os.environ.get("QUARANTINE_CLUSTER", "")
 
+def parse_ci_namespaces(raw):
+    """Parse comma-separated CI job namespaces; None uses the default.
+
+    Args:
+        raw: Value of QUARANTINE_CI_NAMESPACES, or None when unset.
+
+    Returns:
+        Deduplicated tuple of namespace names in configured order.
+    """
+    if raw is None:
+        return ("buildkite",)
+    return tuple(dict.fromkeys(
+        part.strip() for part in raw.split(",") if part.strip()
+    ))
+
+
 TAINT_KEY = "vllm.ci/quarantine"
 CORDON_MARK = "vllm.ci/quarantine-cordoned"  # annotation: the cordon is ours
-CI_NAMESPACE = "buildkite"
+CI_NAMESPACES = parse_ci_namespaces(os.environ.get("QUARANTINE_CI_NAMESPACES"))
 OUT_STAGES = ("quarantining", "quarantined", "resolve_requested")
 KUBECTL_TIMEOUT = 20
 # Nodes reconcile in parallel so slow calls on some (a hung pod list, a
@@ -96,7 +115,7 @@ set -o pipefail
 nvidia-smi --query-gpu=index,gpu_recovery_action,remapped_rows.failure \
     --format=csv,noheader \
   | awk -F', *' '{ print } ($2 != "None" && $2 !~ /^\[/) || $3 == "Yes" { bad = 1 }
-                 END { exit bad }' \
+                 END { exit (NR == 0 || bad) ? 1 : 0 }' \
   || { echo "a GPU needs recovery or is out of spare memory rows"; exit 1; }
 nv-hostengine && sleep 3 || exit 1
 dcgmi diag -r "$1" | tee /tmp/diag && ! grep -qi fail /tmp/diag
@@ -146,13 +165,19 @@ def our_taint(node):
 
 
 def ci_pods(name):
-    """CI pods still Running or Pending on the node."""
-    pods = json.loads(kubectl(
-        "get", "pods", "-n", CI_NAMESPACE,
-        "--field-selector", f"spec.nodeName={name}", "-o", "json",
-    ))["items"]
-    return [p for p in pods
-            if p["status"].get("phase") in ("Running", "Pending")]
+    """CI pods still Running or Pending on the node across CI_NAMESPACES."""
+    if not CI_NAMESPACES:
+        raise RuntimeError("QUARANTINE_CI_NAMESPACES names no namespace")
+    active = []
+    for namespace in CI_NAMESPACES:
+        pods = json.loads(kubectl(
+            "get", "pods", "-n", namespace,
+            "--field-selector", f"spec.nodeName={name}", "-o", "json",
+        ))["items"]
+        for pod in pods:
+            if pod["status"].get("phase") in ("Running", "Pending"):
+                active.append(pod)
+    return active
 
 
 def ci_wait_note(pods):
@@ -173,6 +198,19 @@ def verify_pod_name(node_name):
 RESOLVE_MARK = "vllm-quarantine/resolve-requested-at"
 
 
+def hami_cards(node):
+    """A GPU-sharing (HAMi) node's physical card count; '' when it has no
+    valid count, None on any other node."""
+    labels = node["metadata"].get("labels") or {}
+    # HAMi's device plugin runs only on gpu=on nodes (its nvidiaNodeSelector).
+    if labels.get("gpu") != "on":
+        return None
+    # GPU feature discovery counts physical cards. Capacity is cards times
+    # HAMi's split, which is configurable, so it can't give the count.
+    count = labels.get("nvidia.com/gpu.count", "")
+    return count if count.isdigit() and int(count) > 0 else ""
+
+
 def verify_pod(node, resolve_requested_at=None):
     """The return-check pod: pinned to the node, holding all its GPUs."""
     name = node["metadata"]["name"]
@@ -181,13 +219,22 @@ def verify_pod(node, resolve_requested_at=None):
                 "labels": {"app": "vllm-quarantine-verify"}}
     if resolve_requested_at:
         metadata["annotations"] = {RESOLVE_MARK: resolve_requested_at}
+    # nodeName skips the scheduler, so our cordon and taint don't keep it
+    # off; the toleration covers the kubelet's own checks.
+    placement = {"nodeName": name}
+    # HAMi advertises each card several times and refuses a Pod its scheduler
+    # did not place, so the check goes through HAMi: its opt-in label, the
+    # node by selector, and every physical card whole (no gpumem).
+    cards = hami_cards(node)
+    if cards is not None:
+        metadata["labels"]["vllm.ci/gpu-sharing"] = "hami"
+        placement = {"nodeSelector": {"kubernetes.io/hostname": name}}
+        gpus = cards
     return {
         "apiVersion": "v1", "kind": "Pod",
         "metadata": metadata,
         "spec": {
-            # nodeName skips the scheduler, so our cordon and taint don't
-            # keep it off; the toleration covers the kubelet's own checks.
-            "nodeName": name, "restartPolicy": "Never",
+            **placement, "restartPolicy": "Never",
             "automountServiceAccountToken": False,
             "runtimeClassName": "nvidia",
             "tolerations": [{"operator": "Exists"}],
@@ -325,8 +372,10 @@ class Actuator:
             if "NotFound" not in str(e):
                 raise
             # nodeName skips the scheduler, so the kubelet fails the pod at
-            # once if a GPU is still held or unhealthy: wait out the CI pods,
-            # and treat a GPU the device plugin dropped as a failed check.
+            # once if a GPU is still held or unhealthy (on a HAMi node the
+            # pod waits Pending instead, until VERIFY_TIMEOUT): wait out the
+            # CI pods, and treat a GPU the device plugin dropped as a failed
+            # check.
             # The wait is posted as 'out' every run, naming the jobs, so the
             # dashboard can say which one holds the node.
             pods = ci_pods(name)
@@ -340,9 +389,12 @@ class Actuator:
             status = node["status"]
             usable = status.get("allocatable", {}).get(GPU_RESOURCE, "0")
             total = status.get("capacity", {}).get(GPU_RESOURCE, "0")
-            if total == "0" or usable != total:
+            if total == "0" or usable != total or hami_cards(node) == "":
                 note = ("the node advertises no GPUs" if total == "0"
-                        else f"only {usable} of {total} GPUs are usable")
+                        else f"only {usable} of {total} GPUs are usable"
+                        if usable != total
+                        else "a GPU-sharing node without a valid "
+                             "nvidia.com/gpu.count label")
                 print(f"  {name}: return check failed: {note}")
                 self.post(name, want["alertId"], "verify_failed", {"note": note})
                 return False
@@ -366,9 +418,10 @@ class Actuator:
         age = datetime.datetime.now(datetime.timezone.utc) - created
         # A pass counts only within the timeout: past it, this attempt has
         # already failed, even if reporting that failure didn't get through.
+        # Leave pod deletion to bring_back() after untaint/uncordon succeed so
+        # a 409 Conflict on uncordon never forces a full re-diag without taint.
         if phase == "Succeeded" and age < VERIFY_TIMEOUT:
-            self.write("delete", "pod", pod_name, "-n", VERIFY_NS)
-            return True
+            return pod_name
         if phase != "Failed" and age < VERIFY_TIMEOUT:
             self.post(name, want["alertId"], "verifying", {"phase": phase})
             return False
@@ -398,18 +451,23 @@ class Actuator:
         name = node["metadata"]["name"]
         ours = (our_taint(node) is not None
                 or CORDON_MARK in (node["metadata"].get("annotations") or {}))
-        if ours and VERIFY_LEVEL != "0" and not self.verified(node, want):
-            return
-        cordoned = bool(node["spec"].get("unschedulable"))
+        passed_pod = None
+        if ours and VERIFY_LEVEL != "0":
+            passed_pod = self.verified(node, want)
+            if not passed_pod:
+                return
         if our_taint(node) is not None:
             self.write("taint", "nodes", name, f"{TAINT_KEY}:NoSchedule-")
             # The taint write bumped resourceVersion; reread before the
             # guarded patch.
             if not self.dry_run:
                 node = json.loads(kubectl("get", "node", name, "-o", "json"))
+        cordoned = bool(node["spec"].get("unschedulable"))
         if CORDON_MARK in (node["metadata"].get("annotations") or {}):
             self.set_cordon(node, on=False)
             cordoned = False
+        if isinstance(passed_pod, str):
+            self.write("delete", "pod", passed_pod, "-n", VERIFY_NS)
         observed = {"cordoned": cordoned, "tainted": False}
         if cordoned:
             observed["note"] = ("pre-existing cordon (not ours) left in "
@@ -424,6 +482,14 @@ class Actuator:
             print(f"  would quarantine {host}")
             return
         if node is None:
+            if stage == "resolving":
+                print(f"  NOTE: {host} is no longer a node in this cluster; closing")
+                self.post(host, want["alertId"], "returned", {
+                    "cordoned": False,
+                    "tainted": False,
+                    "note": "node no longer exists in cluster; closed",
+                })
+                return
             print(f"ERROR: {host} is not a node in this cluster",
                   file=sys.stderr)
             self.ok = False
@@ -461,6 +527,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not REPORT_URL or not CLUSTER:
         print("GPU_REPORT_URL and QUARANTINE_CLUSTER must be set",
+              file=sys.stderr)
+        return 1
+    if not CI_NAMESPACES:
+        print("QUARANTINE_CI_NAMESPACES must name at least one namespace",
               file=sys.stderr)
         return 1
     try:

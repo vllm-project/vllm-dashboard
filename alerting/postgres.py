@@ -34,6 +34,9 @@ from alerting.full_ci import (
     ordered_unique_runs,
 )
 from alerting.infra import (
+    DCGM_LIVE_WINDOW,
+    HANG_UNBROKEN,
+    READING_MAX_AGE,
     DiskMountObservation,
     GpuCountObservation,
     GpuDeadMemoryObservation,
@@ -1415,15 +1418,51 @@ class PostgresAlertStore:
         with self._connection_factory() as connection:
             rows = connection.execute(
                 """
-                SELECT DISTINCT ON (hostname)
-                       hostname, gpu_query_hung, network_probes,
-                       root_owned_slots, reported_at, docker_ok, docker_error,
-                       fabric_ok, fabric_error
-                FROM host_snapshots
-                -- Bounded for the same reason as gpu_faults.
-                WHERE reported_at >= now() - interval '10 minutes'
-                ORDER BY hostname, reported_at DESC
-                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (hostname)
+                           hostname, gpu_query_hung, network_probes,
+                           root_owned_slots, reported_at, docker_ok,
+                           docker_error, fabric_ok, fabric_error,
+                           -- Only the k8s reporter sends node_conditions.
+                           -- Ready=Unknown arrives as ready=null and is not serving.
+                           CASE
+                             WHEN node_conditions IS NULL THEN NULL
+                             ELSE COALESCE((node_conditions->>'ready')::boolean, false)
+                               AND NOT COALESCE((node_conditions->>'unschedulable')::boolean, false)
+                           END AS serving
+                    FROM host_snapshots
+                    -- Bounded for the same reason as gpu_faults.
+                    WHERE reported_at >= now() - interval '10 minutes'
+                    ORDER BY hostname, reported_at DESC
+                ),
+                -- GPUs whose power reading changed within DCGM_LIVE_WINDOW.
+                live AS (
+                    SELECT hostname, count(*) AS live_gpus
+                    FROM (
+                        SELECT hostname, gpu_index
+                        FROM gpu_snapshots
+                        WHERE reported_at >= now() - %s
+                        GROUP BY hostname, gpu_index
+                        HAVING count(DISTINCT power_draw_w) > 1
+                    ) changing
+                    GROUP BY hostname
+                ),
+                -- The newest answered GPU query within HANG_UNBROKEN of a
+                -- fresh reading.
+                answered AS (
+                    SELECT hostname, max(reported_at) AS last_answered_at
+                    FROM host_snapshots
+                    WHERE reported_at >= now() - %s
+                      AND gpu_query_hung IS FALSE
+                    GROUP BY hostname
+                )
+                SELECT latest.*, live.live_gpus, answered.last_answered_at
+                FROM latest
+                LEFT JOIN live USING (hostname)
+                LEFT JOIN answered USING (hostname)
+                ORDER BY latest.hostname
+                """,
+                (DCGM_LIVE_WINDOW, HANG_UNBROKEN + READING_MAX_AGE),
             ).fetchall()
         return [
             HostFaultObservation(
@@ -1438,6 +1477,9 @@ class PostgresAlertStore:
                 docker_error=str(row[6]) if row[6] is not None else None,
                 fabric_ok=bool(row[7]) if row[7] is not None else None,
                 fabric_error=str(row[8]) if row[8] is not None else None,
+                serving=bool(row[9]) if row[9] is not None else None,
+                live_gpus=int(row[10]) if row[10] is not None else None,
+                last_answered_at=row[11],
             )
             for row in rows
         ]
@@ -1760,13 +1802,19 @@ class PostgresAlertStore:
                 changed: list[QuarantineStageChange] = []
                 for change in plan.stage_changes:
                     episode = change.episode
+                    guard = (
+                        " AND (details->>'host_locked_alert_id')"
+                        " IS DISTINCT FROM alert_id::text"
+                        if change.patch.get("host_marker_unconfirmed")
+                        else ""
+                    )
                     updated = connection.execute(
-                        """
+                        f"""
                         UPDATE alerting_infra_alerts
                         SET status = %s, resolved_at = %s,
                             details = details || %s::jsonb, updated_at = %s
                         WHERE alert_type = %s AND subject_key = %s
-                          AND status = 'open' AND details->>'stage' = %s
+                          AND status = 'open' AND details->>'stage' = %s{guard}
                         """,
                         (
                             episode.status,
@@ -2916,9 +2964,9 @@ def build_full_ci_analysis_runtime(
     kimi_api_key: str,
     slack: SlackPort,
     clock: Clock,
+    kimi_base_url: str,
+    kimi_model: str,
     runner: AnalyzerRunner | None = None,
-    kimi_base_url: str = "https://api2.inferact.dev/v1",
-    kimi_model: str = "moonshotai/Kimi-K3",
     kimi_timeout_seconds: int = 3600,
     kimi_max_turns: int = 200,
     kimi_reasoning_effort: str = "low",

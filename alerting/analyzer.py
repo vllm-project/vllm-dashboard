@@ -6,7 +6,7 @@ materializes the working files the instructions
 expect (`.logs/nightly_summary.json`, `.logs/nightly_full.json`,
 `.logs/failed_tests_cache.json`, and the agent-memory directory) from Postgres,
 Buildkite, and the latest referenced S3 checkpoint. After analysis it validates
-the skill's outputs, uploads a new immutable checkpoint, and transactionally
+the skill's outputs, computes the next failure baseline itself, uploads a new immutable checkpoint, and transactionally
 persists classifications, attribution, the rendered report, the checkpoint
 reference, and the Slack notification intent.
 
@@ -717,24 +717,12 @@ def _read_outputs(
             attributions=parse_report_attributions(report_text),
         )
 
-    raw_cache = _read_json_file(workdir / CACHE_FILE, "failure cache")
-    if not isinstance(raw_cache, dict):
-        raise AnalyzerError("failure cache is not an object")
-    raw_tests = raw_cache.get("failed_tests")
-    if not isinstance(raw_tests, list):
-        raise AnalyzerError("failure cache has no failed_tests list")
-    failed_tests = tuple(sorted({str(name) for name in raw_tests}))
-    if set(failed_tests) != expected_failures:
-        raise AnalyzerError(
-            "failure cache does not match the durable failure baseline: "
-            f"cache={sorted(failed_tests)} expected={sorted(expected_failures)}"
-        )
-    if raw_cache.get("build_number") != build_number:
-        raise AnalyzerError("failure cache names the wrong build")
+    # The next baseline comes from the build, never from the model's copy of
+    # it: a copy that added or dropped one name used to reject the whole run.
     cache = FailureCache(
         build_number=build_number,
         commit=commit_sha,
-        failed_tests=failed_tests,
+        failed_tests=tuple(sorted(expected_failures)),
     )
 
     raw_suspicious = _read_json_file(workdir / SUSPICIOUS_PRS_FILE, "suspicious PRs")

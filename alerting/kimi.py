@@ -1,4 +1,4 @@
-"""Full CI analyzer runner backed by the Kimi K3 chat-completions API.
+"""Full CI analyzer runner backed by the Kimi chat-completions API.
 
 `KimiCodeRunner` replaces the Claude Code CLI invocation: it runs bundled
 analyzer instructions (by default `assets/vllm-ci-failure-analyzer.md`,
@@ -36,7 +36,7 @@ KIMI_ANALYZER_PROMPT = (
     "all phases (A through D) from the instructions. Read "
     ".logs/nightly_full.json only for Buildkite job ID lookups. Write "
     ".logs/ci_report.txt and keep it at or below 2800 characters, and update "
-    ".logs/failed_tests_cache.json and .logs/suspicious_prs.json. "
+    ".logs/suspicious_prs.json. "
     "Credentials are added to Buildkite and GitHub API requests for you; "
     "never ask for or include them. REVERT_THRESHOLD is "
     "available in the environment (default 1)."
@@ -236,6 +236,7 @@ class UrllibTransport:
 
     def __init__(self, *, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS) -> None:
         self._timeout_seconds = timeout_seconds
+        self._opener = urllib.request.build_opener(_NoRedirects())
 
     def __call__(
         self,
@@ -245,6 +246,8 @@ class UrllibTransport:
         *,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
+        if not url.startswith("https://"):
+            raise AnalyzerError("kimi API endpoint must use HTTPS")
         timeout = self._timeout_seconds
         if timeout_seconds is not None:
             timeout = min(timeout, timeout_seconds)
@@ -255,7 +258,7 @@ class UrllibTransport:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:
+            with self._opener.open(request, timeout=timeout) as resp:
                 result: Any = json.load(resp)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")

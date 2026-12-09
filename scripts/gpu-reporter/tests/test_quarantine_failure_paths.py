@@ -83,14 +83,12 @@ def test_a_run_that_dies_before_lifting_the_cordon_finishes_on_later_runs(kube_r
     assert not any(t["key"] == k8s.KEY for t in kube.nodes["n1"]["taints"])
     assert dash.posts == []
     kube.fail = set()
-    # The check pod was spent, so the next run checks again before returning.
+    # The passed check pod is kept until uncordon succeeds, so the next run
+    # lifts the cordon and returns without repeating the full diag untainted.
     assert kube_run(kube, dash) == 0
-    assert [b["state"] for _, b in dash.posts] == ["verifying"]
-    assert kube.nodes["n1"]["unschedulable"] is True
-    kube.checks[k8s.CHECK] = {"phase": "Succeeded"}
-    assert kube_run(kube, dash) == 0
-    assert dash.posts[-1][1]["state"] == "returned"
+    assert [b["state"] for _, b in dash.posts] == ["returned"]
     assert kube.nodes["n1"] == k8s.node()
+    assert kube.checks == {}
 
 
 def test_a_lost_returned_post_is_sent_again_without_touching_the_node(kube_run):
@@ -121,7 +119,7 @@ def test_an_actuator_restarted_mid_check_neither_repeats_nor_skips_it(kube_run):
     assert len(kube.created) == 1
 
 
-@pytest.mark.parametrize("stage", ["quarantined", "resolve_requested", "resolving"])
+@pytest.mark.parametrize("stage", ["quarantined", "resolve_requested"])
 def test_a_node_that_leaves_the_cluster_is_never_reported_back(kube_run, stage):
     kube = k8s.FakeKube({"n2": k8s.node()})
     dash = k8s.FakeDashboard([k8s.want("gone", stage), k8s.want("n2", "quarantining")])
@@ -129,6 +127,18 @@ def test_a_node_that_leaves_the_cluster_is_never_reported_back(kube_run, stage):
     # The other node is still handled, and the missing one says nothing.
     assert [h for h, _ in dash.posts] == ["n2"]
     assert all("gone" not in w for w in kube.writes)
+
+
+def test_resolving_a_node_that_left_the_cluster_closes_it_cleanly(kube_run):
+    kube = k8s.FakeKube({"n2": k8s.node()})
+    dash = k8s.FakeDashboard([k8s.want("gone", "resolving"), k8s.want("n2", "quarantining")])
+    assert kube_run(kube, dash) == 0
+    assert sorted((h, b["state"]) for h, b in dash.posts) == [
+        ("gone", "returned"),
+        ("n2", "drained"),
+    ]
+    gone_post = next(b for h, b in dash.posts if h == "gone")
+    assert "no longer exists" in gone_post["observed"]["note"]
 
 
 def test_a_stage_it_does_not_know_fails_the_run_and_touches_nothing(kube_run):
@@ -403,9 +413,10 @@ def test_a_pause_that_fails_partway_posts_nothing_and_finishes_next_run(pause_ru
     bk = h200.FakeBuildkite([h200.agent(1), h200.agent(2), h200.agent(3)])
     dash = h200.FakeDashboard([h200.want(HOST, "quarantining")])
     assert pause_run(failing_on(bk, "pause", f"{HOST}-2"), dash) == 1
-    # Not counted out: the dashboard never hears of a partly paused host.
+    # Not counted out: the dashboard never hears of a partly paused host,
+    # while remaining agents on the host are still paused.
     assert dash.posts == []
-    assert [a["paused"] for a in bk.agents.values()] == [True, False, False]
+    assert [a["paused"] for a in bk.agents.values()] == [True, False, True]
     assert pause_run(bk, dash) == 0
     assert all(a["paused"] for a in bk.agents.values())
     assert [b["state"] for _, b in dash.posts] == ["drained"]

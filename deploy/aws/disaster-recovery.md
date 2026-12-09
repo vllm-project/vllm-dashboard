@@ -4,6 +4,11 @@ The alerting worker is disposable. All durable state lives in Postgres (runs,
 comparisons, analyses, scan cursors, outbox, execution records) and the S3
 checkpoint bucket (analyzer memory, delivery modes), both outside the instance.
 
+Before deploying or rebuilding the worker, its secret must contain the dedicated
+Full CI settings `KIMI_FULL_CI_API_KEY`, `KIMI_FULL_CI_BASE_URL`, and
+`KIMI_FULL_CI_MODEL`. Add these before merging or deploying code that requires
+them; keep the shared `KIMI_API_KEY` for Main CI and rollback.
+
 ## In-place code updates (SSM)
 
 The worker role includes `AmazonSSMManagedInstanceCore`, so the instance is

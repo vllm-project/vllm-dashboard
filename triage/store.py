@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
 from typing import Any
@@ -153,7 +153,7 @@ class DigestEntry:
     matched: list[str]
     # Claude's one-line "why you" in the maintainer's language ("" for English).
     why_local: str = ""
-    # Set on "still waiting" reminders (waiting_assignments) only.
+    # Assignment time, distinct from the item age shown in digests.
     assigned_at: datetime | None = None
     kind: str = ""
     # For a PR: the issue keys it fixes (triage/groups.py), so a digest can
@@ -161,6 +161,15 @@ class DigestEntry:
     fixes: tuple[str, ...] = ()
     # PRs: the head commit's CI summary (triage_pr_ci row), if known.
     ci: dict[str, Any] | None = None
+    created_at: datetime | None = None
+    state: str = "open"
+    draft: bool = False
+    assignment_status: str = "open"
+    prepass: dict[str, Any] = dataclass_field(default_factory=dict)
+    severity: dict[str, Any] = dataclass_field(default_factory=dict)
+    item_type: str = ""
+    # Context only: these PRs need not be assigned to the digest recipient.
+    related_fixes: tuple[DigestEntry, ...] = ()
 
 
 class PostgresTriageStore(PostgresAlertStore):
@@ -932,6 +941,80 @@ class PostgresTriageStore(PostgresAlertStore):
                 (json.dumps(fields), item_key),
             )
 
+    def stale_open_items(
+        self, repo: str, *, checked_before: datetime, limit: int
+    ) -> list[tuple[str, int]]:
+        """Open in-scope items (assigned first, then P0-P2) whose GitHub state
+        hasn't been verified since `checked_before`. Catches issues/PRs whose
+        close or merge event fell outside the incremental cursor or webhook."""
+        with self._connection_factory() as c:
+            rows = c.execute(
+                """
+                SELECT i.item_key, i.number
+                FROM triage_items i
+                LEFT JOIN triage_scores s ON s.item_key = i.item_key
+                WHERE i.repo = %s AND i.in_scope AND i.state = 'open'
+                  AND (
+                    EXISTS (SELECT 1 FROM triage_assignments a
+                            WHERE a.item_key = i.item_key AND a.status IN ('open', 'acked'))
+                    OR s.band IN ('page', 'route', 'watch')
+                  )
+                  AND COALESCE(
+                    NULLIF(i.prepass->>'state_checked_at', '')::timestamptz,
+                    i.gh_updated_at
+                  ) < %s
+                ORDER BY
+                  EXISTS (SELECT 1 FROM triage_assignments a
+                          WHERE a.item_key = i.item_key AND a.status IN ('open', 'acked')) DESC,
+                  COALESCE(
+                    NULLIF(i.prepass->>'state_checked_at', '')::timestamptz,
+                    i.gh_updated_at
+                  ) ASC,
+                  i.item_key ASC
+                LIMIT %s
+                """,
+                (repo, checked_before, limit),
+            ).fetchall()
+        return [(r[0], int(r[1])) for r in rows]
+
+    def mark_item_states(
+        self,
+        updates: list[tuple[str, str, datetime | None]],
+        *,
+        touched: list[str],
+        now: datetime,
+    ) -> int:
+        """Persist newly closed/merged states and stamp `state_checked_at` on
+        items confirmed still open so the sweep rotates through the queue."""
+        if not updates and not touched:
+            return 0
+        stamp = json.dumps({"state_checked_at": now.isoformat()})
+        closed = 0
+        with self._connection_factory() as c:
+            with c.transaction():
+                for item_key, state, closed_at in updates:
+                    if state not in ("closed", "merged"):
+                        continue
+                    closed += int(
+                        c.execute(
+                            """UPDATE triage_items
+                               SET state = %s,
+                                   gh_closed_at = COALESCE(%s, gh_closed_at, %s),
+                                   prepass = prepass || %s::jsonb
+                               WHERE item_key = %s AND state = 'open'""",
+                            (state, closed_at, now, stamp, item_key),
+                        ).rowcount
+                        or 0
+                    )
+                if touched:
+                    c.execute(
+                        """UPDATE triage_items
+                           SET prepass = prepass || %s::jsonb
+                           WHERE item_key = ANY(%s)""",
+                        (stamp, touched),
+                    )
+        return closed
+
     def commit_assignments(
         self, item_key: str, score: int, assignments: list[NewAssignment], *, now: datetime
     ) -> None:
@@ -1058,7 +1141,9 @@ class PostgresTriageStore(PostgresAlertStore):
             rows = c.execute(
                 f"""SELECT a.id, i.item_key, i.title, i.html_url, s.score, s.band,
                           COALESCE(e.facets->>'summary', ''), a.reason, COALESCE(r.reason_local, ''),
-                          i.kind, {_fixes_of('i', 'e.facets')}, {_CI_JSON}
+                          i.kind, {_fixes_of('i', 'e.facets')}, {_CI_JSON},
+                          i.gh_created_at, i.state, i.draft, a.status, i.prepass,
+                          e.facets->'severity', e.facets->>'type', a.assigned_at
                    FROM triage_assignments a
                    JOIN triage_items i USING (item_key)
                    JOIN triage_scores s USING (item_key)
@@ -1071,7 +1156,9 @@ class PostgresTriageStore(PostgresAlertStore):
             ).fetchall()
         return [
             DigestEntry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], list((r[7] or {}).get("matched", [])), r[8],
-                        kind=r[9], fixes=tuple(r[10]), ci=r[11])
+                        kind=r[9], fixes=tuple(r[10]), ci=r[11], created_at=r[12], state=r[13],
+                        draft=r[14], assignment_status=r[15], prepass=r[16] or {},
+                        severity=r[17] or {}, item_type=r[18] or "", assigned_at=r[19])
             for r in rows
         ]
 
@@ -1088,7 +1175,9 @@ class PostgresTriageStore(PostgresAlertStore):
             rows = c.execute(
                 f"""SELECT a.id, i.item_key, i.title, i.html_url, s.score, s.band,
                           COALESCE(e.facets->>'summary', ''), a.reason, COALESCE(r.reason_local, ''),
-                          a.assigned_at, count(*) OVER (), i.kind, {_fixes_of('i', 'e.facets')}, {_CI_JSON}
+                          a.assigned_at, count(*) OVER (), i.kind, {_fixes_of('i', 'e.facets')}, {_CI_JSON},
+                          i.gh_created_at, i.state, i.draft, a.status, i.prepass,
+                          e.facets->'severity', e.facets->>'type'
                    FROM triage_assignments a
                    JOIN triage_items i USING (item_key)
                    JOIN triage_scores s USING (item_key)
@@ -1107,10 +1196,41 @@ class PostgresTriageStore(PostgresAlertStore):
             ).fetchall()
         entries = [
             DigestEntry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], list((r[7] or {}).get("matched", [])), r[8],
-                        assigned_at=r[9], kind=r[11], fixes=tuple(r[12]), ci=r[13])
+                        assigned_at=r[9], kind=r[11], fixes=tuple(r[12]), ci=r[13],
+                        created_at=r[14], state=r[15], draft=r[16], assignment_status=r[17],
+                        prepass=r[18] or {}, severity=r[19] or {}, item_type=r[20] or "")
             for r in rows
         ]
         return entries, int(rows[0][10]) if rows else 0
+
+    def digest_context(self, entries: list[DigestEntry]) -> list[DigestEntry]:
+        """Attach linked fixes, including drafts and closed PRs, without
+        assigning or notifying them. One query for both new items and reminders."""
+        keys = [e.item_key for e in entries if e.kind == "issue"]
+        if not keys:
+            return entries
+        with self._connection_factory() as c:
+            rows = c.execute(
+                f"""SELECT i.item_key, i.title, i.html_url, COALESCE(s.score, 0),
+                           COALESCE(s.band, 'ignore'), i.state, i.draft, i.prepass,
+                           {_fixes_of('i', 'e.facets')}, {_CI_JSON}
+                    FROM triage_items i
+                    LEFT JOIN triage_scores s USING (item_key)
+                    LEFT JOIN LATERAL (SELECT facets FROM triage_extractions x
+                                      WHERE x.item_key = i.item_key
+                                      ORDER BY x.created_at DESC, x.id DESC LIMIT 1) e ON true
+                    WHERE i.kind = 'pr' AND {_fixes_of('i', 'e.facets')} && %s::text[]
+                    ORDER BY s.score DESC NULLS LAST, i.number""",
+                (keys,),
+            ).fetchall()
+        by_issue: dict[str, list[DigestEntry]] = {key: [] for key in keys}
+        for r in rows:
+            fix = DigestEntry(0, r[0], r[1], r[2], r[3], r[4], "", [], kind="pr",
+                              state=r[5], draft=r[6], prepass=r[7] or {}, fixes=tuple(r[8]), ci=r[9])
+            for key in fix.fixes:
+                if key in by_issue:
+                    by_issue[key].append(fix)
+        return [replace(e, related_fixes=tuple(by_issue.get(e.item_key, []))) for e in entries]
 
     def top_new_items(self, *, since: datetime, limit: int) -> list[tuple[DigestEntry, list[str]]]:
         with self._connection_factory() as c:
@@ -1143,7 +1263,8 @@ class PostgresTriageStore(PostgresAlertStore):
         return [(r[0], int(r[1]), int(r[2])) for r in rows]
 
     def commit_digest(
-        self, notification: NotificationIntent, assignment_ids: list[int], *, now: datetime
+        self, notification: NotificationIntent, assignment_ids: list[int], *, now: datetime,
+        continuations: list[NotificationIntent] | None = None,
     ) -> bool:
         """Queue a digest and mark `assignment_ids` notified, once per
         delivery_id. If that digest is already in the outbox (the hourly
@@ -1159,6 +1280,8 @@ class PostgresTriageStore(PostgresAlertStore):
                 ).fetchone():
                     return False
                 self._enqueue(c, notification, next_attempt_at=now)
+                for part in continuations or []:
+                    self._enqueue(c, part, next_attempt_at=now)
                 if assignment_ids:
                     c.execute(
                         "UPDATE triage_assignments SET notified_at = %s WHERE id = ANY(%s)",

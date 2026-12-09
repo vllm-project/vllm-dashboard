@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  inPlateView, matchesPlateFilters, overdueAck, parsePlateFilters,
+  applyOptimisticPlateAction, inPlateView, matchesPlateFilters, overdueAck, parsePlateFilters,
   plateFilterParams, plateNextAction, plateStatus, plateStatusLabel, readyForMerge, readyForReview,
   type PlateEntryLike,
 } from "./triage-my-list";
+import type { TriageMyPlate } from "./triage-types";
 
 const NOW = Date.parse("2026-11-20T12:00:00Z");
 const entry = (overrides: Partial<PlateEntryLike> = {}): PlateEntryLike => ({
@@ -111,4 +112,60 @@ test("status line: closed assignments; drop and slop both read as hidden", () =>
   assert.equal(closed("dropped"), "Hidden for everyone");
   assert.equal(closed("slop"), "Hidden for everyone");
   assert.equal(closed("not_mine"), "Not mine");
+});
+
+test("optimistic plate updates flip acked rows immediately and drop closed rows", () => {
+  const mk = (itemKey: string, status: "open" | "acked"): TriageMyPlate["open"][number] => ({
+    itemKey,
+    repo: "vllm-project/vllm",
+    number: Number(itemKey.split("#")[1]),
+    kind: "issue",
+    title: "Test",
+    htmlUrl: `https://github.com/vllm-project/vllm/issues/${itemKey.split("#")[1]}`,
+    author: "someone",
+    state: "open",
+    draft: false,
+    ghCreatedAt: "2026-11-19T00:00:00Z",
+    ghUpdatedAt: "2026-11-19T00:00:00Z",
+    score: 60,
+    band: "route",
+    summary: null,
+    type: "bug",
+    areas: [],
+    models: [],
+    hardware: [],
+    serving: [],
+    severity: null,
+    assignments: [],
+    waitingOn: null,
+    reviewDecision: null,
+    mergeReady: false,
+    mergeCheckedAt: null,
+    fixes: [],
+    fixedBy: [],
+    ci: null,
+    relevanceMatches: [],
+    assignment: {
+      id: 1,
+      itemKey,
+      maintainer: "AndreasKaratzas",
+      role: "primary",
+      status,
+      reason: {},
+      scoreAtAssign: 60,
+      assignedBy: "router",
+      assignedAt: "2026-11-19T00:00:00Z",
+      notifiedAt: null,
+      closedAt: null,
+    },
+  });
+  const plate: TriageMyPlate = {
+    login: "AndreasKaratzas",
+    open: [mk("vllm-project/vllm#1", "open"), mk("vllm-project/vllm#2", "open")],
+    recentlyClosed: [],
+  };
+  const acked = applyOptimisticPlateAction(plate, "vllm-project/vllm#1", "ack", ["vllm-project/vllm#2"]);
+  assert.deepEqual(acked.open.map((e) => e.assignment.status), ["acked", "acked"]);
+  const done = applyOptimisticPlateAction(acked, "vllm-project/vllm#1", "done");
+  assert.deepEqual(done.open.map((e) => e.itemKey), ["vllm-project/vllm#2"]);
 });

@@ -76,7 +76,19 @@ NVIDIA_SMI_FAULT_QUERY = (
 PROC_STAT = "/proc/stat"
 PROC_MEMINFO = "/proc/meminfo"
 PROC_MOUNTS = "/proc/mounts"
+PROC_UPTIME = "/proc/uptime"
 PROC_ROOT = "/proc"
+
+FABRIC_FULL_FIELDS = (
+    "index,fabric.state,fabric.status,fabric.health.summary,"
+    "fabric.health.bandwidth,fabric.health.route_recovery_in_progress,"
+    "fabric.health.route_unhealthy,fabric.health.access_timeout_recovery"
+)
+FABRIC_BASIC_FIELDS = "index,fabric.state,fabric.status"
+# Refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside
+# FABRIC_ERROR_WINDOW to confirm Fabric Manager lost multicast grants.
+FABRIC_ERROR_WINDOW = 3600
+FABRIC_ERROR_MIN_SPAN = 60
 
 # The main nvidia-smi query erroring or running past this is a GPU hang
 # (reported as gpu_query_hung=true). The unit's TimeoutSec leaves room for it.
@@ -352,10 +364,12 @@ def query_fault_fields():
 
 
 def parse_dcgm_discovery(text):
-    """Parse GPU instances, compute-instance count and GPU-row presence once.
+    """Parse compute instances, their count and GPU-row presence once.
 
-    DCGM numbers GPUs in nvidia-smi index order, so I <gpu>/<gi> maps to the
-    nvidia-smi index used by the rest of the report.
+    Returns ({compute-instance entity ID: GPU index}, compute-instance count,
+    whether any GPU row was seen). DCGM numbers GPUs in nvidia-smi index
+    order, so CI <gpu>/<gi>/<ci> maps to the nvidia-smi index used by the
+    rest of the report.
     """
     instances = {}
     mig_slices = 0
@@ -363,7 +377,7 @@ def parse_dcgm_discovery(text):
     for line in text.splitlines():
         if re.match(r"\|\s*GPU \d+\s", line):
             saw_gpu_row = True
-        instance = re.match(r"\|\s*-> I (\d+)/\d+\s.*\(EntityID: (\d+)\)", line)
+        instance = re.match(r"\|\s*-> CI (\d+)/\d+/\d+\s.*\(EntityID: (\d+)\)", line)
         if instance:
             instances[int(instance.group(2))] = int(instance.group(1))
         if re.match(r"\|\s*-> CI \d+/\d+/\d+", line):
@@ -372,7 +386,7 @@ def parse_dcgm_discovery(text):
 
 
 def parse_mig_util(text, instances):
-    """`dcgmi dmon` GPU-instance rows -> {GPU index: utilization %}.
+    """`dcgmi dmon` compute-instance rows -> {GPU index: utilization %}.
 
     NVML has no utilization under MIG, so a GPU's figure is the mean of its
     slices' graphics-engine activity (DCGM field 1001): 100% means every
@@ -386,7 +400,7 @@ def parse_mig_util(text, instances):
     samples = {}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) < 3 or parts[0] != "GPU-I" or parts[2] == "N/A":
+        if len(parts) < 3 or parts[0] != "GPU-CI" or parts[2] == "N/A":
             continue
         samples.setdefault(int(parts[1]), []).append(float(parts[2]))
     per_gpu = {}
@@ -422,7 +436,12 @@ def query_mig_util():
         raise RuntimeError("DCGM discovery output has no GPU rows")
     if not instances:
         return {}, mig_slices
-    ids = ",".join(f"i:{entity}" for entity in sorted(instances))
+    # Compute instances, not GPU instances: DCGM 4.7 samples a GPU instance
+    # through nvmlGpmMigSampleGet, which driver 595 answers "not supported",
+    # so a freshly started hostengine reads every GPU-instance field as N/A.
+    # A compute instance is sampled through its MIG device handle, which
+    # works; with one per slice (1g profiles) it measures the whole slice.
+    ids = ",".join(f"c:{entity}" for entity in sorted(instances))
     # Fields 1001-1005 together: watching 1001 alone stayed N/A on a GPU
     # instance. Three samples: the first is often N/A while the watch warms
     # up, and each one takes seconds on a host with dozens of slices.
@@ -932,6 +951,139 @@ def collect_host_metrics():
     }
 
 
+def parse_fabric_output(uptime_s, dmesg_out, nvlink_out, smi_out):
+    """Parse uptime, dmesg, nvlink -s and nvidia-smi fabric fields -> (ok, error).
+
+    Accepts both 8-column (driver 580+/595+) and 3-column (driver 570, where
+    fabric.health.* fields are unsupported and values carry 'state '/'status '
+    prefixes) nvidia-smi output. MIG-mode nvlink output with no Link lines is
+    healthy. Raises RuntimeError when no GPU fabric row was parsed.
+    """
+    refusals = []
+    for line in dmesg_out.splitlines():
+        if "NV_ERR_FABRIC_MANAGER_NOT_PRESENT" not in line:
+            continue
+        start = line.find("[")
+        end = line.find("]", start + 1)
+        if start != -1 and end != -1:
+            try:
+                refusals.append(float(line[start + 1:end]))
+            except ValueError:
+                pass
+
+    links = {}  # GPU index -> [total, inactive]
+    gpu = None
+    for line in nvlink_out.splitlines():
+        if line.startswith("GPU "):
+            try:
+                gpu = int(line.split()[1].rstrip(":"))
+            except (IndexError, ValueError):
+                gpu = None
+            else:
+                links[gpu] = [0, 0]
+        elif line.strip().startswith("Link ") and gpu is not None:
+            links[gpu][0] += 1
+            links[gpu][1] += "inactive" in line.lower()
+
+    problems = {}
+    for line in smi_out.splitlines():
+        cols = [col.strip() for col in line.split(",")]
+        if len(cols) not in (3, 8) or not cols[0].isdigit():
+            continue
+        index = cols[0]
+        state = re.sub(r"^state\s+", "", cols[1])
+        status = re.sub(r"^status\s+", "", cols[2])
+        if len(cols) == 8:
+            health, bandwidth = cols[3], cols[4]
+            recovery, unhealthy, timeout = (flag == "True" for flag in cols[5:8])
+        else:
+            health = bandwidth = "N/A"
+            recovery = unhealthy = timeout = False
+
+        if state not in ("Completed", "N/A"):
+            problem = f"fabric state {state}"
+        elif state == "Completed" and status not in ("Success", "N/A"):
+            problem = f"fabric status {status}"
+        elif health not in ("Healthy", "N/A"):
+            problem = f"fabric health {health}"
+        elif bandwidth not in ("Full", "N/A"):
+            problem = f"fabric bandwidth {bandwidth}"
+        elif recovery:
+            problem = "fabric route recovery in progress"
+        elif unhealthy:
+            problem = "fabric route unhealthy"
+        elif timeout:
+            problem = "fabric access timeout recovery"
+        else:
+            problem = ""
+        problems.setdefault(problem, []).append(int(index))
+
+    if not problems:
+        raise RuntimeError("no fabric reading")
+
+    errors = []
+    confirmed_at = None
+    if refusals:
+        refusals.sort()
+        lo = 0
+        for later in refusals:
+            while refusals[lo] < later - FABRIC_ERROR_WINDOW:
+                lo += 1
+            if later - refusals[lo] >= FABRIC_ERROR_MIN_SPAN:
+                confirmed_at = later
+    if confirmed_at is not None and uptime_s - confirmed_at <= FABRIC_ERROR_WINDOW:
+        minutes = round((uptime_s - confirmed_at) / 60)
+        errors.append(
+            f"the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT {minutes} min ago"
+        )
+    for index, (total, inactive) in links.items():
+        if inactive:
+            errors.append(f"GPU {index} {inactive} of {total} NVLinks inactive")
+    for problem, gpus in problems.items():
+        if not problem:
+            continue
+        contiguous = gpus == list(range(gpus[0], gpus[-1] + 1))
+        names = (
+            f"{gpus[0]}-{gpus[-1]}" if contiguous and len(gpus) > 2
+            else ",".join(str(g) for g in gpus)
+        )
+        errors.append(f"GPU {names} {problem}")
+    return not errors, "; ".join(errors) or None
+
+
+def query_fabric():
+    """Read host uptime, dmesg, nvlink status and GPU fabric fields."""
+    with open(PROC_UPTIME) as f:
+        uptime_s = int(float(f.read().split()[0]))
+    dmesg_res = subprocess.run(
+        ["dmesg"], capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+    )
+    if dmesg_res.returncode != 0:
+        raise RuntimeError(f"dmesg failed: {dmesg_res.stderr.strip()}")
+    nvlink_res = subprocess.run(
+        ["nvidia-smi", "nvlink", "-s"],
+        capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+    )
+    if nvlink_res.returncode != 0:
+        raise RuntimeError(f"nvidia-smi nvlink -s failed: {nvlink_res.stderr.strip()}")
+    smi_res = subprocess.run(
+        ["nvidia-smi", f"--query-gpu={FABRIC_FULL_FIELDS}", "--format=csv,noheader"],
+        capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+    )
+    if smi_res.returncode != 0:
+        combined = f"{smi_res.stdout} {smi_res.stderr}".lower()
+        if "not a valid field" in combined:
+            smi_res = subprocess.run(
+                ["nvidia-smi", f"--query-gpu={FABRIC_BASIC_FIELDS}", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+            )
+        if smi_res.returncode != 0:
+            raise RuntimeError(
+                f"nvidia-smi fabric query failed: {(smi_res.stderr or smi_res.stdout).strip()}"
+            )
+    return parse_fabric_output(uptime_s, dmesg_res.stdout, nvlink_res.stdout, smi_res.stdout)
+
+
 def report(gpus, host, status, last_error, faults=None):
     payload = json.dumps({
         "hostname": HOSTNAME,
@@ -963,7 +1115,8 @@ def main():
     host = collect_host_metrics()
     faults = {"xids": None, "mig_slices": None, "root_owned_slots": None,
               "gpu_query_hung": False, "gpu_query_error": None,
-              "docker_ok": None, "docker_error": None}
+              "docker_ok": None, "docker_error": None,
+              "fabric_ok": None, "fabric_error": None}
 
     try:
         gpus = query_gpus()
@@ -1004,6 +1157,11 @@ def main():
         # when nvidia-smi already failed: a hung driver would cost another
         # timeout for a reading that can't be trusted.
         faults["mig_slices"] = query_mig(gpus)
+
+        try:
+            faults["fabric_ok"], faults["fabric_error"] = query_fabric()
+        except Exception as e:
+            print(f"GPU fabric health query failed: {e}", file=sys.stderr)
 
     # Xids are read even when nvidia-smi fails: Xid 79 (fallen off the bus)
     # is exactly when it does.

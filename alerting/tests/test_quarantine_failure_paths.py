@@ -398,7 +398,12 @@ def test_a_resolve_nobody_confirms_posts_once_and_a_late_return_still_closes_it(
 def test_a_host_that_vanishes_stays_quarantined_and_never_returns_by_itself() -> None:
     rig = Rig()
     rig.scan()
-    rig.report(actuator_state="drained", actuator_state_at=at(rig))
+    [episode] = rig.store.open_episodes()
+    rig.report(
+        actuator_state="drained",
+        actuator_state_at=at(rig),
+        host_locked_alert_id=episode.alert_id,
+    )
     rig.scan()
     posts = len(rig.texts)
     # Its agents leave Buildkite, its reporter stops, and nothing flags it.
@@ -492,3 +497,19 @@ def test_a_closed_dry_run_resets_its_absence_count_to_zero() -> None:
     assert change.patch["resolution"] == "decision_cleared"
     [written] = plan.states
     assert written.details["absent_scans"] == 0
+
+
+def test_promoting_resolve_requested_to_resolving_clears_stale_actuator_state() -> None:
+    episode = quarantined("resolve_requested", "verify_failed")
+    episode.details["resolve_requested_at"] = (NOW - timedelta(minutes=2)).isoformat()
+    episode.details["actuator_observed"] = {"note": "old failure"}
+    episode.details["verify_note"] = "old failure"
+    episode.details["verify_check"] = "return_check"
+    plan = plan_one(episode, readings={HOST: NOW - timedelta(seconds=30)})
+    [change] = plan.stage_changes
+    assert change.patch["stage"] == "resolving"
+    assert change.patch["actuator_state"] is None
+    assert change.patch["actuator_state_at"] is None
+    assert change.patch["actuator_observed"] is None
+    assert change.patch["verify_note"] is None
+    assert change.patch["verify_check"] is None

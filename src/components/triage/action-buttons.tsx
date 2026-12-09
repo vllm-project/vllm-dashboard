@@ -5,11 +5,17 @@ import useSWR from "swr";
 import { Kbd } from "@/components/triage/keyboard-help";
 import { useUndoToast } from "@/components/triage/undo-toast";
 import { drawerCommand } from "@/lib/triage-keys";
-import { sendJson, triageFetcher } from "@/lib/triage-format";
+import { TriageRequestError, sendJson, triageFetcher } from "@/lib/triage-format";
 import { actionButtons, actionToast, type ActionButtonSpec, type ActionMode } from "@/lib/triage-buttons";
 import { reassignOptions, type ReassignCandidate } from "@/lib/triage-reassign";
 import type { TriageRelevance } from "@/lib/triage-types";
 import type { TriageAction } from "@/lib/triage-vocab";
+
+export interface AppliedTriageAction {
+  action: TriageAction;
+  assignmentId: number | null;
+  alsoApplied: readonly string[];
+}
 
 interface Props {
   itemKey: string;
@@ -20,7 +26,7 @@ interface Props {
    * "others": someone else holds it (Reassign only).
    */
   mode: ActionMode;
-  onDone: () => void;
+  onDone: (applied?: AppliedTriageAction) => void | Promise<unknown>;
   /** Claude's relevance per maintainer for this item: orders the Reassign list. */
   relevance?: readonly Pick<TriageRelevance, "maintainer" | "relevance">[];
   /** Who holds it now; left out of the Reassign list. */
@@ -59,29 +65,59 @@ export function ActionButtons({ itemKey, assignmentId, mode, onDone, relevance =
   const options = maintainers ? reassignOptions(maintainers.maintainers, relevance, owners) : [];
   const hasMatches = options.some((option) => option.relevance !== null);
 
+  useEffect(() => {
+    setError(null);
+  }, [itemKey, mode]);
+
+  async function notifyDone(applied?: AppliedTriageAction) {
+    try {
+      await Promise.resolve(onDone(applied));
+    } catch {
+      // Background refresh failures shouldn't disguise a succeeded mutation.
+    }
+  }
+
   async function act(action: TriageAction, extra: { target?: string } = {}) {
     setBusy(true);
     setError(null);
     try {
-      const result = await sendJson<{ actionId?: number; alsoApplied?: string[] }>("/api/triage/actions", "POST", {
-        itemKey,
-        action,
-        assignmentId,
-        ...extra,
-      });
+      const result = await sendJson<{ assignmentId?: number | null; actionId?: number; alsoApplied?: string[] }>(
+        "/api/triage/actions",
+        "POST",
+        {
+          itemKey,
+          action,
+          assignmentId,
+          ...extra,
+        },
+      );
       setReassigning(false);
       setTarget("");
+      const alsoApplied = Array.isArray(result.alsoApplied) ? result.alsoApplied : [];
+      const applied: AppliedTriageAction = {
+        action,
+        assignmentId: typeof result.assignmentId === "number" ? result.assignmentId : assignmentId,
+        alsoApplied,
+      };
       if (TERMINAL_ACTIONS.includes(action)) {
         showUndo({
           message: actionToast(action, extra.target),
           actionId: typeof result.actionId === "number" ? result.actionId : null,
-          onUndone: onDone,
+          onUndone: () => void notifyDone(),
         });
       }
-      onDone();
-      onActed?.(action, Array.isArray(result.alsoApplied) ? result.alsoApplied : []);
+      await notifyDone(applied);
+      onActed?.(action, alsoApplied);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof TriageRequestError && err.status === 409) {
+        // Stale client state (e.g. already acknowledged elsewhere or on an earlier
+        // click whose refresh lagged): resync the row/drawer with the server.
+        const alreadyAcked = action === "ack" && err.message === "Already acknowledged.";
+        await notifyDone(alreadyAcked ? { action: "ack", assignmentId, alsoApplied: [] } : undefined);
+        if (!alreadyAcked) setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }

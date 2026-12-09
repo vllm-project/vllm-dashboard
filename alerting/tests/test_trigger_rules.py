@@ -107,6 +107,8 @@ def host(scans: Scans, name: str = "gpu-node-7", **fields: Any) -> HostFaultObse
         docker_error=fields.get("docker_error"),
         fabric_ok=fields.get("fabric_ok", True),
         fabric_error=fields.get("fabric_error"),
+        live_gpus=fields.get("live_gpus"),
+        last_answered_at=fields.get("last_answered_at"),
     )
 
 
@@ -357,6 +359,172 @@ def test_a_missing_reading_neither_advances_nor_resets_the_streak() -> None:
     ]
 
 
+def baseline(scans: Scans, name: str, gpus: int) -> None:
+    """Sets the host's GPU-count baseline, as the GPU-count alert keeps it."""
+    scans.states[("gpu_count", f"gpu-count:{name}")] = InfraSubjectState(
+        "gpu_count", f"gpu-count:{name}", details={"baseline_gpus": gpus}
+    )
+
+
+def k8s_hang(scans: Scans, live: int | None) -> list[QuarantineDecision]:
+    return scans.run(
+        host_faults=[
+            host(scans, "k8s-node-1", gpu_query_hung=True, live_gpus=live)
+        ]
+    )
+
+
+def test_a_k8s_hang_waits_while_every_gpu_still_answers_dcgm() -> None:
+    # nvidia-smi blocked behind another process's driver teardown
+    # while DCGM kept reading all 8 GPUs: no streak, however long.
+    scans = Scans()
+    baseline(scans, "k8s-node-1", 8)
+    for _ in range(6):
+        assert k8s_hang(scans, live=8) == []
+    assert k8s_hang(scans, live=7) == []
+    assert rules(k8s_hang(scans, live=7)) == [("k8s-node-1", "gpu_hang")]
+
+
+def test_a_live_dcgm_reading_neither_advances_nor_resets_the_streak() -> None:
+    scans = Scans()
+    baseline(scans, "k8s-node-1", 8)
+    assert k8s_hang(scans, live=0) == []
+    assert k8s_hang(scans, live=8) == []
+    assert rules(k8s_hang(scans, live=None)) == [("k8s-node-1", "gpu_hang")]
+
+
+def test_a_passing_check_on_a_live_node_still_resets_the_streak() -> None:
+    scans = Scans()
+    baseline(scans, "k8s-node-1", 8)
+    assert k8s_hang(scans, live=0) == []
+    ok = host(scans, "k8s-node-1", gpu_query_hung=False, live_gpus=8)
+    assert scans.run(host_faults=[ok]) == []
+    assert k8s_hang(scans, live=0) == []
+
+
+def test_a_k8s_hang_counts_without_a_gpu_count_baseline() -> None:
+    for gpus in (None, 0):
+        scans = Scans()
+        if gpus is not None:
+            baseline(scans, "k8s-node-1", gpus)
+        assert k8s_hang(scans, live=8) == []
+        assert rules(k8s_hang(scans, live=8)) == [("k8s-node-1", "gpu_hang")]
+
+
+def test_a_lost_gpu_keeps_counting_against_the_baseline() -> None:
+    # The node now advertises 7, but the baseline remembers 8: seven live
+    # GPUs do not hide a hang.
+    scans = Scans()
+    baseline(scans, "k8s-node-1", 8)
+    assert k8s_hang(scans, live=7) == []
+    assert rules(k8s_hang(scans, live=7)) == [("k8s-node-1", "gpu_hang")]
+
+
+def test_more_live_gpus_than_the_baseline_still_counts_as_answering() -> None:
+    scans = Scans()
+    baseline(scans, "k8s-node-1", 8)
+    assert k8s_hang(scans, live=9) == []
+    assert k8s_hang(scans, live=9) == []
+
+
+def test_an_h200_hang_ignores_dcgm_liveness() -> None:
+    # The H200 reporter's GPU readings come from the same nvidia-smi.
+    scans = Scans()
+    baseline(scans, "gpu-node-7", 8)
+
+    def hung() -> HostFaultObservation:
+        return host(scans, gpu_query_hung=True, live_gpus=8)
+
+    assert scans.run(host_faults=[hung()]) == []
+    assert rules(scans.run(host_faults=[hung()])) == [
+        ("gpu-node-7", "gpu_hang")
+    ]
+
+
+def h200_hang(
+    scans: Scans, answered_ago: float | None = None
+) -> list[QuarantineDecision]:
+    """A hung reading; the last answered query `answered_ago` s before it."""
+    reading_at = scans.reading_at()
+    answered = (
+        None if answered_ago is None
+        else reading_at - timedelta(seconds=answered_ago)
+    )
+    return scans.run(
+        host_faults=[host(scans, gpu_query_hung=True, last_answered_at=answered)]
+    )
+
+
+def test_a_stall_alternating_hung_and_answered_never_trips() -> None:
+    # Each scan's latest reading hung, but a query answered in between.
+    scans = Scans()
+    for _ in range(6):
+        assert h200_hang(scans, answered_ago=150) == []
+
+
+def test_a_hang_with_no_answer_for_15_minutes_trips_on_the_second_scan() -> None:
+    scans = Scans()
+    assert h200_hang(scans, answered_ago=900) == []
+    assert rules(h200_hang(scans, answered_ago=1200)) == [("gpu-node-7", "gpu_hang")]
+
+
+def test_a_hang_with_no_answer_in_the_lookup_trips() -> None:
+    scans = Scans()
+    assert h200_hang(scans) == []
+    assert rules(h200_hang(scans)) == [("gpu-node-7", "gpu_hang")]
+
+
+def test_an_answer_just_under_15_minutes_ago_is_a_pass() -> None:
+    scans = Scans()
+    assert h200_hang(scans) == []
+    assert h200_hang(scans, answered_ago=899) == []
+    assert h200_hang(scans) == []
+    assert rules(h200_hang(scans)) == [("gpu-node-7", "gpu_hang")]
+
+
+def test_an_answer_a_scan_skipped_as_stale_still_counts() -> None:
+    # 10:00 counts a hang; at 10:05 the newest reading is an answer from
+    # 10:03:50, too old for the scan; at 10:10 only hangs are fresh.
+    scans = Scans()
+    first = scans.now
+    assert h200_hang(scans) == []
+    answer = first + timedelta(minutes=3, seconds=50)
+    stale = host(scans, gpu_query_hung=False, reported_at=answer)
+    assert scans.run(host_faults=[stale]) == []
+    hung = host(scans, gpu_query_hung=True, last_answered_at=answer)
+    assert scans.run(host_faults=[hung]) == []
+
+
+def test_an_answer_between_missed_scans_still_counts() -> None:
+    scans = Scans()
+    assert h200_hang(scans) == []
+    scans.now += timedelta(minutes=10)  # two scans never ran
+    assert h200_hang(scans, answered_ago=780) == []
+
+
+def test_an_answer_breaks_the_streak_even_when_the_latest_was_not_read() -> None:
+    scans = Scans()
+    assert h200_hang(scans) == []
+    unread = host(scans, gpu_query_hung=None, last_answered_at=scans.reading_at(90))
+    assert scans.run(host_faults=[unread]) == []
+    assert h200_hang(scans) == []
+    assert rules(h200_hang(scans)) == [("gpu-node-7", "gpu_hang")]
+
+
+def test_an_answer_resets_a_k8s_streak_before_the_dcgm_hold() -> None:
+    # The answer resets the streak; DCGM's hold alone would only keep it.
+    scans = Scans()
+    baseline(scans, "k8s-node-1", 8)
+    assert k8s_hang(scans, live=0) == []
+    held = host(
+        scans, "k8s-node-1", gpu_query_hung=True, live_gpus=8,
+        last_answered_at=scans.reading_at(150),
+    )
+    assert scans.run(host_faults=[held]) == []
+    assert k8s_hang(scans, live=0) == []
+    assert rules(k8s_hang(scans, live=0)) == [("k8s-node-1", "gpu_hang")]
+
+
 def test_a_passing_check_resets_the_streak() -> None:
     scans = Scans()
     scans.run(host_faults=[host(scans, gpu_query_hung=True)])
@@ -501,11 +669,33 @@ def disk_mount(
     )
 
 
-def test_a_full_local_disk_trips_on_two_checks_and_a_shared_volume_never() -> None:
+def test_a_full_local_disk_trips_on_three_checks_and_a_shared_volume_never() -> None:
     scans = Scans()
     assert scans.run(disk_mounts=[disk_mount(scans)]) == []
+    assert scans.run(disk_mounts=[disk_mount(scans)]) == []
     [decision] = scans.run(disk_mounts=[disk_mount(scans)])
-    assert decision.reason == "disk /mnt/local at 95% used on 2 consecutive checks"
+    assert decision.reason == "disk /mnt/local at 95% used on 3 consecutive checks"
+
+
+def test_a_disk_spike_seen_by_two_checks_does_not_trip() -> None:
+    # An image pull fills the disk until the kubelet's next image cleanup,
+    # which two scans five minutes apart can both catch.
+    scans = Scans()
+    for _ in range(2):
+        assert scans.run(disk_mounts=[disk_mount(scans)]) == []
+        assert scans.run(disk_mounts=[disk_mount(scans)]) == []
+        assert scans.run(disk_mounts=[disk_mount(scans, used=40.0)]) == []
+
+
+def test_a_disk_with_no_mount_point_is_named_by_its_device() -> None:
+    scans = Scans()
+    for _ in range(2):
+        assert scans.run(disk_mounts=[disk_mount(scans, mount_point="")]) == []
+    [decision] = scans.run(disk_mounts=[disk_mount(scans, mount_point="")])
+    assert decision.reason == (
+        "disk /dev/nvme0n1 at 95% used on 3 consecutive checks"
+    )
+    assert decision.evidence["mount_point"] == ""
 
     shared = Scans()
     for _ in range(3):
@@ -517,8 +707,24 @@ def test_a_full_local_disk_trips_on_two_checks_and_a_shared_volume_never() -> No
         assert disabled.run(disk_mounts=[disk_mount(disabled)]) == []
 
 
+def test_a_full_disk_after_a_resolve_trips_on_one_check() -> None:
+    scans = Scans()
+    scans.open_episodes[("quarantine", "gpu-node-7")] = InfraAlertEpisode(
+        alert_type="quarantine",
+        subject_key="gpu-node-7",
+        opened_at=START,
+        details={
+            "stage": "resolve_requested",
+            "resolve_requested_at": (START - timedelta(minutes=1)).isoformat(),
+        },
+    )
+    [decision] = scans.run(disk_mounts=[disk_mount(scans)])
+    assert decision.reason == "disk /mnt/local at 95% used after its resolve"
+
+
 def test_a_disk_at_exactly_the_threshold_trips() -> None:
     scans = Scans()
+    assert scans.run(disk_mounts=[disk_mount(scans, used=90.0)]) == []
     assert scans.run(disk_mounts=[disk_mount(scans, used=90.0)]) == []
     assert rules(scans.run(disk_mounts=[disk_mount(scans, used=90.0)])) == [
         ("gpu-node-7", "disk")
@@ -535,8 +741,9 @@ def test_the_disk_decision_names_the_fullest_mount() -> None:
         ]
 
     assert scans.run(disk_mounts=mounts()) == []
+    assert scans.run(disk_mounts=mounts()) == []
     [decision] = scans.run(disk_mounts=mounts())
-    assert decision.reason == "disk /mnt/scratch at 97% used on 2 consecutive checks"
+    assert decision.reason == "disk /mnt/scratch at 97% used on 3 consecutive checks"
     assert decision.evidence["rule"] == "disk"
     assert decision.evidence["used_percent"] == 97.1
     assert decision.evidence["threshold_percent"] == 90
@@ -547,6 +754,7 @@ def test_a_zero_size_mount_is_unread_but_any_real_size_counts() -> None:
     for _ in range(3):
         assert scans.run(disk_mounts=[disk_mount(scans, used=0, total=0)]) == []
     tiny = Scans()
+    assert tiny.run(disk_mounts=[disk_mount(tiny, used=100, total=1)]) == []
     assert tiny.run(disk_mounts=[disk_mount(tiny, used=100, total=1)]) == []
     assert len(tiny.run(disk_mounts=[disk_mount(tiny, used=100, total=1)])) == 1
 
@@ -713,6 +921,41 @@ def test_gpu_count_reads_each_hosts_own_count_against_its_baseline() -> None:
     [decision] = scans.run(gpu_counts=counts())
     assert decision.host == "gpu-node-7"
     assert decision.reason == "6 of 8 GPUs usable on 2 consecutive checks"
+
+
+def test_gpu_count_new_h200_host_short_of_its_pool_trips() -> None:
+    # gpu-node-9 has no baseline of its own yet; its pool peers keep 8.
+    scans = Scans()
+    for name in ("gpu-node-7", "gpu-node-8"):
+        scans.states[("gpu_count", f"gpu-count:{name}")] = InfraSubjectState(
+            "gpu_count", f"gpu-count:{name}", details={"baseline_gpus": 8}
+        )
+
+    def counts() -> list[GpuCountObservation]:
+        return [GpuCountObservation("gpu-node-9", 7, scans.reading_at())]
+
+    assert scans.run(gpu_counts=counts()) == []
+    [decision] = scans.run(gpu_counts=counts())
+    assert decision.host == "gpu-node-9"
+    assert decision.reason == "7 of 8 GPUs usable on 2 consecutive checks"
+
+
+def test_gpu_count_host_that_learned_a_short_baseline_trips() -> None:
+    # A host that stored 7 before the pool floor existed is caught by its
+    # one peer at 8; it does not count itself as a peer.
+    pools = {"gpu-node-7": ("h200", "H200"), "gpu-node-8": ("h200", "H200")}
+    scans = Scans(pools)
+    for name, gpus in (("gpu-node-7", 7), ("gpu-node-8", 8)):
+        scans.states[("gpu_count", f"gpu-count:{name}")] = InfraSubjectState(
+            "gpu_count", f"gpu-count:{name}", details={"baseline_gpus": gpus}
+        )
+
+    def counts() -> list[GpuCountObservation]:
+        return [GpuCountObservation("gpu-node-7", 7, scans.reading_at())]
+
+    assert scans.run(gpu_counts=counts()) == []
+    [decision] = scans.run(gpu_counts=counts())
+    assert decision.reason == "7 of 8 GPUs usable on 2 consecutive checks"
 
 
 def test_gpu_count_without_a_baseline_never_trips() -> None:

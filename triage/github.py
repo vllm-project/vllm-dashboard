@@ -99,6 +99,12 @@ class IngestClient(Protocol):
         """Fetch specific issue/PR numbers (used when draining webhook events)."""
         ...
 
+    def item_states(
+        self, repo: str, numbers: list[int]
+    ) -> dict[int, tuple[Literal["open", "closed", "merged"], datetime | None]]:
+        """Current (state, closed_at) for issues/PRs; used to reconcile missed closes."""
+        ...
+
 
 def _parse_time(value: str | None) -> datetime | None:
     if not value:
@@ -265,6 +271,14 @@ class GitHubClient:
             raw = self._get(f"/repos/{repo}/issues/{number}")
             if isinstance(raw, dict):
                 out.append(item_from_raw(repo, raw))
+        return out
+
+    def item_states(
+        self, repo: str, numbers: list[int]
+    ) -> dict[int, tuple[Literal["open", "closed", "merged"], datetime | None]]:
+        out: dict[int, tuple[Literal["open", "closed", "merged"], datetime | None]] = {}
+        for item in self.items_by_numbers(repo, numbers):
+            out[item.number] = (item.state, item.closed_at)
         return out
 
     def comment_records(self, repo: str, number: int) -> list[CommentRecord]:

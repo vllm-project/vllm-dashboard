@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import type { Db } from "./quarantine-actions";
 import {
@@ -105,6 +107,8 @@ test("the desired set carries each host's last actuator report", async () => {
       stage: "resolving",
       reason: "Xid 79",
       actuatorState: "verify_failed",
+      hostLocked: false,
+      hadOperatorPause: false,
       resolvedWhileHeld: true,
       // Tells the actuator which resolve a return-check pod belongs to.
       resolveRequestedAt: "2026-10-21T10:00:00+00:00",
@@ -176,4 +180,36 @@ test("closing a suspected incident is a 409 that says to confirm first", async (
 test("closing an already closed incident is a 409; unknown is a 404", async () => {
   assert.equal((await closeIncident(fakeDb([], [{ state: "closed" }]).db, 3, "k")).status, 409);
   assert.equal((await closeIncident(fakeDb([], []).db, 3, "k")).status, 404);
+});
+
+test("latest quarantine stage CHECK constraint allows every stage including resolve_requested", () => {
+  const migrationsDir = path.resolve(process.cwd(), "migrations/sql");
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+  let latestSql = "";
+  for (const file of files) {
+    const sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
+    if (sql.includes("alerting_infra_alerts_quarantine_stage_check")) {
+      latestSql = sql;
+    }
+  }
+  assert.ok(latestSql, "expected a migration defining alerting_infra_alerts_quarantine_stage_check");
+  const match = latestSql.match(/details->>'stage'\s+IN\s*\(([^)]+)\)/);
+  assert.ok(match, "expected IN (...) list in quarantine stage CHECK constraint");
+  const allowed = Array.from(match[1].matchAll(/'([^']+)'/g), (m) => m[1]);
+  for (const stage of [
+    "would",
+    "held",
+    "quarantining",
+    "quarantined",
+    "resolve_requested",
+    "resolving",
+    "resolved",
+  ]) {
+    assert.ok(allowed.includes(stage), `stage '${stage}' missing from CHECK constraint`);
+  }
+  assert.match(latestSql, /\bNOT VALID\b/);
+  assert.match(latestSql, /\bVALIDATE CONSTRAINT\s+alerting_infra_alerts_quarantine_stage_check\b/);
 });

@@ -43,6 +43,11 @@ Environment variables:
   BUILDKITE_WRITE_TOKEN  - Buildkite API token with read_agents and
                            write_agents, from an org admin
   QUARANTINE_CLUSTER     - This pool's name in the desired set (default h200)
+  QUARANTINE_PAUSE_MINUTES - Buildkite pause lease length in minutes
+                             (default 720)
+  QUARANTINE_RENEW_BEFORE_MINUTES - Renew our pauses when fewer than this many
+                             minutes remain (0 disables renewal; default 60, or
+                             half of pause length when pause < 120)
 
 --dry-run changes nothing: pauses, resumes and dashboard posts are logged.
 """
@@ -65,8 +70,44 @@ OUT_STAGES = ("quarantining", "quarantined", "resolve_requested")
 # The host check owns the actuator state from "drained" until "verified".
 CHECK_STATES = ("drained", "verifying", "verify_failed")
 NOTE_PREFIX = "vllm-quarantine"
-PAUSE_MINUTES = 12 * 60
-RENEW_BEFORE = datetime.timedelta(hours=1)
+def _parse_int_env(name, raw, default, minimum):
+    """Parse an integer environment override; invalid values raise ValueError."""
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as e:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from e
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _pause_config(env=None):
+    """Return (pause_minutes, renew_before_timedelta) from environment."""
+    source = os.environ if env is None else env
+    pause_minutes = _parse_int_env(
+        "QUARANTINE_PAUSE_MINUTES",
+        source.get("QUARANTINE_PAUSE_MINUTES"),
+        12 * 60,
+        1,
+    )
+    default_renew = 60 if pause_minutes >= 120 else pause_minutes // 2
+    renew_minutes = _parse_int_env(
+        "QUARANTINE_RENEW_BEFORE_MINUTES",
+        source.get("QUARANTINE_RENEW_BEFORE_MINUTES"),
+        default_renew,
+        0,
+    )
+    if renew_minutes >= pause_minutes:
+        raise ValueError(
+            "QUARANTINE_RENEW_BEFORE_MINUTES must be < QUARANTINE_PAUSE_MINUTES "
+            f"({renew_minutes} >= {pause_minutes})"
+        )
+    return pause_minutes, datetime.timedelta(minutes=renew_minutes)
+
+
+PAUSE_MINUTES, RENEW_BEFORE = _pause_config()
 # Where the alerting worker's OnFailure= Slack notifier reads a failed run's
 # error (deploy/aws/bin/notify-failure), named by systemd's INVOCATION_ID.
 FAILURE_DIR = "/run/alerting/failures"
@@ -105,13 +146,24 @@ def short(hostname):
     return (hostname or "").strip().lower().split(".", 1)[0]
 
 
+MAX_AGENT_PAGES = 20
+
+
 def host_agents(host):
     """Connected agents on exactly this host (the API matches loosely)."""
-    agents = buildkite("GET", f"/v2/organizations/{ORG}/agents?hostname="
-                       f"{urllib.parse.quote(host)}&per_page=100")
-    return [a for a in agents
-            if short(a.get("hostname")) == host
-            and a.get("connection_state") == "connected"]
+    matched = []
+    for page in range(1, MAX_AGENT_PAGES + 1):
+        batch = buildkite(
+            "GET",
+            f"/v2/organizations/{ORG}/agents?hostname="
+            f"{urllib.parse.quote(host)}&per_page=100&page={page}",
+        )
+        for a in batch:
+            if short(a.get("hostname")) == host and a.get("connection_state") == "connected":
+                matched.append(a)
+        if len(batch) < 100:
+            break
+    return matched
 
 
 def ours(agent):
@@ -120,9 +172,16 @@ def ours(agent):
 
 
 def pause_left(agent):
-    at = datetime.datetime.strptime(agent["paused_at"][:19], "%Y-%m-%dT%H:%M:%S")
+    timeout_minutes = agent.get("paused_timeout_in_minutes")
+    if timeout_minutes is None:
+        # Indefinite pause: never needs renewal.
+        return None
+    paused_at = agent.get("paused_at")
+    if not paused_at:
+        return datetime.timedelta(0)
+    at = datetime.datetime.strptime(paused_at[:19], "%Y-%m-%dT%H:%M:%S")
     end = at.replace(tzinfo=datetime.timezone.utc) + datetime.timedelta(
-        minutes=agent.get("paused_timeout_in_minutes") or 0)
+        minutes=timeout_minutes)
     return end - now()
 
 
@@ -149,12 +208,23 @@ class Pauser:
                          "timeout_in_minutes": PAUSE_MINUTES})
 
     def renew(self, agents, want):
-        """Renews our pauses in their last hour. Buildkite refuses to pause
+        """Renews our pauses in their last window. Buildkite refuses to pause
         a paused agent, so this resumes and pauses again at once."""
+        if RENEW_BEFORE <= datetime.timedelta(0):
+            return True
+        ok = True
         for a in agents:
-            if ours(a) and pause_left(a) < RENEW_BEFORE:
-                self.agent_call(a, "resume", {})
-                self.pause(a, want)
+            if not ours(a):
+                continue
+            left = pause_left(a)
+            if left is not None and left < RENEW_BEFORE:
+                try:
+                    self.agent_call(a, "resume", {})
+                    self.pause(a, want)
+                except Exception as e:
+                    self.fail(f"renewing {a.get('name', a.get('id'))} failed: {e}")
+                    ok = False
+        return ok
 
     def post(self, host, alert_id, state, observed):
         body = {"alertId": alert_id, "state": state, "observed": observed}
@@ -170,16 +240,26 @@ class Pauser:
 
     def take_out(self, host, want, agents):
         fresh = [a for a in agents if not a.get("paused")]
+        pause_ok = True
         for a in fresh:
-            self.pause(a, want)
-        self.renew(agents, want)
+            try:
+                self.pause(a, want)
+            except Exception as e:
+                self.fail(f"pausing {a.get('name', a.get('id'))} on {host} failed: {e}")
+                pause_ok = False
+        renew_ok = self.renew(agents, want)
+        if not (pause_ok and renew_ok):
+            return
         reapplied = bool(fresh) and want["stage"] != "quarantining"
         if reapplied:
             print(f"  DRIFT: {host}: paused {len(fresh)} new agent(s)")
         busy = sum(bool(a.get("job")) for a in agents)
-        self.post(host, want["alertId"], "out" if busy else "drained",
-                  {"agents": len(agents), "paused": len(agents), "busy": busy,
-                   "reapplied": reapplied})
+        observed = {"agents": len(agents), "paused": len(agents), "busy": busy,
+                    "reapplied": reapplied}
+        other_paused = sum(1 for a in agents if a.get("paused") and not ours(a))
+        if other_paused:
+            observed["otherPaused"] = other_paused
+        self.post(host, want["alertId"], "out" if busy else "drained", observed)
 
     def bring_back(self, host, want, agents):
         state = want.get("actuatorState")
@@ -194,12 +274,25 @@ class Pauser:
         # Still out until its check passes, including agents a restart
         # registered since.
         fresh = [a for a in agents if not a.get("paused")]
+        pause_ok = True
         for a in fresh:
-            self.pause(a, want)
+            try:
+                self.pause(a, want)
+            except Exception as e:
+                self.fail(f"pausing {a.get('name', a.get('id'))} on {host} failed: {e}")
+                pause_ok = False
         if fresh:
             print(f"  DRIFT: {host}: paused {len(fresh)} new agent(s)")
-        self.renew(agents, want)
+        renew_ok = self.renew(agents, want)
+        other_paused = sum(1 for a in agents if a.get("paused") and not ours(a))
+        if state == "drained" and other_paused and not want.get("hadOperatorPause"):
+            if pause_ok and renew_ok:
+                self.post(host, want["alertId"], "drained",
+                          {"busy": 0, "otherPaused": other_paused})
+            return
         if state in CHECK_STATES:
+            return
+        if not (pause_ok and renew_ok):
             return
         busy = [a for a in agents if a.get("job")]
         if busy:
@@ -207,15 +300,27 @@ class Pauser:
             note = (f"waiting for {len(busy)} CI job(s) to finish: "
                     + ", ".join(jobs[:3]) + (", ..." if len(jobs) > 3 else ""))
             print(f"  {host}: {note}")
-            self.post(host, want["alertId"], "out",
-                      {"ciPods": len(busy), "note": note})
+            observed = {"ciPods": len(busy), "note": note}
+            if other_paused:
+                observed["otherPaused"] = other_paused
+            self.post(host, want["alertId"], "out", observed)
         else:
-            self.post(host, want["alertId"], "drained", {"busy": 0})
+            observed = {"busy": 0}
+            if other_paused:
+                observed["otherPaused"] = other_paused
+            self.post(host, want["alertId"], "drained", observed)
 
     def lift(self, host, want, agents):
+        resume_ok = True
         for a in agents:
             if ours(a):
-                self.agent_call(a, "resume", {})
+                try:
+                    self.agent_call(a, "resume", {})
+                except Exception as e:
+                    self.fail(f"resuming {a.get('name', a.get('id'))} on {host} failed: {e}")
+                    resume_ok = False
+        if not resume_ok:
+            return
         observed = {"paused": False}
         others = sum(1 for a in agents if a.get("paused") and not ours(a))
         if others:

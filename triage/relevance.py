@@ -29,7 +29,7 @@ from xml.sax.saxutils import escape
 from triage.extract import BudgetExhausted, ExtractionError, LLMBackend
 
 RELEVANCE_LEVELS = ("high", "medium", "low", "none")
-PROMPT_VERSION = "rel-v4"
+PROMPT_VERSION = "rel-v5"
 MAX_PRS_PER_KIND = 120
 # Cap rendered PRs in the prompt: reviews alone never qualify for medium, so
 # sending 120 reviewed PR titles per maintainer wastes prompt tokens.
@@ -51,14 +51,14 @@ FEEDBACK_KINDS = ("declined", "took")
 SYSTEM = """You decide which vLLM maintainers an issue or pull request is relevant to, judged by what each maintainer actually works on: their recent authored and reviewed PRs, and their own notes.
 
 Levels:
-- high: squarely their code or feature: a PR they AUTHORED changed the code path involved, is the likely cause, or is the natural fix; or their notes name this exact area.
+- high: squarely their code or feature: a PR they AUTHORED changed the code path involved, is the likely cause, or is the natural fix; or their notes name this exact area. Authoring a narrow bugfix or hardware workaround in a core cross-platform subsystem (such as Mamba/hybrid state management, cache defaults, or MoE DP/EP dispatch) does NOT make someone high for feature, default-behavior, or architectural PRs in that subsystem, especially without review history there.
 - medium: the item is in a specific component they AUTHOR in regularly, even if not this exact code path. A component is something like "GDN kernels", "Humming linear kernels", "DeepGEMM MegaMoE integration", "TRTLLM BF16 MoE experts", "the Qwen4Exp model code". It is never a broad category: "NVIDIA kernels", "MoE", "attention", "quantization", "Blackwell", "FP8", or "a model they work on" do not make a component.
 - low: only shares context with their work: same GPU family, dtype, model, broad category, or they merely REVIEWED nearby PRs. Reviews alone are never enough for medium.
 - none: unrelated.
 
 Cross-cutting topics belong to the people who author in them, whatever kernel or model the item mentions: batch invariance and determinism, the scheduler, KV cache management and memory profiling, prefix caching, parallelism wiring (TP/PP/EP/CP plumbing), spec-decode core logic, model loading, kernel-selection plumbing. For anyone else these are at most low.
 Judge by where the fix belongs, not where the symptom shows up: a weight-offload bug that surfaces as a quantization OOM belongs to whoever owns offload.
-Medium needs a component they author, which you can name from their own PR titles. "Not this exact function" is fine for medium only if they author the surrounding component. If the code that needs fixing is in a component they don't author (another connector, another model's parser or loader, a ROCm, XPU or CPU backend, someone else's feature), it is low, even if their notes mention the general topic. Vendor-specific backends (ROCm/AITER, XPU, CPU, TPU, MoRIIO) are separate components from their CUDA counterparts. If your reason hedges ("plausible", "near", "adjacent", "close to", "related to", "though not their code", "did not author", "root cause is elsewhere"), the answer is low, not medium.
+Medium needs a component they author, which you can name from their own PR titles. "Not this exact function" is fine for medium only if they author the surrounding component. If the code that needs fixing is in a component they don't author (another connector, another model's parser or loader, a ROCm, XPU or CPU backend, someone else's feature), it is low, even if their notes mention the general topic. Vendor-specific backends (ROCm/AITER, XPU, CPU, TPU, MoRIIO) are separate components from their CUDA counterparts, and AMD CDNA data-center GPUs (MI300X/MI325X/MI355X, gfx942/gfx950) are separate from consumer AMD Radeon/RDNA GPUs (gfx11xx/gfx12xx, Radeon AI PRO). If your reason hedges ("plausible", "near", "adjacent", "close to", "related to", "though not their code", "did not author", "root cause is elsewhere"), the answer is low, not medium.
 If another listed maintainer authored the code path (the item names their PR, or it is a regression from their PR), it is high for them and at most low for everyone else, unless those others also author that component.
 
 Follow each maintainer's notes. If they say they do not want something, it is none for them. A "send me" request counts only for items that are squarely the thing it names: "spec decode bugs" covers bugs in spec decode itself, not a structured-output, attention or loader bug that happens to occur with spec decode on, and "checkpoints that fail to load" covers their loading machinery, not every quantization method's loader. A broad request (a whole category such as quantization crashes, tool-call issues, KV connector problems, startup memory) raises an item to medium only if it is also in a component they author; otherwise it stays low. A narrow request that names a specific component ("HiSparse bugs", "the Anthropic Messages API") is at least medium.

@@ -16,6 +16,16 @@ export function percent(numerator: number, denominator: number): string {
   return `${Math.round((numerator / denominator) * 100)}%`;
 }
 
+export class TriageRequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "TriageRequestError";
+    this.status = status;
+  }
+}
+
 export async function sendJson<T>(url: string, method: "POST", body: unknown): Promise<T> {
   const response = await fetch(url, {
     method,
@@ -23,14 +33,14 @@ export async function sendJson<T>(url: string, method: "POST", body: unknown): P
     body: JSON.stringify(body),
   });
   const payload = (await response.json().catch(() => ({}))) as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error ?? `Request failed with ${response.status}`);
+  if (!response.ok) throw new TriageRequestError(payload.error ?? `Request failed with ${response.status}`, response.status);
   return payload;
 }
 
 export async function triageFetcher<T>(url: string): Promise<T> {
-  const response = await fetch(url);
+  const response = await fetch(url, { cache: "no-store" });
   const payload = (await response.json().catch(() => ({}))) as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error ?? `Request failed with ${response.status}`);
+  if (!response.ok) throw new TriageRequestError(payload.error ?? `Request failed with ${response.status}`, response.status);
   return payload;
 }
 

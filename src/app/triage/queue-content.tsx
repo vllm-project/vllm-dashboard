@@ -22,7 +22,7 @@ import { QUEUE_PRESETS, focusFilters, emptyStateCopy, queueViewDescription, acti
 import { useTriageLogin } from "@/components/triage/use-triage-session";
 import { useCollapsedBands } from "@/lib/use-collapsed-bands";
 import { useLocationHash } from "@/lib/use-location-hash";
-import { itemFromLocation, percent, sendJson, triageFetcher } from "@/lib/triage-format";
+import { TriageRequestError, itemFromLocation, percent, sendJson, triageFetcher } from "@/lib/triage-format";
 import { OWNER_NONE, queueFiltersToParams, type QueueFilters } from "@/lib/triage-query";
 import {
   BAND_ORDER,
@@ -482,29 +482,38 @@ function RowQuickAction({
 }: {
   item: TriageQueueItem;
   viewer: string | null;
-  onDone: () => void;
+  onDone: () => void | Promise<unknown>;
 }) {
   const [busy, setBusy] = useState(false);
-  if (!viewer || item.state !== "open") return null;
+  const [doneKey, setDoneKey] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!viewer || item.state !== "open" || doneKey === item.itemKey) return null;
   const mineOpen = item.assignments.find(
     (a) => a.maintainer.toLowerCase() === viewer.toLowerCase() && a.status === "open",
   );
   const canTake = item.assignments.length === 0;
   if (!mineOpen && !canTake) return null;
   const label = mineOpen ? "Ack" : "Take";
-  const title = mineOpen ? "Acknowledge this assignment" : "Claim this item as primary owner";
+  const title = failed ?? (mineOpen ? "Acknowledge this assignment" : "Claim this item as primary owner");
 
   async function run() {
     setBusy(true);
+    setFailed(null);
     try {
       await sendJson("/api/triage/actions", "POST", {
         itemKey: item.itemKey,
         action: "ack",
         assignmentId: mineOpen?.id ?? null,
       });
-      onDone();
-    } catch {
-      // Errors can be investigated in the drawer; keep the row calm.
+      setDoneKey(item.itemKey);
+      await Promise.resolve(onDone()).catch(() => undefined);
+    } catch (err) {
+      if (err instanceof TriageRequestError && err.status === 409) {
+        if (err.message === "Already acknowledged.") setDoneKey(item.itemKey);
+        await Promise.resolve(onDone()).catch(() => undefined);
+      } else {
+        setFailed(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -516,7 +525,11 @@ function RowQuickAction({
       disabled={busy}
       title={title}
       onClick={() => void run()}
-      className="dashboard-control inline-flex h-5 items-center rounded border border-zinc-300 bg-white px-1.5 text-[11px] font-medium text-zinc-700 hover:border-zinc-900 hover:bg-zinc-900 hover:text-white disabled:opacity-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-100 dark:hover:bg-zinc-100 dark:hover:text-zinc-900"
+      className={`dashboard-control inline-flex h-5 items-center rounded border bg-white px-1.5 text-[11px] font-medium disabled:opacity-50 dark:bg-zinc-900 ${
+        failed
+          ? "border-red-300 text-red-700 hover:bg-red-50 dark:border-red-500/50 dark:text-red-400 dark:hover:bg-red-500/10"
+          : "border-zinc-300 text-zinc-700 hover:border-zinc-900 hover:bg-zinc-900 hover:text-white dark:border-zinc-600 dark:text-zinc-200 dark:hover:border-zinc-100 dark:hover:bg-zinc-100 dark:hover:text-zinc-900"
+      }`}
     >
       {busy ? "…" : label}
     </button>
@@ -975,10 +988,7 @@ function Queue() {
                         <RowQuickAction
                           item={item}
                           viewer={viewer}
-                          onDone={() => {
-                            void mutate();
-                            void mutateStats();
-                          }}
+                          onDone={() => Promise.all([mutate(), mutateStats()])}
                         />
                       )}
                     />
@@ -999,10 +1009,7 @@ function Queue() {
                 <RowQuickAction
                   item={item}
                   viewer={viewer}
-                  onDone={() => {
-                    void mutate();
-                    void mutateStats();
-                  }}
+                  onDone={() => Promise.all([mutate(), mutateStats()])}
                 />
               )}
             />

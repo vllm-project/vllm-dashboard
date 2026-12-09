@@ -193,6 +193,7 @@ def test_nvidia_smi_failure_posts_degraded_payload(reporter, monkeypatch):
         "xids": [], "mig_slices": None, "root_owned_slots": [],
         "gpu_query_hung": True, "gpu_query_error": "nvidia-smi failed: not found",
         "docker_ok": False, "docker_error": "the docker0 bridge is missing",
+        "fabric_ok": None, "fabric_error": None,
         "network_probes": [],
     }
 
@@ -949,6 +950,7 @@ def test_each_failed_query_reports_null_independently(reporter, monkeypatch, tmp
     assert sent["faults"] == {"xids": None, "mig_slices": 12, "root_owned_slots": None,
                               "gpu_query_hung": False, "gpu_query_error": None,
                               "docker_ok": None, "docker_error": None,
+                              "fabric_ok": None, "fabric_error": None,
                               "network_probes": []}
     gpu = sent["gpus"][0]
     assert gpu["recovery_action"] is None
@@ -1097,46 +1099,47 @@ DCGM_DISCOVERY_FIXTURE = """\
 +===================+====================================================================+
 | GPU 0             | GPU GPU-5fb86225-82bd-0148-d092-f8c1dbec27bb (EntityID: 0)         |
 | -> I 0/3          | GPU Instance (EntityID: 0)                                         |
-|    -> CI 0/3/0    | Compute Instance (EntityID: 0)                                     |
+|    -> CI 0/3/0    | Compute Instance (EntityID: 10)                                    |
 | -> I 0/4          | GPU Instance (EntityID: 1)                                         |
-|    -> CI 0/4/0    | Compute Instance (EntityID: 1)                                     |
+|    -> CI 0/4/0    | Compute Instance (EntityID: 11)                                    |
 +-------------------+--------------------------------------------------------------------+
 | GPU 1             | GPU GPU-266fe323-3792-a07d-1d36-64de604676bd (EntityID: 1)         |
 | -> I 1/3          | GPU Instance (EntityID: 21)                                        |
-|    -> CI 1/3/0    | Compute Instance (EntityID: 21)                                    |
+|    -> CI 1/3/0    | Compute Instance (EntityID: 31)                                    |
 | -> I 1/4          | GPU Instance (EntityID: 22)                                        |
-|    -> CI 1/4/0    | Compute Instance (EntityID: 22)                                    |
+|    -> CI 1/4/0    | Compute Instance (EntityID: 32)                                    |
 +-------------------+--------------------------------------------------------------------+
 """
 
 DCGM_DMON_FIXTURE = """\
 #Entity   GRACT        SMACT        SMOCC        TENSO        DRAMA
 ID
-GPU-I 0   N/A          N/A          N/A          N/A          N/A
-GPU-I 1   N/A          N/A          N/A          N/A          N/A
-GPU-I 21  N/A          N/A          N/A          N/A          N/A
-GPU-I 22  N/A          N/A          N/A          N/A          N/A
-GPU-I 0   1.000        0.900        0.100        0.000        0.200
-GPU-I 1   0.000        0.000        0.000        0.000        0.000
-GPU-I 21  0.400        0.300        0.100        0.000        0.100
-GPU-I 22  N/A          N/A          N/A          N/A          N/A
-GPU-I 0   0.800        0.700        0.100        0.000        0.200
-GPU-I 1   0.200        0.100        0.000        0.000        0.000
-GPU-I 21  0.600        0.500        0.100        0.000        0.100
-GPU-I 22  N/A          N/A          N/A          N/A          N/A
+GPU-CI 10  N/A          N/A          N/A          N/A          N/A
+GPU-CI 11  N/A          N/A          N/A          N/A          N/A
+GPU-CI 31  N/A          N/A          N/A          N/A          N/A
+GPU-CI 32  N/A          N/A          N/A          N/A          N/A
+GPU-CI 10  1.000        0.900        0.100        0.000        0.200
+GPU-CI 11  0.000        0.000        0.000        0.000        0.000
+GPU-CI 31  0.400        0.300        0.100        0.000        0.100
+GPU-CI 32  N/A          N/A          N/A          N/A          N/A
+GPU-CI 10  0.800        0.700        0.100        0.000        0.200
+GPU-CI 11  0.200        0.100        0.000        0.000        0.000
+GPU-CI 31  0.600        0.500        0.100        0.000        0.100
+GPU-CI 32  N/A          N/A          N/A          N/A          N/A
 """
 
 
-def test_parse_dcgm_discovery_maps_slices_to_gpus(reporter):
+def test_parse_dcgm_discovery_maps_compute_instances_to_gpus(reporter):
+    # Keyed by the compute-instance entity IDs, not the GPU-instance ones.
     assert reporter.parse_dcgm_discovery(DCGM_DISCOVERY_FIXTURE)[0] == {
-        0: 0, 1: 0, 21: 1, 22: 1,
+        10: 0, 11: 0, 31: 1, 32: 1,
     }
 
 
 def test_mig_util_averages_each_gpus_slices(reporter):
     instances = reporter.parse_dcgm_discovery(DCGM_DISCOVERY_FIXTURE)[0]
     # GPU 0: slices average 0.9 and 0.1 over the samples after warm-up, so
-    # the GPU is 50% busy. GPU 1: slice 22 never warmed up and is left out.
+    # the GPU is 50% busy. GPU 1: slice 32 never warmed up and is left out.
     assert reporter.parse_mig_util(DCGM_DMON_FIXTURE, instances) == {
         0: 50.0, 1: 50.0,
     }
@@ -1144,7 +1147,7 @@ def test_mig_util_averages_each_gpus_slices(reporter):
 
 def test_mig_util_omits_gpus_with_no_readable_slice(reporter):
     instances = {0: 0, 21: 1}
-    text = "GPU-I 0   0.250  0 0 0 0\nGPU-I 21  N/A  N/A N/A N/A N/A\n"
+    text = "GPU-CI 0   0.250  0 0 0 0\nGPU-CI 21  N/A  N/A N/A N/A N/A\n"
     assert reporter.parse_mig_util(text, instances) == {0: 25.0}
 
 
@@ -1175,10 +1178,10 @@ def test_query_mig_leaves_null_when_dcgm_fails(reporter, monkeypatch):
 
 
 def test_mig_util_skips_short_and_partial_rows(reporter):
-    text = ("GPU-I 0   0.12345 0 0 0 0\n"
-            "GPU-I 0   0.5\n"                     # truncated row still counts
-            "GPU-I 0\n"                           # no value: skipped
-            "GPU-I 0   N/A    0.900 0 0 0\n"      # GRACT unread: skipped
+    text = ("GPU-CI 0   0.12345 0 0 0 0\n"
+            "GPU-CI 0   0.5\n"                    # truncated row still counts
+            "GPU-CI 0\n"                          # no value: skipped
+            "GPU-CI 0   N/A    0.900 0 0 0\n"     # GRACT unread: skipped
             "GPU 0     0.900  0 0 0 0\n")         # whole-GPU row: ignored
     assert reporter.parse_mig_util(text, {0: 0}) == {0: 31.17}
 
@@ -1198,7 +1201,7 @@ def test_query_mig_util_runs_discovery_then_dmon_on_the_slices(reporter, monkeyp
     assert calls == [
         ["dcgmi", "discovery", "-c"],
         ["dcgmi", "dmon", "-e", "1001,1002,1003,1004,1005",
-         "-c", "3", "-d", "1000", "-i", "i:0,i:1,i:21,i:22"],
+         "-c", "3", "-d", "1000", "-i", "c:10,c:11,c:31,c:32"],
     ]
 
 
@@ -1242,13 +1245,19 @@ def test_query_mig_util_returns_zero_without_compute_instances(reporter, monkeyp
     assert reporter.query_mig_util() == ({}, 0)
 
 
-def test_query_mig_util_keeps_the_count_without_gpu_instance_rows(reporter, monkeypatch):
-    # The CI count is still known when the GPU-instance mapping cannot be parsed.
+def test_query_mig_util_keeps_the_count_without_entity_ids(reporter, monkeypatch):
+    # The CI count is still known when the rows carry no entity IDs to query.
     discovery = ("| GPU 0             | GPU GPU-x (EntityID: 0)         |\n"
-                 "|    -> CI 0/3/0    | Compute Instance (EntityID: 0)      |\n")
-    monkeypatch.setattr(reporter.subprocess, "run",
-                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, discovery, ""))
+                 "|    -> CI 0/3/0    | Compute Instance                    |\n")
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, discovery, "")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
     assert reporter.query_mig_util() == ({}, 1)
+    assert calls == [["dcgmi", "discovery", "-c"]]
 
 
 def test_parse_dcgm_discovery_ignores_text_outside_table_rows(reporter):
@@ -1258,21 +1267,30 @@ def test_parse_dcgm_discovery_ignores_text_outside_table_rows(reporter):
 
 def test_query_mig_util_counts_compute_instances_not_gpu_instances(reporter, monkeypatch):
     # One GPU instance holding two compute instances: the slice count follows
-    # the CI entries (what the old query counted); the I entries still map
-    # the dmon IDs.
+    # the CI entries (what the old query counted) and both are sampled.
     discovery = (
         "| GPU 0             | GPU GPU-x (EntityID: 0)         |\n"
         "| -> I 0/3          | GPU Instance (EntityID: 0)         |\n"
-        "|    -> CI 0/3/0    | Compute Instance (EntityID: 0)      |\n"
-        "|    -> CI 0/3/1    | Compute Instance (EntityID: 1)      |\n"
+        "|    -> CI 0/3/0    | Compute Instance (EntityID: 10)     |\n"
+        "|    -> CI 0/3/1    | Compute Instance (EntityID: 11)     |\n"
     )
+    calls = []
 
     def fake_run(cmd, **kw):
+        calls.append(cmd)
         out = discovery if cmd[1] == "discovery" else DCGM_DMON_FIXTURE
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     monkeypatch.setattr(reporter.subprocess, "run", fake_run)
-    assert reporter.query_mig_util() == ({0: 90.0}, 2)
+    assert reporter.query_mig_util() == ({0: 50.0}, 2)
+    assert calls[1][-1] == "c:10,c:11"
+
+
+def test_mig_util_ignores_gpu_instance_rows(reporter):
+    # DCGM 4.7 started on driver 595 reads every GPU-instance field as N/A,
+    # so only compute-instance rows are queried and parsed.
+    text = "GPU-I 0   0.900  0 0 0 0\nGPU-CI 0   0.100  0 0 0 0\n"
+    assert reporter.parse_mig_util(text, {0: 0}) == {0: 10.0}
 
 
 def test_query_mig_util_dmon_failure_keeps_the_discovery_count(reporter, monkeypatch, capsys):
@@ -1290,7 +1308,7 @@ def test_query_mig_util_dmon_failure_keeps_the_discovery_count(reporter, monkeyp
 
 def test_query_mig_util_bad_dmon_output_keeps_the_discovery_count(reporter, monkeypatch):
     def fake_run(cmd, **kw):
-        out = DCGM_DISCOVERY_FIXTURE if cmd[1] == "discovery" else "GPU-I nope 0.5\n"
+        out = DCGM_DISCOVERY_FIXTURE if cmd[1] == "discovery" else "GPU-CI nope 0.5\n"
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     monkeypatch.setattr(reporter.subprocess, "run", fake_run)
@@ -1453,3 +1471,90 @@ def test_dead_memory_starts_over_from_a_damaged_state_file(reporter, monkeypatch
                        live_pids=set())
     assert reporter.query_dead_proc_memory(str(state)) == {0: 40.0, 1: 0.0}
     assert state.read_text() == "GPU-a 7 1\nGPU-a 9 3"
+
+
+def test_parse_fabric_output_accepts_driver_570_prefixed_fields_and_mig(reporter):
+    smi_570 = "\n".join(
+        f"{i}, state  Completed, status Success" for i in range(8)
+    )
+    assert reporter.parse_fabric_output(10000, "", "", smi_570) == (True, None)
+
+
+def test_parse_fabric_output_accepts_driver_595_mig_output(reporter):
+    smi_595 = "\n".join(
+        f"{i}, Completed, Success, N/A, N/A, N/A, N/A, N/A" for i in range(8)
+    )
+    nvlink_mig = "\n".join(
+        f"GPU {i}: NVIDIA H200 (UUID: GPU-{i})\n"
+        "Nvlink queries are not supported for Devices in MIG mode"
+        for i in range(8)
+    )
+    assert reporter.parse_fabric_output(10000, "", nvlink_mig, smi_595) == (True, None)
+
+
+def test_parse_fabric_output_flags_bad_state_inactive_nvlink_and_recurring_fm_refusals(reporter):
+    smi = "0, state  In Progress, status N/A\n1, state  Completed, status Success\n"
+    nvlink = (
+        "GPU 0: NVIDIA H200 (UUID: GPU-0)\n"
+        "         Link 0: 50 GB/s\n"
+        "         Link 1: <inactive>\n"
+        "         Link 2: Sleep\n"
+    )
+    # Two refusals 120s apart inside the 1h window confirm a real FM loss.
+    dmesg = (
+        "[9500.0] NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "[9620.0] NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    ok, err = reporter.parse_fabric_output(10000, dmesg, nvlink, smi)
+    assert ok is False
+    assert "NV_ERR_FABRIC_MANAGER_NOT_PRESENT 6 min ago" in err
+    assert "GPU 0 1 of 3 NVLinks inactive" in err
+    assert "GPU 0 fabric state In Progress" in err
+
+
+def test_parse_fabric_output_ignores_single_fm_refusal_blip(reporter):
+    smi = "0, Completed, Success, Healthy, Full, False, False, False\n"
+    # Two lines 10s apart (< 60s span) do not trip the rule.
+    dmesg = (
+        "[9900.0] NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "[9910.0] NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(10000, dmesg, "", smi) == (True, None)
+
+
+def test_query_fabric_falls_back_to_basic_fields_on_570_driver(reporter, monkeypatch, tmp_path):
+    uptime = tmp_path / "uptime"
+    uptime.write_text("12345.67 999.0\n")
+    monkeypatch.setattr(reporter, "PROC_UPTIME", str(uptime))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "dmesg":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["nvidia-smi", "nvlink"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "fabric.health.summary" in cmd[1]:
+            return subprocess.CompletedProcess(
+                cmd, 2, 'Field "fabric.health.summary" is not a valid field to query.\n', ""
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, "0, state  Completed, status Success\n", ""
+        )
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_fabric() == (True, None)
+    assert len(calls) == 4
+
+
+def test_query_fabric_raises_when_dmesg_fails(reporter, monkeypatch, tmp_path):
+    uptime = tmp_path / "uptime"
+    uptime.write_text("12345.67 999.0\n")
+    monkeypatch.setattr(reporter, "PROC_UPTIME", str(uptime))
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="dmesg failed"):
+        reporter.query_fabric()

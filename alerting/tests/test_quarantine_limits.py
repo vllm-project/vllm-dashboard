@@ -101,9 +101,9 @@ def test_a_pool_keeps_at_most_a_quarter_out() -> None:
         "host-3": ("held", "pool_cap"),
     }
     assert texts(result)[-1] == (
-        ":double_vertical_bar: *Quarantine held* (pool cap) — `host-3` keeps "
-        "serving and is quarantined once a slot frees if this still holds: "
-        "the GPU query hung on 2 consecutive checks"
+        ":double_vertical_bar: *Quarantine held* — `host-3` keeps serving\n"
+        "Held (pool cap): will be quarantined once a slot frees if this still "
+        "holds: the GPU query hung on 2 consecutive checks"
     )
 
 
@@ -404,7 +404,7 @@ def test_the_breaker_holds_every_new_quarantine_and_posts_once() -> None:
         ":warning: *Quarantine detector suspect* — 4 new quarantines within an hour"
     )
     assert post.endswith(
-        "(limit 3), so none from this scan were applied. "
+        "(limit 3)\nNone from this scan were applied. "
         "Held: `host-1`, `host-2`, `host-3`, `host-4`"
         "\nThey stay held while their decisions stand: a person needs to check "
         "the detector, or what these hosts share."
@@ -457,7 +457,7 @@ def test_the_breaker_window_runs_from_the_command_and_includes_the_hour() -> Non
     # The rest are the out hosts' own actuator notices.
     assert texts(result)[0] == (
         ":warning: *Quarantine detector suspect* — 4 new quarantines within an "
-        "hour (limit 3), so none from this scan were applied. Held: `host-1`"
+        "hour (limit 3)\nNone from this scan were applied. Held: `host-1`"
         "\nThey stay held while their decisions stand: a person needs to check "
         "the detector, or what these hosts share."
     )
@@ -475,7 +475,7 @@ def test_a_held_quarantine_goes_ahead_once_a_slot_frees() -> None:
     assert change.patch["stage"] == "quarantining"
     assert texts(freed) == [
         ":construction: *Quarantine* — `host-2` will be quarantined once its "
-        "running jobs finish: the GPU query hung on 2 consecutive checks"
+        "running jobs finish\nthe GPU query hung on 2 consecutive checks"
     ]
 
 
@@ -490,7 +490,8 @@ def test_a_dry_run_switched_off_is_held_by_the_limits() -> None:
     assert change.patch["stage"] == "held"
     assert change.patch["held_reason"] == "pool_cap"
     assert texts(result)[0].startswith(
-        ":double_vertical_bar: *Quarantine held* (pool cap) — `host-2`"
+        ":double_vertical_bar: *Quarantine held* — `host-2` keeps serving\n"
+        "Held (pool cap):"
     )
 
 
@@ -519,7 +520,7 @@ def test_dry_run_posts_what_the_limits_would_do() -> None:
     [would] = result.opened
     assert would.details["stage"] == "would"
     assert texts(result) == [
-        ":eyes: *Quarantine (dry run)* — would quarantine `host-2`: the GPU query "
+        ":eyes: *Quarantine (dry run)* — would quarantine `host-2`\nthe GPU query "
         "hung on 2 consecutive checks (would be held: pool cap)"
     ]
 
@@ -617,7 +618,7 @@ def test_a_repeat_says_so_while_held_and_in_dry_run() -> None:
     assert texts(held)[0].endswith(REPEAT_NOTE)
     dry = again(resolve_plan, NOW, live=False)
     assert texts(dry) == [
-        ":eyes: *Quarantine (dry run)* — would quarantine `host-1`: the GPU query "
+        ":eyes: *Quarantine (dry run)* — would quarantine `host-1`\nthe GPU query "
         "hung on 2 consecutive checks (again within 7 days of a resolve: would "
         "page a person)"
     ]
@@ -1092,3 +1093,127 @@ def test_a_resolve_waiting_on_a_reading_still_holds_a_cap_slot() -> None:
         [decision("host-2")], {"pool-a": 4}, [episode("host-1", "resolve_requested")]
     )
     assert opened(result) == {"host-2": ("held", "pool_cap")}
+
+
+def node_scan(
+    decisions: list[QuarantineDecision],
+    nodes: int,
+    *,
+    idle: tuple[int, ...] = (),
+    read_age: timedelta = timedelta(seconds=30),
+    serving: bool | None = False,
+    open_episodes: list[InfraAlertEpisode] = [],
+    live: bool = True,
+) -> InfraScanPlan:
+    """One scan of a pool of `nodes` Kubernetes nodes (node-1..), where
+    the `idle` ones last reported `serving` (cordoned or NotReady when False)
+    in a reading `read_age` old; the others report they can take jobs."""
+    return plan_infra_scan(
+        now=NOW,
+        thresholds={},
+        expected_hosts=frozenset(),
+        latest_reports={},
+        disk_mounts=[],
+        gpu_temperatures=[],
+        gpu_dead_memory=[],
+        gpu_counts=[],
+        states={},
+        open_episodes={(e.alert_type, e.subject_key): e for e in open_episodes},
+        quarantine_decisions=decisions,
+        quarantine_live_clusters=frozenset({"h200"} if live else ()),
+        pools={f"node-{n}": ("h200", "pool-a") for n in range(1, nodes + 1)},
+        host_faults=[
+            HostFaultObservation(
+                hostname=f"node-{n}",
+                gpu_query_hung=False,
+                network_probes=None,
+                root_owned_slots=None,
+                reported_at=NOW - (read_age if n in idle else timedelta(seconds=30)),
+                serving=serving if n in idle else True,
+            )
+            for n in range(1, nodes + 1)
+        ],
+    )
+
+
+def test_nodes_a_person_cordoned_are_not_serving_hosts_of_their_pool() -> None:
+    # Four nodes, three cordoned by hand: node-1 is the last one taking jobs.
+    held = {"node-1": ("held", "last_host")}
+    assert opened(node_scan([decision("node-1")], 4, idle=(2, 3, 4))) == held
+    # A reading older than READING_MAX_AGE shrinks nothing, nor does a node
+    # that reports no conditions or reports it can take jobs.
+    out = {"node-1": ("quarantining", None)}
+    for seconds, expected in [(60, held), (61, out)]:
+        age = timedelta(seconds=seconds)
+        result = node_scan([decision("node-1")], 4, idle=(2, 3, 4), read_age=age)
+        assert opened(result) == expected
+    for serving in (None, True):
+        result = node_scan([decision("node-1")], 4, idle=(2, 3, 4), serving=serving)
+        assert opened(result) == out
+
+
+def test_a_fault_on_a_hand_cordoned_node_takes_no_serving_slot() -> None:
+    # node-1 is cordoned by hand and faulty; node-2 is serving and faulty.
+    # Three nodes serve, so the cap is one: node-2 still goes.
+    result = node_scan([decision("node-1"), decision("node-2")], 4, idle=(1,))
+    assert opened(result) == {
+        "node-1": ("quarantining", None),
+        "node-2": ("quarantining", None),
+    }
+    marks = {e.subject_key: e.details.get("out_of_ci") for e in result.opened}
+    assert marks == {"node-1": True, "node-2": None}
+
+
+def test_a_node_we_cordoned_still_counts_in_its_pool_and_as_taken() -> None:
+    # node-8 is out by our quarantine, so it reports cordoned too. Eight
+    # nodes: the cap stays two with one taken, so node-1 still goes.
+    ours = episode("node-8", "quarantined")
+    result = node_scan([decision("node-1")], 8, idle=(8,), open_episodes=[ours])
+    assert opened(result) == {"node-1": ("quarantining", None)}
+    # With a second node already out, the cap of two is used up.
+    also = episode("node-7", "quarantined")
+    result = node_scan(
+        [decision("node-1")], 8, idle=(7, 8), open_episodes=[ours, also]
+    )
+    assert opened(result) == {"node-1": ("held", "pool_cap")}
+
+
+def would(result: InfraScanPlan) -> dict[str, object]:
+    """Each dry-run episode a scan opened and the limit it would have hit."""
+    return {
+        e.subject_key: e.details.get("would_hold")
+        for e in result.opened
+        if e.details["stage"] == "would"
+    }
+
+
+def test_a_dry_run_episode_follows_its_node_as_it_is_now() -> None:
+    # Dry run, four nodes. node-2 gets its episode while cordoned by hand.
+    first = node_scan([decision("node-2")], 4, idle=(2,), live=False)
+    assert would(first) == {"node-2": None}
+    [cordoned] = first.opened
+    # While it stays cordoned it takes no slot: node-1 would go too.
+    again = node_scan(
+        [decision("node-1")], 4, idle=(2,), live=False, open_episodes=[cordoned]
+    )
+    assert would(again) == {"node-1": None}
+    # Uncordoned, it serves again and is the one node the cap lets out.
+    back = node_scan([decision("node-1")], 4, live=False, open_episodes=[cordoned])
+    assert would(back) == {"node-1": "pool_cap"}
+    # The other way round: an episode opened while serving stops counting
+    # once a person cordons the node.
+    opened_serving = node_scan([decision("node-2")], 4, live=False)
+    [serving] = opened_serving.opened
+    later = node_scan(
+        [decision("node-1")], 4, idle=(2,), live=False, open_episodes=[serving]
+    )
+    assert would(later) == {"node-1": None}
+
+
+def test_a_real_quarantine_keeps_what_it_was_when_it_went_out() -> None:
+    # node-2 was quarantined while cordoned by hand (marked out of CI). Its
+    # mark stands after the person uncordons it: it still takes no slot.
+    marked = episode("node-2", "quarantined")
+    marked.details["out_of_ci"] = True
+    result = node_scan([decision("node-1")], 4, open_episodes=[marked])
+    assert opened(result) == {"node-1": ("quarantining", None)}
