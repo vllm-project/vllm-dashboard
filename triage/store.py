@@ -15,7 +15,7 @@ from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
 from typing import Any
 
-from alerting.ports import NotificationIntent
+from alerting.ports import DeliveryMode, NotificationIntent
 from alerting.postgres import PostgresAlertStore
 
 from triage.ci import MAIN_RECENT_DAYS, MainJobs
@@ -1136,8 +1136,37 @@ class PostgresTriageStore(PostgresAlertStore):
 
     # --- digests -------------------------------------------------------------
 
-    def unnotified_assignments(self, maintainer: str) -> list[DigestEntry]:
+    @staticmethod
+    def _digest_filter(c: Any, maintainer: str, required: bool) -> tuple[str, tuple[str, ...]]:
+        """Only send current, high-relevance primary assignments in P0/P1."""
+        if not required:
+            return "", ()
+        from triage.config import default_config
+
+        row = c.execute(
+            "SELECT rules FROM triage_maintainers WHERE github_login = %s AND active", (maintainer,),
+        ).fetchone()
+        if not row:
+            return "AND false", ()
+        rules = row[0] or {}
+        policy = invalidation_hash(rules.get("natural_language", ""), rules.get("language", "en"))
+        return (f"""AND i.in_scope AND i.extraction_status = 'done'
+                     AND a.role = 'primary' AND s.band IN ('page', 'route')
+                     AND r.relevance = 'high' AND r.content_hash = i.content_hash
+                     AND r.profile_hash = %s AND e.content_hash = i.content_hash
+                     AND e.prompt_version = %s AND s.scoring_version = %s
+                     AND NOT (i.kind = 'pr' AND lower(COALESCE(i.author, '')) = lower(a.maintainer))
+                     AND NOT EXISTS (SELECT 1 FROM triage_actions x WHERE x.item_key = a.item_key
+                       AND x.undone_at IS NULL AND (x.action IN ('drop', 'slop')
+                         OR (x.action = 'not_mine' AND x.actor = a.maintainer)))
+                     AND NOT {_fixed_by_merged('i')}""",
+                (policy, PROMPT_VERSION, default_config().version))
+
+    def unnotified_assignments(
+        self, maintainer: str, *, require_current_relevance: bool = False,
+    ) -> list[DigestEntry]:
         with self._connection_factory() as c:
+            guard, params = self._digest_filter(c, maintainer, require_current_relevance)
             rows = c.execute(
                 f"""SELECT a.id, i.item_key, i.title, i.html_url, s.score, s.band,
                           COALESCE(e.facets->>'summary', ''), a.reason, COALESCE(r.reason_local, ''),
@@ -1151,8 +1180,9 @@ class PostgresTriageStore(PostgresAlertStore):
                    LEFT JOIN triage_relevance r ON r.item_key = a.item_key AND r.maintainer = a.maintainer
                    WHERE a.maintainer = %s AND a.status = 'open' AND a.notified_at IS NULL
                      AND i.state = 'open'
-                   ORDER BY s.score DESC""",
-                (maintainer,),
+                     {guard}
+                   ORDER BY s.score DESC, a.assigned_at, a.id""",
+                (maintainer, *params),
             ).fetchall()
         return [
             DigestEntry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], list((r[7] or {}).get("matched", [])), r[8],
@@ -1163,7 +1193,7 @@ class PostgresTriageStore(PostgresAlertStore):
         ]
 
     def waiting_assignments(
-        self, maintainer: str, *, assigned_before: datetime, limit: int
+        self, maintainer: str, *, assigned_before: datetime, limit: int, require_current_relevance: bool = False,
     ) -> tuple[list[DigestEntry], int]:
         """Reminders: the maintainer's open assignments already sent once
         (notified_at set) and assigned before `assigned_before`, oldest
@@ -1172,6 +1202,7 @@ class PostgresTriageStore(PostgresAlertStore):
         taken (acked or done), and issues a merged PR fixes (they wait for
         GitHub to close them, not for the maintainer)."""
         with self._connection_factory() as c:
+            guard, params = self._digest_filter(c, maintainer, require_current_relevance)
             rows = c.execute(
                 f"""SELECT a.id, i.item_key, i.title, i.html_url, s.score, s.band,
                           COALESCE(e.facets->>'summary', ''), a.reason, COALESCE(r.reason_local, ''),
@@ -1190,9 +1221,10 @@ class PostgresTriageStore(PostgresAlertStore):
                      AND NOT EXISTS (SELECT 1 FROM triage_actions x WHERE x.item_key = a.item_key
                                      AND x.action IN ('drop', 'slop') AND x.undone_at IS NULL)
                      AND NOT {_fixed_by_merged('i')}
+                     {guard}
                    ORDER BY a.assigned_at, a.id
                    LIMIT %s""",
-                (maintainer, assigned_before, limit),
+                (maintainer, assigned_before, *params, limit),
             ).fetchall()
         entries = [
             DigestEntry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], list((r[7] or {}).get("matched", [])), r[8],
@@ -1282,7 +1314,7 @@ class PostgresTriageStore(PostgresAlertStore):
                 self._enqueue(c, notification, next_attempt_at=now)
                 for part in continuations or []:
                     self._enqueue(c, part, next_attempt_at=now)
-                if assignment_ids:
+                if assignment_ids and notification.delivery_mode == DeliveryMode.LIVE:
                     c.execute(
                         "UPDATE triage_assignments SET notified_at = %s WHERE id = ANY(%s)",
                         (now, assignment_ids),
@@ -1309,7 +1341,7 @@ class PostgresTriageStore(PostgresAlertStore):
         outside `active_maintainers`.
 
         Maintained by `triage-route` so `relevance_queue` (running under the
-        restricted `triage_extractor` role) skips owned/suppressed items without
+        restricted `triage_extractor` role) refreshes unacked digest owners without
         needing read access to `triage_assignments` or `triage_actions`.
         """
         logins = sorted({m.lower() for m in active_maintainers})
@@ -1347,17 +1379,25 @@ class PostgresTriageStore(PostgresAlertStore):
                                        WHERE lower(g.login) = ANY(%s)
                                    )
                                ), false)
-                           ) AS want
+                           ) AS want,
+                           ARRAY(SELECT a.maintainer FROM triage_assignments a
+                             WHERE a.item_key = s.item_key AND a.role = 'primary' AND a.status = 'open'
+                               AND lower(a.maintainer) = ANY(%s)
+                               AND i.in_scope AND i.state = 'open' AND s.band IN ('page', 'route')
+                               AND NOT EXISTS (SELECT 1 FROM triage_actions x WHERE x.item_key = s.item_key
+                                 AND x.undone_at IS NULL AND (x.action IN ('drop', 'slop')
+                                   OR (x.action = 'not_mine' AND x.actor = a.maintainer)))) AS digest_owners
                     FROM triage_scores s
                     JOIN triage_items i ON i.item_key = s.item_key
                 )
                 UPDATE triage_scores s
-                SET needs_relevance = target.want
+                SET needs_relevance = target.want, digest_owners = target.digest_owners
                 FROM target
                 WHERE s.item_key = target.item_key
-                  AND s.needs_relevance IS DISTINCT FROM target.want
+                  AND (s.needs_relevance IS DISTINCT FROM target.want
+                       OR s.digest_owners IS DISTINCT FROM target.digest_owners)
                 """,
-                (logins,),
+                (logins, logins),
             ).rowcount
         return int(updated or 0)
 
@@ -1481,23 +1521,24 @@ class PostgresTriageStore(PostgresAlertStore):
                        COALESCE((SELECT jsonb_object_agg(r.maintainer, r.profile_hash)
                                  FROM triage_relevance r
                                  WHERE r.item_key = i.item_key AND r.content_hash = i.content_hash),
-                                '{}'::jsonb)
+                                '{}'::jsonb), s.needs_relevance, s.digest_owners
                 FROM triage_items i
                 JOIN triage_scores s USING (item_key)
                 JOIN triage_extractions e ON e.id = s.extraction_id
                 WHERE i.in_scope AND i.state = 'open' AND s.score >= %s
-                  AND s.needs_relevance
+                  AND (s.needs_relevance OR cardinality(s.digest_owners) > 0)
+                  AND e.prompt_version = %s
                   AND e.content_hash = i.content_hash
                 ORDER BY s.score DESC, i.gh_created_at DESC
                 """,
-                (min_score,),
+                (min_score, PROMPT_VERSION),
             ).fetchall()
         tasks: list[RelevanceTask] = []
-        for key, kind, title, facets, chash, files, prepass, author, judged in rows:
+        for key, kind, title, facets, chash, files, prepass, author, judged, needs_routing, owners in rows:
             author_lower = str(author or "").lower()
             todo = [
                 login for login, h in profiles.items()
-                if judged.get(login) != h and not (kind == "pr" and author_lower and login.lower() == author_lower)
+                if (needs_routing or login in owners) and judged.get(login) != h and not (kind == "pr" and author_lower and login.lower() == author_lower)
             ]
             if todo:
                 paths = [f["path"] for f in (files or []) if isinstance(f, dict) and f.get("path")]

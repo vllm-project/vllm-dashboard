@@ -83,6 +83,7 @@ def build_runtime(consumer: str) -> tuple[AlertingRuntime, ScheduledCommand]:
         handler = RouteHandler(  # type: ignore[assignment]
             store=store, config=config, clock=clock, delivery_mode=mode,
             maintainers_source=lambda: fetch_main_files(token),
+            allow_immediate=os.environ.get("TRIAGE_IMMEDIATE_ENABLED") == "1",
             github=GitHubClient(token, min_remaining=1) if token else None,
         )
     elif consumer == "triage-extract":

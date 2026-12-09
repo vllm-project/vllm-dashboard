@@ -20,6 +20,7 @@ dev = [
     "types-PyYAML",
     "psycopg[binary]>=3.2",
     "ruff==0.14.0",
+    "graphql-core>=3.2,<4",
 ]
 
 [tool.uv.sources]

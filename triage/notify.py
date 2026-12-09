@@ -550,6 +550,19 @@ def maintainer_digest(
     )
 
 
+def digest_assignment_ids(notification: NotificationIntent, entries: list[DigestEntry]) -> list[int]:
+    """Only consume assignments visibly represented in the rendered message.
+
+    Nested fixes count only when their GitHub link is shown; overflow and
+    context-only fixes do not consume assignments.
+    """
+    sections = [b for b in notification.payload["blocks"] if b.get("block_id", "").startswith("triage:item:")]
+    roots = {b["block_id"].removeprefix("triage:item:") for b in sections}
+    text = "\n".join(b["text"]["text"] for b in sections)
+    return [e.assignment_id for e in entries if e.item_key in roots or
+            _link(e.html_url, "#" + e.item_key.rsplit("#", 1)[-1]) in text]
+
+
 def split_digest(notification: NotificationIntent) -> list[NotificationIntent]:
     """Defensive splitting for older/custom payloads that outgrow Slack.
 

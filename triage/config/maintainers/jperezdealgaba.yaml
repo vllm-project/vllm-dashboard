@@ -1,10 +1,11 @@
 # Juan Pérez de Algaba. Beta tester; drafted 2026-11-18 from their vLLM history (170 PRs
 # authored, 10 reviewed since May). Edit freely; see README.md in this folder.
 github_login: jperezdealgaba
-# slack_user_id: U0AHWGQ0F8B   # found in vllm-dev Slack; Kevin to confirm before it's used
+slack_user_id: U0AHWGQ0F8B
 min_score: 40
 capacity_per_week: 10
-notify_mode: "off"         # no Slack yet: items show on the dashboard (My list) only
+notify_mode: digest
+digest_hour: 9
 timezone: Europe/Amsterdam
 
 notes: |

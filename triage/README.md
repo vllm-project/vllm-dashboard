@@ -364,6 +364,9 @@ Every route run, before routing (`store.follow_github`):
 
 ### 8. Notifications and Slack
 
+See the [daily delivery runbook](docs/daily-delivery.md) for the pilot roster,
+readiness checks, cutover switches, and message history.
+
 | Message | When | To |
 |---|---|---|
 | **P0 DM** | when assigned (also every assignment for `notify_mode: immediate`) | primary and backup |
