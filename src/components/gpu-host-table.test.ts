@@ -94,13 +94,112 @@ function render(
 test("a fresh host renders a health dot, hostname, and metric bars", () => {
   const markup = render([hostRow()], [hostLatest()]);
 
-  assert.match(markup, /aria-label="Status: fresh"/);
+  assert.match(markup, /bg-emerald-500[^>]*title="fresh" aria-label="Status: fresh"/);
   assert.match(markup, /h200-ci-1/);
   assert.doesNotMatch(markup, /Stale|Unreporting/);
   // CPU 42%, RAM 37.5% -> 38%, disk 40%.
   assert.match(markup, />42%</);
   assert.match(markup, />38%</);
   assert.match(markup, />40%</);
+});
+
+test("a fresh cordoned node shows a yellow dot without dimming the row", () => {
+  const markup = render(
+    [hostRow({ hostname: "gpu-node-1" })],
+    [
+      hostLatest({
+        hostname: "gpu-node-1",
+        node_conditions: {
+          ready: true,
+          disk_pressure: false,
+          memory_pressure: false,
+          pid_pressure: false,
+          unschedulable: true,
+        },
+      }),
+    ],
+  );
+
+  assert.match(markup, /bg-amber-500[^>]*title="cordoned" aria-label="Status: cordoned"/);
+  assert.doesNotMatch(markup, /aria-label="Status: fresh"/);
+  assert.doesNotMatch(markup, /opacity-50/);
+  assert.doesNotMatch(markup, /Stale|Unreporting/);
+  assert.match(markup, />just now</);
+});
+
+test("a fresh uncordoned node keeps the green dot", () => {
+  const markup = render(
+    [hostRow({ hostname: "gpu-node-2" })],
+    [
+      hostLatest({
+        hostname: "gpu-node-2",
+        node_conditions: {
+          ready: true,
+          disk_pressure: false,
+          memory_pressure: false,
+          pid_pressure: false,
+          unschedulable: false,
+        },
+      }),
+    ],
+  );
+
+  assert.match(markup, /bg-emerald-500[^>]*title="fresh" aria-label="Status: fresh"/);
+});
+
+test("a cordoned node that stops reporting still shows stale or unreporting", () => {
+  const cordoned = {
+    ready: true,
+    disk_pressure: false,
+    memory_pressure: false,
+    pid_pressure: false,
+    unschedulable: true,
+  };
+  const markup = render(
+    [
+      hostRow({
+        hostname: "gpu-node-stale",
+        lastSeen: "2026-09-02T18:58:00.000Z",
+      }),
+      hostRow({
+        hostname: "gpu-node-dead",
+        lastSeen: "2026-09-02T18:40:00.000Z",
+      }),
+    ],
+    [
+      hostLatest({ hostname: "gpu-node-stale", node_conditions: cordoned }),
+      hostLatest({ hostname: "gpu-node-dead", node_conditions: cordoned }),
+    ],
+  );
+
+  assert.match(markup, /bg-amber-500[^>]*title="stale" aria-label="Status: stale"/);
+  assert.match(markup, /bg-red-500[^>]*title="unreporting" aria-label="Status: unreporting"/);
+  assert.doesNotMatch(markup, /aria-label="Status: cordoned"/);
+  assert.match(markup, />Stale</);
+  assert.match(markup, />Unreporting</);
+});
+
+test("initial render with now=0 still shows a yellow dot for a cordoned node", () => {
+  const markup = renderToStaticMarkup(
+    createElement(GpuHostTable, {
+      hostRows: [hostRow({ hostname: "gpu-node-1" })],
+      hosts: [
+        hostLatest({
+          hostname: "gpu-node-1",
+          node_conditions: {
+            ready: true,
+            disk_pressure: false,
+            memory_pressure: false,
+            pid_pressure: false,
+            unschedulable: true,
+          },
+        }),
+      ],
+      now: 0,
+    }),
+  );
+
+  assert.match(markup, /bg-amber-500[^>]*title="cordoned" aria-label="Status: cordoned"/);
 });
 
 test("stale and unreporting hosts keep their badges and dot colors", () => {

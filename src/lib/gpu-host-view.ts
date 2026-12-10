@@ -7,6 +7,7 @@ export const HOST_STALE_MINUTES = 5;
 export const HOST_UNREPORTING_MINUTES = 10;
 
 export type HostReportStatus = "fresh" | "stale" | "unreporting";
+export type HostHealthDotStatus = HostReportStatus | "cordoned";
 
 /**
  * Freshness of a host's newest report. "Unreporting" says only that no report
@@ -17,6 +18,19 @@ export function hostReportStatus(minutesAgo: number): HostReportStatus {
   if (minutesAgo > HOST_UNREPORTING_MINUTES) return "unreporting";
   if (minutesAgo > HOST_STALE_MINUTES) return "stale";
   return "fresh";
+}
+
+/**
+ * Dot status in the host summary table. Reporting silence takes precedence
+ * over a Kubernetes cordon so a silent cordoned node keeps its stale/red
+ * indicator; a fresh cordoned node shows yellow instead of green.
+ */
+export function hostHealthDotStatus(
+  reportStatus: HostReportStatus,
+  cordoned: boolean,
+): HostHealthDotStatus {
+  if (reportStatus !== "fresh") return reportStatus;
+  return cordoned ? "cordoned" : "fresh";
 }
 
 export interface HostGpuRow {
