@@ -46,7 +46,7 @@ _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{2,}")
 # profile (daily), so it changes the profile hash at most once a day.
 FEEDBACK_WINDOW = timedelta(days=60)
 FEEDBACK_LIMIT = 15
-FEEDBACK_KINDS = ("declined", "took")
+FEEDBACK_KINDS = ("declined", "took", "engaged")
 
 SYSTEM = """You decide which vLLM maintainers an issue or pull request is relevant to, judged by what each maintainer actually works on: their recent authored and reviewed PRs, and their own notes.
 
@@ -162,6 +162,11 @@ def render_profiles(profiles: list[MaintainerProfile]) -> str:
         titles = feedback_titles(p.feedback)
         lines += [f"said not mine: {escape(t)}" for t in titles["declined"]]
         lines += [f"took: {escape(t)}" for t in titles["took"]]
+        if titles["engaged"]:
+            lines.append("GitHub engagement is supporting context, not proof of ownership or approval. "
+                         "It must not override exclusions or a said-not-mine decision. "
+                         "Absence of engagement is not negative feedback.")
+            lines += [f"commented or reviewed: {escape(t)}" for t in titles["engaged"]]
         lines.append("</maintainer>")
         blocks.append("\n".join(lines))
     return SYSTEM + "\n\n".join(blocks)

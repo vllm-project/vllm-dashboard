@@ -77,6 +77,8 @@ def build_runtime(consumer: str) -> tuple[AlertingRuntime, ScheduledCommand]:
             config=config, clock=clock,
             buildkite=BuildkiteRestClient(token=buildkite_token) if buildkite_token else None,
             reextract_cooldown=timedelta(hours=max(0.0, cooldown_hours)),
+            engagement_github=GitHubClient(_required_environment("GITHUB_TOKEN")),
+            engagement_limit=int(os.environ.get("TRIAGE_ENGAGEMENT_PER_RUN", "15")),
         )
     elif consumer == "triage-route":
         token = os.environ.get("GITHUB_TOKEN")

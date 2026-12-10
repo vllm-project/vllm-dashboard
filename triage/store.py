@@ -1025,8 +1025,12 @@ class PostgresTriageStore(PostgresAlertStore):
     ) -> None:
         """Assignments for one or more items (an item and the group members
         that follow it) in one transaction."""
+        from triage.engagement import link_delivery
+
         with self._connection_factory() as c:
             with c.transaction():
+                notifications: list[tuple[NotificationIntent, str]] = []
+                new_ids: list[int] = []
                 for item_key, score, assignments in routes:
                     for a in assignments:
                         row = c.execute(
@@ -1037,6 +1041,8 @@ class PostgresTriageStore(PostgresAlertStore):
                             (item_key, a.maintainer, a.role, json.dumps(a.reason), score, now,
                              now if a.notification or a.notified else None),
                         ).fetchone()
+                        if row:
+                            new_ids.append(row[0])
                         if row and a.role == "primary":
                             c.execute(
                                 "UPDATE triage_scores SET unowned_reason = NULL WHERE item_key = %s",
@@ -1044,6 +1050,14 @@ class PostgresTriageStore(PostgresAlertStore):
                             )
                         if row and a.notification:
                             self._enqueue(c, a.notification, next_attempt_at=now)
+                            notifications.append((a.notification, a.maintainer))
+                # Group members may be inserted after the root's immediate DM.
+                for notification, maintainer in notifications:
+                    ids = c.execute(
+                        "SELECT id FROM triage_assignments WHERE id = ANY(%s) AND maintainer = %s",
+                        (new_ids, maintainer),
+                    ).fetchall()
+                    link_delivery(c, notification.delivery_id, notification.payload, [r[0] for r in ids])
 
     def save_unowned_reasons(self, reasons: dict[str, dict[str, Any] | None]) -> None:
         """Persist router-computed `unowned_reason` on `triage_scores`."""
@@ -1303,6 +1317,8 @@ class PostgresTriageStore(PostgresAlertStore):
         timer fired twice in the same hour, or a rerun) nothing changes and
         this returns False: the outbox would drop the duplicate anyway, and
         marking items notified without sending them would lose them."""
+        from triage.engagement import link_delivery
+
         with self._connection_factory() as c:
             with c.transaction():
                 c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (notification.delivery_id,))
@@ -1311,9 +1327,9 @@ class PostgresTriageStore(PostgresAlertStore):
                     (notification.delivery_id,),
                 ).fetchone():
                     return False
-                self._enqueue(c, notification, next_attempt_at=now)
-                for part in continuations or []:
+                for part in [notification, *(continuations or [])]:
                     self._enqueue(c, part, next_attempt_at=now)
+                    link_delivery(c, part.delivery_id, part.payload, assignment_ids)
                 if assignment_ids and notification.delivery_mode == DeliveryMode.LIVE:
                     c.execute(
                         "UPDATE triage_assignments SET notified_at = %s WHERE id = ANY(%s)",
@@ -1454,9 +1470,10 @@ class PostgresTriageStore(PostgresAlertStore):
     @staticmethod
     def _maintainer_feedback(c: Any, login: str, *, now: datetime) -> dict[str, list[dict[str, Any]]]:
         """Items this maintainer said "not mine" to (declined) and items
-        they acked or finished (took) in the last FEEDBACK_WINDOW, newest
-        first, at most FEEDBACK_LIMIT each. Needs triage_actions and
-        triage_assignments, so only the worker builds it; the relevance job
+        they explicitly acked or finished (took), plus separate GitHub engagement,
+        in the last FEEDBACK_WINDOW, newest first, at most FEEDBACK_LIMIT each.
+        System-driven assignment closure is not acceptance. Only the worker
+        builds this snapshot; the relevance job
         reads the snapshot from triage_maintainer_profiles.feedback."""
         since = now - FEEDBACK_WINDOW
         declined = c.execute(
@@ -1468,16 +1485,30 @@ class PostgresTriageStore(PostgresAlertStore):
             (login, since, FEEDBACK_LIMIT),
         ).fetchall()
         took = c.execute(
-            """SELECT a.item_key, i.title, max(COALESCE(a.closed_at, a.updated_at)) AS at
-               FROM triage_assignments a JOIN triage_items i USING (item_key)
-               WHERE a.maintainer = %s AND a.status IN ('acked', 'done')
-                 AND COALESCE(a.closed_at, a.updated_at) >= %s
+            """SELECT a.item_key, i.title, max(a.occurred_at) AS at
+               FROM triage_engagement_events a JOIN triage_items i USING (item_key)
+               WHERE lower(a.actor) = lower(%s) AND a.kind IN ('ack', 'done')
+                 AND a.source <> 'github' AND a.undone_at IS NULL AND a.occurred_at >= %s
+               GROUP BY a.item_key, i.title ORDER BY at DESC, a.item_key LIMIT %s""",
+            (login, since, FEEDBACK_LIMIT),
+        ).fetchall()
+        engaged = c.execute(
+            """SELECT a.item_key, i.title, max(a.occurred_at) AS at
+               FROM triage_engagement_attribution a JOIN triage_items i USING (item_key)
+               WHERE lower(a.actor) = lower(%s) AND a.source = 'github'
+                 AND a.kind IN ('comment', 'inline_comment', 'review')
+                 AND a.occurred_at >= %s
+                 AND NOT COALESCE((a.detail->>'operational')::boolean, false)
+                 AND COALESCE(a.detail->>'state', '') <> 'dismissed'
+                 AND NOT EXISTS (SELECT 1 FROM triage_actions x
+                     WHERE x.item_key = a.item_key AND lower(x.actor) = lower(a.actor)
+                       AND x.action = 'not_mine' AND x.undone_at IS NULL)
                GROUP BY a.item_key, i.title ORDER BY at DESC, a.item_key LIMIT %s""",
             (login, since, FEEDBACK_LIMIT),
         ).fetchall()
         return {
             kind: [{"item_key": r[0], "title": r[1], "at": r[2].isoformat()} for r in rows]
-            for kind, rows in (("declined", declined), ("took", took))
+            for kind, rows in (("declined", declined), ("took", took), ("engaged", engaged))
         }
 
     def maintainer_profiles(self) -> list[MaintainerProfile]:

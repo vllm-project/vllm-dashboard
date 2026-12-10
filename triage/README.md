@@ -744,3 +744,53 @@ What triggers a lot of calls at once:
   a channel).
 - Worker logs are discarded, so non-fatal warnings (rejected maintainer files,
   partial relevance) are invisible except through their effects.
+
+## Engagement and routing feedback
+
+Migration `0052` adds a durable history of routing decisions and engagement.
+It records explicit dashboard/Slack/CLI actions (including undo) in the same
+transaction as the action. Each new assignment captures its reason, rules,
+score, scoring version, facets and files before later changes can overwrite
+that context. Existing retained assignments/actions are backfilled; historical
+routing snapshots are flagged because their original context may be incomplete.
+
+`triage-ingest` also polls GitHub engagement for 15 routed items per run, rotating
+through open items and items routed within the last 60 days, at most once every
+six hours per item. It collects recipient comments, submitted reviews, inline
+review comments, merges, closes and reopens. Reads are paginated, deduplicated
+by GitHub event ID, and retain original event times and evidence URLs. Missing
+items, API failures and pagination limits are tracked as errors rather than
+counted as no response. `TRIAGE_ENGAGEMENT_PER_RUN=0` disables this extra sweep.
+
+Only visibly included assignments are linked to each digest part. “After
+delivery” requires a live, delivered outbox row and a Slack receipt timestamp;
+queued/shadow messages and overflow items do not count. Existing automated
+outbox receipts are linked during the sweep. Old manual Slack sends outside
+the outbox are not reconstructed. A response after routing/delivery is a timing
+observation, not proof the notification caused it.
+
+```bash
+# One bounded catch-up pass (DATABASE_URL and read-only GITHUB_TOKEN).
+vllm-triage engagement sync --limit 100
+# Distinct item counts by recipient, action and source, plus scan coverage.
+vllm-triage engagement report --days 30
+```
+
+For detailed analysis, query `triage_engagement_attribution`: it includes
+original routing context, event evidence, and time after routing/delivery.
+Count distinct items rather than action rows; repeated actions and issue/fix-PR
+groups otherwise inflate engagement. Ignore `undone_at IS NOT NULL`. Report
+scan coverage alongside outcomes; the CLI's activity window is event time,
+while its coverage window is assignment time, so they are not a conversion-rate
+denominator. Use the same assignment cohort and observation window for rates.
+
+Daily maintainer profiles now distinguish explicit acceptance from GitHub
+engagement. CI-only commands and someone else's closure never count as the
+recipient accepting an item. Live “Not mine” feedback excludes that item's
+GitHub engagement from positive context. Comments/reviews are supporting
+context, not proof of ownership, and silence is not negative feedback. This
+feeds the existing relevance judge; it does not automatically rewrite rules.
+
+Deploy the migration before updating/restarting the worker. The sweep shares
+the existing ingest timer and read-only GitHub token; no new Slack sends or
+scheduler are introduced.

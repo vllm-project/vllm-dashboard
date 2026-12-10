@@ -140,6 +140,8 @@ class IngestHandler:
     # open on dashboards indefinitely.
     state_sweep_limit: int = 50
     state_sweep_interval: timedelta = timedelta(hours=6)
+    engagement_github: GitHubClient | None = None
+    engagement_limit: int = 15
 
     def __call__(self, command: ScheduledCommand) -> None:
         self._diffs_fetched = 0
@@ -179,6 +181,13 @@ class IngestHandler:
         total_closed = pr_closed + state_closed
         if (items or webhook_ingested or total_closed) and hasattr(self.store, "follow_github"):
             self.store.follow_github(now=started)
+        engagement: dict[str, Any] = {}
+        if self.engagement_github is not None and self.engagement_limit > 0:
+            from triage.engagement import sync_engagement
+
+            engagement = sync_engagement(self.store, self.engagement_github,
+                                         now=started, limit=self.engagement_limit)
+            warnings.extend(engagement["errors"])
         log.info("triage ingest: %d polled, %d webhook, %d state-closed; GitHub calls %s, GraphQL points %s",
                  len(items), webhook_ingested, total_closed, getattr(self.github, "calls", "?"),
                  getattr(self.github, "cost", "-"))
@@ -188,7 +197,8 @@ class IngestHandler:
                 started_at=started,
                 finished_at=self.clock.now(),
                 status="warning" if warnings else "ok",
-                summary={"polled": len(items), "webhook": webhook_ingested, "state_closed": total_closed},
+                summary={"polled": len(items), "webhook": webhook_ingested, "state_closed": total_closed,
+                         "engagement": engagement},
                 warnings=warnings,
             )
 
