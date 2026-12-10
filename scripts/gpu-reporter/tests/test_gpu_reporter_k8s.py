@@ -6,6 +6,8 @@ shapes on the node error paths.
 """
 
 import json
+import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -475,15 +477,23 @@ DCGM_TWO_GPU = (DCGM_FIXTURE.replace("GPU-aaaa", "GPU-bbbb")
                 + DCGM_FIXTURE.replace('gpu="0"', 'gpu="1"'))
 
 
-# FABRIC_SCRIPT output captured 2026-11-13 from device-plugin pods. A row
-# given as state, status, summary gets the health detail a healthy B200
-# reports (bandwidth, route recovery, route unhealthy, access timeout).
-def fabric_output(uptime, rows, dmesg=None, nvlinks=None):
+# FABRIC_SCRIPT output captured from device-plugin pods. A row given as
+# state, status, summary gets the health detail a healthy node reports
+# (bandwidth, route recovery, route unhealthy, access timeout).
+def fabric_output(now_s, rows, journal=None, nvlinks=None, fm_ok=None,
+                  tz_offset="+0000", tz_name=None):
     rows = [row if row.count(",") == 6 else row + ", N/A, N/A, N/A, False"
             for row in rows]
-    return "\n".join([f"uptime {uptime}", "dmesg ok", *([dmesg] if dmesg else []),
-                      "nvlink ok", *(nvlinks or nvlink_status(len(rows))),
-                      *(f"{i}, {row}" for i, row in enumerate(rows))])
+    host_time = f"host_time {now_s} {tz_offset}" + (f" {tz_name}" if tz_name else "")
+    lines = [host_time]
+    if journal:
+        lines.append(journal)
+    lines.append("__fabric_journal_ok__")
+    if fm_ok:
+        lines.append(f"fm_ok {fm_ok}")
+    lines.extend(["nvlink ok", *(nvlinks or nvlink_status(len(rows))),
+                  *(f"{i}, {row}" for i, row in enumerate(rows))])
+    return "\n".join(lines)
 
 
 # `nvidia-smi nvlink -s` as a B200 prints it: 18 links per GPU, and an
@@ -498,16 +508,16 @@ def nvlink_status(gpus, inactive=()):
     return lines
 
 
-FABRIC_HEALTHY = fabric_output(16567934, ["Completed, Success, Healthy"] * 8)
-FABRIC_NO_HEALTH_SUMMARY = fabric_output(5497498, ["Completed, Success, N/A"] * 8)
+FABRIC_HEALTHY = fabric_output(1796944500, ["Completed, Success, Healthy"] * 8)
+FABRIC_NO_HEALTH_SUMMARY = fabric_output(1796944500, ["Completed, Success, N/A"] * 8)
 # A node six minutes after its reboot, Fabric Manager not done yet.
-FABRIC_REGISTERING = fabric_output(368, ["In Progress, N/A, N/A"] * 8)
-# The last kernel line of the 2026-11-13 incident (dmesg time), while
-# every GPU still reported a healthy fabric.
+FABRIC_REGISTERING = fabric_output(1796944500, ["In Progress, N/A, N/A"] * 8)
+# Kernel line format from `journalctl -k -o short-unix`, while every GPU
+# still reported a healthy fabric.
 FM_NOT_PRESENT = (
-    "[726703.163732] NVRM: nvCheckOkFailedNoLog: Check failed: Fabric "
-    "Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT] (0x0000007A) "
-    "returned from status @ mem_multicast_fabric.c:3039")
+    "1794577692.875088 gpu-node-1 kernel: NVRM: nvCheckOkFailedNoLog: Check "
+    "failed: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT] "
+    "(0x0000007A) returned from status @ mem_multicast_fabric.c:3039")
 
 
 # PROBE_SCRIPT output captured from a device-plugin pod (2026-11-18).
@@ -830,32 +840,32 @@ def test_parse_fabric_output(reporter_k8s):
     # where refusals keep arriving up to 54 min apart).
     healthy = ["Completed, Success, Healthy"] * 8
     def fm_line(ts):
-        return FM_NOT_PRESENT.replace("726703.163732", f"{ts:.6f}")
+        return FM_NOT_PRESENT.replace("1794577692.875088", f"{ts:.6f}")
 
     # One-second burst (2 lines at one timestamp) and 59 s span stay healthy.
-    blip = "\n".join([fm_line(726703.0), fm_line(726703.0)])
-    assert parse(fabric_output(726703 + 300, healthy, blip)) == (True, None)
-    short_span = "\n".join([fm_line(726703.0), fm_line(726762.0)])
-    assert parse(fabric_output(726762 + 300, healthy, short_span)) == (
+    blip = "\n".join([fm_line(1794577692.0), fm_line(1794577692.0)])
+    assert parse(fabric_output(1794577692 + 300, healthy, blip)) == (True, None)
+    short_span = "\n".join([fm_line(1794577692.0), fm_line(1794577751.0)])
+    assert parse(fabric_output(1794577751 + 300, healthy, short_span)) == (
         True, None)
 
     # 60 s span trips for the full 60 min after the latest refusal, then clears.
-    sustained = "\n".join([fm_line(726703.0), fm_line(726763.0)])
-    ok, error = parse(fabric_output(726763 + 3600, healthy, sustained))
+    sustained = "\n".join([fm_line(1794577692.0), fm_line(1794577752.0)])
+    ok, error = parse(fabric_output(1794577752 + 3600, healthy, sustained))
     assert ok is False
     assert error == ("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
                      "60 min ago")
-    assert parse(fabric_output(726763 + 3601, healthy, sustained)) == (
+    assert parse(fabric_output(1794577752 + 3601, healthy, sustained)) == (
         True, None)
 
     # Gap boundary between refusals: 3600 s apart trips; 3601 s apart does not.
-    at_window = "\n".join([fm_line(726703.0), fm_line(726703.0 + 3600)])
-    ok, error = parse(fabric_output(726703 + 3600 + 60, healthy, at_window))
+    at_window = "\n".join([fm_line(1794577692.0), fm_line(1794577692.0 + 3600)])
+    ok, error = parse(fabric_output(1794577692 + 3600 + 60, healthy, at_window))
     assert ok is False
     assert error == ("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
                      "1 min ago")
-    past_window = "\n".join([fm_line(726703.0), fm_line(726703.0 + 3601)])
-    assert parse(fabric_output(726703 + 3601 + 60, healthy, past_window)) == (
+    past_window = "\n".join([fm_line(1794577692.0), fm_line(1794577692.0 + 3601)])
+    assert parse(fabric_output(1794577692 + 3601 + 60, healthy, past_window)) == (
         True, None)
 
     # A new refusal arriving <60 s after a confirmed pair must not clear the
@@ -874,14 +884,252 @@ def test_parse_fabric_output(reporter_k8s):
     assert parse(fabric_output(4660 + 3601, healthy, four_events)) == (
         True, None)
 
+    # Slight clock skew (confirmed_at slightly ahead of now_s) clamps to 0 min.
+    ok, error = parse(fabric_output(4659, healthy, four_events))
+    assert ok is False
+    assert error == ("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
+                     "0 min ago")
+
     # Large flood (10,000 lines) must parse in linear time, not O(N^2).
     flood = "\n".join(fm_line(1000.0 + i * 0.01) for i in range(10000))
     started = time.monotonic()
     assert parse(fabric_output(1200, healthy, flood))[0] is False
     assert time.monotonic() - started < 0.5
 
-    # FABRIC_SCRIPT must keep all matching lines, not just tail -n 1.
-    assert "tail -n 1" not in reporter_k8s.FABRIC_SCRIPT
+    # FABRIC_SCRIPT must keep every NV_ERR_FABRIC_MANAGER_NOT_PRESENT line
+    # (never pipe the kernel refusal grep through tail -n 1).
+    for script_line in reporter_k8s.FABRIC_SCRIPT.splitlines():
+        if "NV_ERR_FABRIC_MANAGER_NOT_PRESENT" in script_line:
+            assert "tail -n 1" not in script_line
+
+
+def test_parse_fabric_output_corroborates_with_fm_allocations(reporter_k8s):
+    parse = reporter_k8s.parse_fabric_output
+    healthy = ["Completed, Success, Healthy"] * 8
+
+    def fm_line(ts):
+        return FM_NOT_PRESENT.replace("1794577692.875088", f"{ts:.6f}")
+
+    # Transient in-band NACKs 263 s apart while FM keeps allocating MLIDs
+    # (host in PST -0800):
+    #   refusal 1: 2026-12-10 22:12:55.672 UTC (14:12:55 PST) = 1796940775.672
+    #   FM ok:     2026-12-10 22:17:13 UTC     (14:17:13 PST) = 1796941033
+    #   refusal 2: 2026-12-10 22:17:18.190 UTC (14:17:18 PST) = 1796941038.190
+    #   FM ok 2:   2026-12-10 22:17:22 UTC     (14:17:22 PST) = 1796941042
+    two_blips = "\n".join([
+        fm_line(1796940775.672054),
+        fm_line(1796940775.672170),
+        fm_line(1796941038.190216),
+        fm_line(1796941038.190279),
+    ])
+    fm_ok_between = (
+        "[Dec 10 2026 14:17:13] [INFO] [tid 10553] reduction manager "
+        "allocated MLID 0xc003 for multicast team with multicast Id 1016 "
+        "in partition 57082 successfully."
+    )
+    fm_ok_after = (
+        "[Dec 10 2026 14:17:22] [INFO] [tid 10553] reduction manager "
+        "allocated MLID 0xc004 for multicast team with multicast Id 1017 "
+        "in partition 57082 successfully."
+    )
+    # Even before FM allocates after refusal 2, refusal 1 was cleared by
+    # fm_ok_between, leaving only refusal 2 (0 s span < 60 s).
+    assert parse(fabric_output(
+        1796941040, healthy, two_blips, fm_ok=fm_ok_between,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    )) == (True, None)
+    # Once FM allocates after refusal 2, all refusals are cleared.
+    assert parse(fabric_output(
+        1796941200, healthy, two_blips, fm_ok=fm_ok_after,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    )) == (True, None)
+
+    # Real FM outage: FM stopped allocating at 13:48:10 UTC (05:48:10 PST),
+    # then refusals kept arriving for >60 s.
+    fm_ok_before_outage = (
+        "[Nov 13 2026 05:48:10] [INFO] [tid 10553] reduction manager "
+        "allocated MLID 0xc001 for multicast team with multicast Id 10 "
+        "in partition 57082 successfully."
+    )
+    outage = "\n".join([
+        fm_line(1794577692.875088),  # 13:48:12 UTC
+        fm_line(1794577706.682091),  # 13:48:26 UTC
+        fm_line(1794577752.811072),  # 13:49:12 UTC (+59.94 s)
+        fm_line(1794577804.429104),  # 13:50:04 UTC (+111.55 s)
+    ])
+    ok, error = parse(fabric_output(
+        1794577864, healthy, outage, fm_ok=fm_ok_before_outage,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    ))
+    assert ok is False
+    assert error == "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 1 min ago"
+
+    # Same-second boundary: FM allocation at second S (22:12:55) has 1-second
+    # resolution, so refusals at S.999 and S+60.999 stay active (do not hide an
+    # outage that began later in second S). Refusals strictly before S clear.
+    fm_ok_utc = (
+        "[Dec 10 2026 22:12:55] [INFO] [tid 5260] successfully setup "
+        "multicast team for request id 1796940775000000."
+    )
+    same_sec_outage = "\n".join([fm_line(1796940775.999), fm_line(1796940835.999)])
+    assert parse(fabric_output(
+        1796940900, healthy, same_sec_outage, fm_ok=fm_ok_utc, tz_offset="+0000",
+    ))[0] is False
+    before_sec_cleared = "\n".join([fm_line(1796940774.999), fm_line(1796940834.999)])
+    assert parse(fabric_output(
+        1796940900, healthy, before_sec_cleared, fm_ok=fm_ok_utc, tz_offset="+0000",
+    )) == (True, None)
+
+    # DST fall-back (2026-11-01 America/Los_Angeles):
+    # - 01:10 local is ambiguous (08:10 UTC PDT vs 09:10 UTC PST). Read at
+    #   01:20 PST (1793524800), it must NOT be interpreted as 09:10 UTC to hide
+    #   refusals at 09:02 (1793523720) and 09:04 (1793523840) UTC.
+    # - 00:50 local is unambiguously 07:50 UTC (PDT -0700), even when read at
+    #   01:20 PST (-0800), so refusals at 08:30 and 08:32 UTC (inside the 1-hour
+    #   window, before 08:50 UTC) still fail.
+    dst_refusals = "\n".join([fm_line(1793523720.0), fm_line(1793523840.0)])
+    ambiguous_fm_ok = (
+        "[Nov 01 2026 01:10:00] [INFO] [tid 1] allocated MLID 0xc001 successfully."
+    )
+    assert parse(fabric_output(
+        1793524800, healthy, dst_refusals, fm_ok=ambiguous_fm_ok,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    ))[0] is False
+    pre_dst_fm_ok = (
+        "[Nov 01 2026 00:50:00] [INFO] [tid 1] allocated MLID 0xc001 successfully."
+    )
+    pre_dst_refusals = "\n".join([fm_line(1793521800.0), fm_line(1793521920.0)])
+    assert parse(fabric_output(
+        1793524800, healthy, pre_dst_refusals, fm_ok=pre_dst_fm_ok,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    ))[0] is False
+
+    # Future-clock guard: a parsed fm_ok > 5 s ahead of host_time is ignored;
+    # within 5 s slack it is accepted (and clears refusals strictly before it).
+    future_fm_ok = (
+        "[Dec 10 2026 22:14:06] [INFO] [tid 5260] multicast group 7 is allocated."
+    )
+    assert parse(fabric_output(
+        1796940840, healthy, same_sec_outage, fm_ok=future_fm_ok, tz_offset="+0000",
+    ))[0] is False
+    within_slack = (
+        "[Dec 10 2026 22:14:05] [INFO] [tid 5260] multicast group 7 is allocated."
+    )
+    assert parse(fabric_output(
+        1796940840, healthy, same_sec_outage, fm_ok=within_slack, tz_offset="+0000",
+    )) == (True, None)
+
+    # Unparseable fm_ok timestamp, missing tz_name for non-UTC offset, spring-forward
+    # gap, or unknown IANA tz_name all fail safe (do not clear refusals).
+    assert parse(fabric_output(
+        1796940900, healthy, same_sec_outage, fm_ok="garbage line", tz_offset="+0000",
+    ))[0] is False
+    assert parse(fabric_output(
+        1796940900, healthy, same_sec_outage, fm_ok=fm_ok_after, tz_offset="-0800",
+    ))[0] is False
+    assert reporter_k8s._parse_fm_log_time(
+        "[Mar 08 2026 02:30:00] [INFO] ok", "-0700", tz_name="America/Los_Angeles",
+    ) is None
+    assert reporter_k8s._parse_fm_log_time(
+        "[Dec 10 2026 10:00:00] [INFO] ok", "+0000", tz_name="Mars/Olympus",
+    ) is None
+
+    # Positive IANA timezone (+0530 Asia/Kolkata), minute/second precision, and all 12 months.
+    assert reporter_k8s._parse_fm_log_time(
+        "[Dec 10 2026 03:42:55] [INFO] ok", "+0530", tz_name="Asia/Kolkata",
+    ) == 1796854375  # 2026-12-09 22:12:55 UTC
+    assert reporter_k8s._parse_fm_log_time(
+        "[Dec 10 2026 14:17:18] [INFO] ok", "-0800", tz_name="America/Los_Angeles",
+    ) == 1796941038
+    expected_months = [
+        ("Jan", 1767225600), ("Feb", 1769904000), ("Mar", 1772323200),
+        ("Apr", 1775001600), ("May", 1777593600), ("Jun", 1780272000),
+        ("Jul", 1782864000), ("Aug", 1785542400), ("Sep", 1788220800),
+        ("Oct", 1790812800), ("Nov", 1793491200), ("Dec", 1796083200),
+    ]
+    for abbr, expected_ts in expected_months:
+        assert reporter_k8s._parse_fm_log_time(
+            f"[{abbr} 01 2026 00:00:00] [INFO] ok", "+0000",
+        ) == expected_ts
+
+    # Multiple stale refusals before the active 1-hour window advance lo past index 1.
+    stale_then_short = "\n".join([
+        fm_line(1796935000.0), fm_line(1796936000.0),
+        fm_line(1796940990.0), fm_line(1796941000.0),
+    ])
+    assert parse(fabric_output(1796941000, healthy, stale_then_short)) == (True, None)
+
+
+def test_fabric_script_executes_and_fails_closed_on_journal_error(
+    reporter_k8s, tmp_path,
+):
+    """Run FABRIC_SCRIPT verbatim with fake chroot/nvidia-smi binaries."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fm_log = tmp_path / "fabricmanager.log"
+    fm_log.write_text(
+        "[Dec 10 2026 14:17:20] [INFO] [tid 10553] reduction manager "
+        "allocated MLID 0xc004 for multicast team with multicast Id 1017 "
+        "in partition 57082 successfully.\n"
+        "[Dec 10 2026 14:17:22] [INFO] [tid 10553] multicast group 12 is allocated.\n"
+        "[Dec 10 2026 14:17:25] [INFO] [tid 10553] freed MLID for multicast "
+        "team with multicast Id 1017 in partition 57082 successfully.\n"
+        "[Dec 10 2026 14:17:26] [ERROR] [tid 10553] failed to get MLID for "
+        "multicast team\n"
+    )
+    chroot = bin_dir / "chroot"
+    chroot.write_text(
+        "#!/bin/sh\n"
+        "shift\n"
+        "case \"$1\" in\n"
+        "  readlink) echo \"/usr/share/zoneinfo/America/Los_Angeles\" ;;\n"
+        "  date) echo \"1796941200 -0800\" ;;\n"
+        "  journalctl)\n"
+        "    if [ \"$FAKE_JOURNAL_FAIL\" = \"1\" ]; then exit 1; fi\n"
+        "    printf '%s\\n' "
+        "\"1796940775.672054 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\" "
+        "\"1796941038.190216 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\"\n"
+        "    ;;\n"
+        "esac\n"
+    )
+    chroot.chmod(0o755)
+    smi = bin_dir / "nvidia-smi"
+    smi.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"nvlink\" ]; then\n"
+        "  echo \"GPU 0: NVIDIA B200 (UUID: GPU-0)\"\n"
+        "  echo \"\t Link 0: 50 GB/s\"\n"
+        "else\n"
+        "  echo \"0, Completed, Success, Healthy, Full, N/A, N/A, False\"\n"
+        "fi\n"
+    )
+    smi.chmod(0o755)
+    script = reporter_k8s.FABRIC_SCRIPT.replace(
+        "/host/var/log/fabricmanager.log", str(fm_log),
+    )
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    # Happy path: fm_ok matches the newest allocation line (ignoring freed/ERROR lines)
+    # and clears both earlier transient refusals.
+    out = subprocess.run(
+        ["sh", "-c", script], capture_output=True, text=True, env=env,
+        stdin=subprocess.DEVNULL, timeout=10, check=False,
+    ).stdout
+    assert "multicast group 12 is allocated" in out
+    assert "freed MLID" not in out
+    assert "failed to get MLID" not in out
+    assert reporter_k8s.parse_fabric_output(out) == (True, None)
+
+    # Failure path (L2): if journalctl fails, __fabric_journal_ok__ is absent
+    # and parse_fabric_output raises RuntimeError instead of reporting healthy.
+    fail_out = subprocess.run(
+        ["sh", "-c", script], capture_output=True, text=True,
+        env={**env, "FAKE_JOURNAL_FAIL": "1"},
+        stdin=subprocess.DEVNULL, timeout=10, check=False,
+    ).stdout
+    assert "__fabric_journal_ok__" not in fail_out
+    with pytest.raises(RuntimeError, match="^no fabric reading$"):
+        reporter_k8s.parse_fabric_output(fail_out)
 
 
 def test_parse_fabric_output_names_each_bad_gpu(reporter_k8s):
@@ -949,21 +1197,21 @@ def test_fabric_output_without_the_nvlink_read_is_no_reading(reporter_k8s):
 
 def test_fabric_output_without_gpu_rows_is_no_reading(reporter_k8s):
     with pytest.raises(RuntimeError, match="^no fabric reading$"):
-        reporter_k8s.parse_fabric_output("uptime 368\n")
+        reporter_k8s.parse_fabric_output("host_time 1796944500 +0000\n")
     with pytest.raises(RuntimeError, match="^no fabric reading$"):
         reporter_k8s.parse_fabric_output(
-            "dmesg ok\nnvlink ok\n0, Completed, Success, Healthy, N/A, N/A, N/A, False")
-    # dmesg failed (e.g. "Operation not permitted"): the kernel check this
-    # detector depends on didn't run, so healthy GPU rows are no reading.
+            "__fabric_journal_ok__\nnvlink ok\n0, Completed, Success, Healthy, N/A, N/A, N/A, False")
+    # journalctl failed: the kernel check this detector depends on didn't run,
+    # so healthy GPU rows are no reading.
     with pytest.raises(RuntimeError, match="^no fabric reading$"):
         reporter_k8s.parse_fabric_output(
-            "uptime 368\nnvlink ok\n0, Completed, Success, Healthy, N/A, N/A, N/A, False")
+            "host_time 1796944500 +0000\nnvlink ok\n0, Completed, Success, Healthy, N/A, N/A, N/A, False")
 
 
 def test_parse_fabric_output_skips_other_lines(reporter_k8s):
     text = "\n".join([
-        "uptime 368",
-        "dmesg ok",
+        "host_time 1796944500 +0000",
+        "__fabric_journal_ok__",
         "nvlink ok",
         "index, fabric.state, fabric.status, fabric.health.summary, "
         "fabric.health.bandwidth, fabric.health.route_recovery_in_progress, "
@@ -978,7 +1226,10 @@ def test_parse_fabric_output_skips_other_lines(reporter_k8s):
 
 def test_fabric_refusal_counts_for_exactly_an_hour(reporter_k8s):
     msg = FM_NOT_PRESENT.split("NVRM: ", 1)[1]
-    lines = f"[  940.000000] NVRM: {msg}\n[ 1000.000000] NVRM: {msg}"
+    lines = (
+        f"940.000000 gpu-node-1 kernel: NVRM: {msg}\n"
+        f"1000.000000 gpu-node-1 kernel: NVRM: {msg}"
+    )
     healthy = ["Completed, Success, Healthy"]
     assert reporter_k8s.parse_fabric_output(
         fabric_output(4600, healthy, lines))[0] is False
