@@ -209,7 +209,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     check = sub.add_parser("github-check")
     check.add_argument("--minutes", type=int, default=30)
 
+    engagement = sub.add_parser("engagement")
+    engagement.add_argument("action", choices=["sync", "report"])
+    engagement.add_argument("--limit", type=int, default=15)
+    engagement.add_argument("--days", type=int, default=30)
+
     args = parser.parse_args(argv)
+    if args.command == "engagement":
+        from datetime import timedelta
+        from triage.engagement import engagement_summary, sync_engagement
+        from triage.github import GitHubClient
+        from triage.store import PostgresTriageStore
+
+        store = PostgresTriageStore(os.environ["DATABASE_URL"])
+        now = datetime.now(timezone.utc)
+        if args.action == "sync":
+            if args.limit < 1:
+                parser.error("--limit must be positive")
+            result = sync_engagement(store, GitHubClient(_github_token()), now=now, limit=args.limit)
+            print(json.dumps(result, indent=2))
+            return 1 if result["errors"] else 0
+        print(json.dumps(engagement_summary(store, since=now - timedelta(days=args.days)), indent=2))
+        return 0
     if args.command == "backtest":
         return _backtest(args)
     if args.command == "extract":

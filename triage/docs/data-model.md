@@ -270,8 +270,10 @@ and reviewed PRs (`[{"number", "kind", "title"}]`), rebuilt daily by
 `triage-route`. `feedback` (migration 0043) is a snapshot taken at the same
 rebuild of what they did with items in the last 60 days, newest first, at
 most 15 of each: `{"declined": [{"item_key", "title", "at"}], "took": [...]}`
-(`declined` = their `not_mine` actions, `took` = their acked or done
-assignments). The worker builds it because only it can read
+(`declined` = their live `not_mine` actions; `took` = explicit, non-undone
+Ack/Done events; `engaged` = recipient GitHub comments/reviews after routing,
+excluding CI-only commands and items they declined). Assignment closure by
+GitHub is not acceptance. Migration 0052 stores the evidence separately. The worker builds it because only it can read
 `triage_actions` and `triage_assignments`; the relevance job reads the
 snapshot. Claude sees it as "said not mine: <title>" / "took: <title>" lines.
 `profile_hash` covers the PRs, the maintainer's notes
@@ -291,3 +293,26 @@ whichever is later; after that it routes among the maintainers judged so
 far and logs a warning naming who is missing. A missing judgement never
 counts as a match. Judgements are recorded in `triage_assignments.reason`
 (`matched`, `why`).
+
+
+## Engagement history (migration 0052)
+
+- `triage_routing_history`: snapshot per assignment ID, preserved across deletion.
+  New rows capture assignment reason, score, band, scoring version, maintainer
+  rules, facets and files. Backfilled rows have `historical=true` and only the
+  context that survives. Deleted assignments have `deleted_at` and cannot
+  receive attribution for events after deletion.
+- `triage_engagement_events`: event ID, item, actor, kind, source, occurrence and
+  observation timestamps, evidence URL, minimal metadata and undo timestamp.
+  Explicit actions are copied transactionally by trigger. GitHub polling stores
+  no comment bodies; IDs prevent retries or edits becoming new engagement.
+- `triage_delivery_items`: visible assignment IDs per outbox delivery/part.
+  The outbox remains the source of payloads and successful delivery receipts.
+- `triage_engagement_sync`: last attempt, successful scan and error per item.
+- `triage_engagement_attribution`: each event paired to the latest matching
+  recipient assignment before it, with the first confirmed delivery timestamp
+  for that assignment before the event. No cross-owner closure attribution.
+  Undone actions remain visible for audit; consumers filter `undone_at`.
+
+These tables/views are server-only, like the existing triage data. The restricted
+extractor sees only the bounded feedback snapshot in maintainer profiles.

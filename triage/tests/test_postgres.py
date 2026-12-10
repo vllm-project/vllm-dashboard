@@ -61,7 +61,7 @@ def database_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
                         c.execute(sql)
             except psycopg.Error:
                 failed.append(path.name)
-    needed = {"0001", "0002", "0013", "0036_selector_health", "0038"}
+    needed = {"0001", "0002", "0013", "0036_selector_health", "0038", "0052"}
     assert not [f for f in failed if any(f.startswith(n) for n in needed)], failed
     yield url
 
@@ -70,7 +70,8 @@ def database_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 def store(database_url: str) -> PostgresTriageStore:
     with psycopg.connect(database_url, autocommit=True) as c:
         c.execute(
-            "TRUNCATE triage_actions, triage_assignments, triage_scores, triage_extractions, "
+            "TRUNCATE triage_engagement_events, triage_routing_history, triage_delivery_items, "
+            "triage_engagement_sync, triage_actions, triage_assignments, triage_scores, triage_extractions, "
             "triage_items, triage_maintainers, triage_cursors CASCADE"
         )
         c.execute("DELETE FROM alerting_notification_outbox WHERE alert_path = 'triage'")
@@ -907,6 +908,9 @@ def test_feedback_reaches_the_relevance_prompt_through_the_profile(
                   "assigned_at, closed_at, updated_at) VALUES "
                   "('vllm-project/vllm#1502', 'gau-nernst', 'primary', 'done', 50, %s, %s, %s)",
                   (NOW - timedelta(days=3), NOW - timedelta(days=2), NOW - timedelta(days=2)))
+        c.execute("INSERT INTO triage_actions(item_key,actor,action,source,created_at) "
+                  "VALUES ('vllm-project/vllm#1502','gau-nernst','done','dashboard',%s)",
+                  (NOW - timedelta(days=2),))
     route = RouteHandler(store=store, config=default_config(), clock=FixedClock(NOW),
                          delivery_mode=DeliveryMode.SHADOW, github=FakeProfiles())  # type: ignore[arg-type]
     route(ScheduledCommand("triage_route", NOW))  # builds profiles, with feedback
@@ -915,7 +919,7 @@ def test_feedback_reaches_the_relevance_prompt_through_the_profile(
     profiles = {p.login: p for p in restricted.maintainer_profiles()}
     gau = profiles["gau-nernst"]
     titles = {kind: [e["title"] for e in entries] for kind, entries in gau.feedback.items()}
-    assert titles == {"declined": ["Declined <thing>"], "took": ["Taken thing"]}  # 90 days ago is too old
+    assert titles == {"declined": ["Declined <thing>"], "took": ["Taken thing"], "engaged": []}  # 90 days ago is too old
     assert gau.profile_hash != profile_hash(gau.prs, gau.notes)
     assert [e["title"] for e in profiles["amd-person"].feedback["declined"]] == ["Taken thing"]
 
