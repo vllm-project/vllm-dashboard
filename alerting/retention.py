@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 RETENTION = timedelta(days=7)
+PR_SECURITY_RETENTION = timedelta(days=7)
 
 
 def prune_fast_failure_events(
@@ -30,6 +31,32 @@ def prune_fast_failure_events(
         return int(cursor.rowcount)
 
 
+def prune_pr_security_records(
+    connection: Any,
+    *,
+    now: datetime,
+    retention: timedelta = PR_SECURITY_RETENTION,
+) -> tuple[int, int]:
+    """Delete benign PR security heads and Buildkite signals past retention.
+
+    Confirmed attacks, needs-review records, maintainer allowlists, and scan
+    cursors are intentionally preserved.
+    """
+    cutoff = now.astimezone(timezone.utc) - retention
+    with connection.transaction():
+        heads = connection.execute(
+            "DELETE FROM alerting_pr_security_heads "
+            "WHERE verdict = 'benign' AND evaluated_at < %s",
+            (cutoff,),
+        )
+        signals = connection.execute(
+            "DELETE FROM alerting_pr_security_buildkite_signals "
+            "WHERE observed_at < %s",
+            (cutoff,),
+        )
+        return int(heads.rowcount), int(signals.rowcount)
+
+
 def main() -> int:
     database_url = os.environ.get("DATABASE_URL")
     if not database_url:
@@ -37,11 +64,15 @@ def main() -> int:
 
     import psycopg
 
+    now = datetime.now(timezone.utc)
     with psycopg.connect(database_url) as connection:
-        pruned = prune_fast_failure_events(
-            connection, now=datetime.now(timezone.utc)
-        )
+        pruned = prune_fast_failure_events(connection, now=now)
+        pruned_heads, pruned_signals = prune_pr_security_records(connection, now=now)
     print(f"pruned {pruned} fast failure events past {RETENTION.days} days")
+    print(
+        f"pruned {pruned_heads} benign pr_security heads and "
+        f"{pruned_signals} buildkite signals past {PR_SECURITY_RETENTION.days} days"
+    )
     return 0
 
 
