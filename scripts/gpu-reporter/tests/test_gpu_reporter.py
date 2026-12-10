@@ -1547,7 +1547,9 @@ def test_parse_fabric_output_clears_refusals_followed_by_fm_allocation(reporter)
     assert ok is False
     assert err == "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 1 min ago"
 
-    # Same-second boundary (int(ts) > fm_last_ok_s) and DST future-slack boundary (now_s + 5 vs + 6).
+    # Same-second boundary: FM allocation at second S (22:12:55) has 1-second
+    # resolution, so refusals at S.999 and S+60.999 stay active; refusals
+    # strictly before S clear.
     fm_at_s = "[Dec 10 2026 22:12:55] [INFO] [tid 5260] multicast group 7 is allocated."
     same_sec = (
         "1796940775.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
@@ -1555,7 +1557,37 @@ def test_parse_fabric_output_clears_refusals_followed_by_fm_allocation(reporter)
     )
     assert reporter.parse_fabric_output(
         1796940900, same_sec, "", smi, fm_ok_line=fm_at_s, tz_offset="+0000",
+    )[0] is False
+    before_sec = (
+        "1796940774.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940834.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1796940900, before_sec, "", smi, fm_ok_line=fm_at_s, tz_offset="+0000",
     ) == (True, None)
+
+    # DST fall-back (2026-11-01 America/Los_Angeles): ambiguous 01:10 local must
+    # not discard refusals at 09:02/09:04 UTC when read at 01:20 PST (-0800),
+    # and 00:50 local uses its historical PDT (-0700) offset.
+    dst_refusals = (
+        "1793523720.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1793523840.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1793524800, dst_refusals, "", smi,
+        fm_ok_line="[Nov 01 2026 01:10:00] [INFO] [tid 1] allocated MLID 0xc001 successfully.",
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    )[0] is False
+    pre_dst_refusals = (
+        "1793521800.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1793521920.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1793524800, pre_dst_refusals, "", smi,
+        fm_ok_line="[Nov 01 2026 00:50:00] [INFO] [tid 1] allocated MLID 0xc001 successfully.",
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    )[0] is False
+
     next_sec = (
         "1796940776.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
         "1796940836.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
@@ -1601,13 +1633,20 @@ def test_parse_fabric_output_clears_refusals_followed_by_fm_allocation(reporter)
     )
     assert reporter.parse_fabric_output(1796941000, two_stale_then_short, "", smi) == (True, None)
 
-    # Timezone offsets (+0530, -0800, +2359, invalid +2400/+0060/"bad") and all 12 months.
-    assert reporter._parse_fm_log_time("[Dec 10 2026 03:42:55] [INFO] ok", "+0530") == 1796854375
-    assert reporter._parse_fm_log_time("[Dec 10 2026 14:17:18] [INFO] ok", "-0800") == 1796941038
-    assert reporter._parse_fm_log_time("[Dec 10 2026 23:59:00] [INFO] ok", "+2359") is not None
-    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "+2400") is None
-    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "+0060") is None
-    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "bad") is None
+    # IANA timezones, DST spring-forward gap, missing/unknown tz_name, and all 12 months.
+    assert reporter._parse_fm_log_time(
+        "[Dec 10 2026 03:42:55] [INFO] ok", "+0530", tz_name="Asia/Kolkata",
+    ) == 1796854375
+    assert reporter._parse_fm_log_time(
+        "[Dec 10 2026 14:17:18] [INFO] ok", "-0800", tz_name="America/Los_Angeles",
+    ) == 1796941038
+    assert reporter._parse_fm_log_time(
+        "[Mar 08 2026 02:30:00] [INFO] ok", "-0700", tz_name="America/Los_Angeles",
+    ) is None
+    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "-0800") is None
+    assert reporter._parse_fm_log_time(
+        "[Dec 10 2026 10:00:00] [INFO] ok", "+0000", tz_name="Mars/Olympus",
+    ) is None
     expected_months = [
         ("Jan", 1767225600), ("Feb", 1769904000), ("Mar", 1772323200),
         ("Apr", 1775001600), ("May", 1777593600), ("Jun", 1780272000),
@@ -1625,6 +1664,15 @@ def test_fabric_read_fm_last_ok_line_reads_newest_allocation_and_handles_missing
 ):
     assert reporter.FM_LOG_PATH == "/var/log/fabricmanager.log"
     assert reporter._read_fm_last_ok_line(str(tmp_path / "missing.log")) is None
+    tz_file = tmp_path / "timezone"
+    tz_file.write_text("America/Los_Angeles\n")
+    assert reporter._read_host_tz_name(
+        localtime_path=str(tmp_path / "plain-localtime"), timezone_path=str(tz_file),
+    ) == "America/Los_Angeles"
+    assert reporter._read_host_tz_name(
+        localtime_path=str(tmp_path / "plain-localtime"),
+        timezone_path=str(tmp_path / "missing-timezone"),
+    ) is None
     fm_log = tmp_path / "fabricmanager.log"
     # Byte 0 starts with "[" (catches seek(max(1, ...))) and includes invalid UTF-8 bytes.
     first_line = "[Dec 10 2026 19:30:00] [INFO] [tid 4443] reduction manager allocated MLID 0xc001 successfully.\n"

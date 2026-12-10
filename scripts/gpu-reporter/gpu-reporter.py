@@ -55,6 +55,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPORT_URL = os.environ.get("GPU_REPORT_URL", "")
 REPORT_SECRET = os.environ.get("GPU_REPORT_SECRET", "")
@@ -87,7 +88,7 @@ FABRIC_FULL_FIELDS = (
 FABRIC_BASIC_FIELDS = "index,fabric.state,fabric.status"
 # Unrecovered refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside
 # FABRIC_ERROR_WINDOW to confirm Fabric Manager lost multicast grants. Any
-# refusal at or before FM's newest successful multicast allocation in
+# refusal strictly before FM's newest successful multicast allocation in
 # FM_LOG_PATH is a transient in-band NACK while FM kept serving multicast.
 FABRIC_ERROR_WINDOW = 3600
 FABRIC_ERROR_MIN_SPAN = 60
@@ -106,7 +107,6 @@ FM_LOG_MONTHS = {
 FM_LOG_TS_RE = re.compile(
     r"^\[([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\]"
 )
-TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2})(\d{2})$")
 
 # The main nvidia-smi query erroring or running past this is a GPU hang
 # (reported as gpu_query_hung=true). The unit's TimeoutSec leaves room for it.
@@ -969,42 +969,69 @@ def collect_host_metrics():
     }
 
 
-def _parse_fm_log_time(line, tz_offset):
-    """Parse '[Dec 10 2026 14:34:06] ...' + host tz offset ('-0800') -> UTC epoch s.
+def _read_host_tz_name(localtime_path="/etc/localtime", timezone_path="/etc/timezone"):
+    """Return the host's IANA timezone name (e.g. 'America/Los_Angeles'), or None."""
+    resolved = os.path.realpath(localtime_path)
+    marker = "/zoneinfo/"
+    if marker in resolved:
+        return resolved.split(marker, 1)[1]
+    try:
+        with open(timezone_path, encoding="utf-8") as f:
+            name = f.read().strip()
+        return name or None
+    except OSError:
+        # Hosts without /etc/timezone fall back to UTC-only numeric offset handling.
+        return None
+
+
+def _parse_fm_log_time(line, tz_offset, tz_name=None):
+    """Parse '[Dec 10 2026 14:34:06] ...' in host timezone -> UTC epoch s.
+
+    Uses the host's IANA timezone rules (`tz_name`) so historical timestamps use
+    their own UTC offset across DST transitions and ambiguous fall-back repeated
+    hours or nonexistent spring-forward gaps fail safe (return None). Without an
+    IANA name, only UTC offsets ('+0000'/'-0000') are accepted.
 
     Args:
         line: One line from /var/log/fabricmanager.log.
         tz_offset: Host numeric UTC offset from `date +%z` (e.g. '-0800', '+0000').
+        tz_name: Host IANA timezone name (e.g. 'America/Los_Angeles'), or None.
 
     Returns:
-        UTC epoch seconds as int, or None if the timestamp or offset is invalid.
+        UTC epoch seconds as int, or None if invalid or DST-ambiguous.
     """
     ts_match = FM_LOG_TS_RE.match(line.strip())
-    tz_match = TZ_OFFSET_RE.match((tz_offset or "").strip())
-    if not ts_match or not tz_match:
+    if not ts_match:
         return None
     month = FM_LOG_MONTHS.get(ts_match.group(1))
     if month is None:
         return None
-    sign = 1 if tz_match.group(1) == "+" else -1
-    hours = int(tz_match.group(2))
-    minutes = int(tz_match.group(3))
-    if hours > 23 or minutes > 59:
-        return None
-    tz = datetime.timezone(datetime.timedelta(minutes=sign * (hours * 60 + minutes)))
     try:
-        dt = datetime.datetime(
+        naive = datetime.datetime(
             int(ts_match.group(3)),
             month,
             int(ts_match.group(2)),
             int(ts_match.group(4)),
             int(ts_match.group(5)),
             int(ts_match.group(6)),
-            tzinfo=tz,
         )
     except ValueError:
         return None
-    return int(dt.timestamp())
+    if tz_name:
+        try:
+            zi = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+        dt0 = naive.replace(tzinfo=zi, fold=0)
+        dt1 = naive.replace(tzinfo=zi, fold=1)
+        if dt0.utcoffset() != dt1.utcoffset():
+            return None
+        if dt0.astimezone(datetime.timezone.utc).astimezone(zi).replace(tzinfo=None) != naive:
+            return None
+        return int(dt0.timestamp())
+    if (tz_offset or "").strip() in ("+0000", "-0000"):
+        return int(naive.replace(tzinfo=datetime.timezone.utc).timestamp())
+    return None
 
 
 def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
@@ -1019,7 +1046,7 @@ def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
         Newest confirmed refusal timestamp (float) inside FABRIC_ERROR_WINDOW, or None.
     """
     if fm_last_ok_s is not None and fm_last_ok_s <= now_s + FM_FUTURE_SLACK_SECONDS:
-        active = [ts for ts in refusals if int(ts) > fm_last_ok_s]
+        active = [ts for ts in refusals if ts >= fm_last_ok_s]
     else:
         active = list(refusals)
     if not active:
@@ -1060,7 +1087,7 @@ def _read_fm_last_ok_line(log_path=None):
 
 
 def parse_fabric_output(now_s, journal_out, nvlink_out, smi_out,
-                        fm_ok_line=None, tz_offset="+0000"):
+                        fm_ok_line=None, tz_offset="+0000", tz_name=None):
     """Parse wall-clock time, kernel journal, nvlink -s and nvidia-smi fabric fields -> (ok, error).
 
     Accepts both 8-column (driver 580+/595+) and 3-column (driver 570, where
@@ -1130,7 +1157,8 @@ def parse_fabric_output(now_s, journal_out, nvlink_out, smi_out,
 
     errors = []
     fm_last_ok_s = (
-        _parse_fm_log_time(fm_ok_line, tz_offset) if fm_ok_line else None
+        _parse_fm_log_time(fm_ok_line, tz_offset, tz_name=tz_name)
+        if fm_ok_line else None
     )
     confirmed_at = _confirmed_refusal_time(refusals, now_s, fm_last_ok_s)
     if confirmed_at is not None:
@@ -1158,6 +1186,7 @@ def query_fabric():
     local_now = datetime.datetime.now().astimezone()
     now_s = int(local_now.timestamp())
     tz_offset = local_now.strftime("%z")
+    tz_name = _read_host_tz_name()
     journal_res = subprocess.run(
         [
             "journalctl", "-k", "-b", "0",
@@ -1192,7 +1221,7 @@ def query_fabric():
             )
     return parse_fabric_output(
         now_s, journal_res.stdout, nvlink_res.stdout, smi_res.stdout,
-        fm_ok_line=fm_ok_line, tz_offset=tz_offset,
+        fm_ok_line=fm_ok_line, tz_offset=tz_offset, tz_name=tz_name,
     )
 
 

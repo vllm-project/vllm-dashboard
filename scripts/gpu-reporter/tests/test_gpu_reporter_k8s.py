@@ -481,10 +481,11 @@ DCGM_TWO_GPU = (DCGM_FIXTURE.replace("GPU-aaaa", "GPU-bbbb")
 # state, status, summary gets the health detail a healthy node reports
 # (bandwidth, route recovery, route unhealthy, access timeout).
 def fabric_output(now_s, rows, journal=None, nvlinks=None, fm_ok=None,
-                  tz_offset="+0000"):
+                  tz_offset="+0000", tz_name=None):
     rows = [row if row.count(",") == 6 else row + ", N/A, N/A, N/A, False"
             for row in rows]
-    lines = [f"host_time {now_s} {tz_offset}"]
+    host_time = f"host_time {now_s} {tz_offset}" + (f" {tz_name}" if tz_name else "")
+    lines = [host_time]
     if journal:
         lines.append(journal)
     lines.append("__fabric_journal_ok__")
@@ -934,11 +935,13 @@ def test_parse_fabric_output_corroborates_with_fm_allocations(reporter_k8s):
     # Even before FM allocates after refusal 2, refusal 1 was cleared by
     # fm_ok_between, leaving only refusal 2 (0 s span < 60 s).
     assert parse(fabric_output(
-        1796941040, healthy, two_blips, fm_ok=fm_ok_between, tz_offset="-0800",
+        1796941040, healthy, two_blips, fm_ok=fm_ok_between,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
     )) == (True, None)
     # Once FM allocates after refusal 2, all refusals are cleared.
     assert parse(fabric_output(
-        1796941200, healthy, two_blips, fm_ok=fm_ok_after, tz_offset="-0800",
+        1796941200, healthy, two_blips, fm_ok=fm_ok_after,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
     )) == (True, None)
 
     # Real FM outage: FM stopped allocating at 13:48:10 UTC (05:48:10 PST),
@@ -955,66 +958,88 @@ def test_parse_fabric_output_corroborates_with_fm_allocations(reporter_k8s):
         fm_line(1794577804.429104),  # 13:50:04 UTC (+111.55 s)
     ])
     ok, error = parse(fabric_output(
-        1794577864, healthy, outage, fm_ok=fm_ok_before_outage, tz_offset="-0800",
+        1794577864, healthy, outage, fm_ok=fm_ok_before_outage,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
     ))
     assert ok is False
     assert error == "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 1 min ago"
 
-    # Same-second boundary: FM allocation at second S clears refusal at S.999,
-    # while refusals at S+1 and S+61 still confirm an outage.
+    # Same-second boundary: FM allocation at second S (22:12:55) has 1-second
+    # resolution, so refusals at S.999 and S+60.999 stay active (do not hide an
+    # outage that began later in second S). Refusals strictly before S clear.
     fm_ok_utc = (
         "[Dec 10 2026 22:12:55] [INFO] [tid 5260] successfully setup "
         "multicast team for request id 1796940775000000."
     )
-    same_sec_only = "\n".join([fm_line(1796940775.999), fm_line(1796940835.999)])
+    same_sec_outage = "\n".join([fm_line(1796940775.999), fm_line(1796940835.999)])
     assert parse(fabric_output(
-        1796940900, healthy, same_sec_only, fm_ok=fm_ok_utc, tz_offset="+0000",
+        1796940900, healthy, same_sec_outage, fm_ok=fm_ok_utc, tz_offset="+0000",
+    ))[0] is False
+    before_sec_cleared = "\n".join([fm_line(1796940774.999), fm_line(1796940834.999)])
+    assert parse(fabric_output(
+        1796940900, healthy, before_sec_cleared, fm_ok=fm_ok_utc, tz_offset="+0000",
     )) == (True, None)
-    next_sec_outage = "\n".join([fm_line(1796940776.000), fm_line(1796940836.000)])
+
+    # DST fall-back (2026-11-01 America/Los_Angeles):
+    # - 01:10 local is ambiguous (08:10 UTC PDT vs 09:10 UTC PST). Read at
+    #   01:20 PST (1793524800), it must NOT be interpreted as 09:10 UTC to hide
+    #   refusals at 09:02 (1793523720) and 09:04 (1793523840) UTC.
+    # - 00:50 local is unambiguously 07:50 UTC (PDT -0700), even when read at
+    #   01:20 PST (-0800), so refusals at 08:30 and 08:32 UTC (inside the 1-hour
+    #   window, before 08:50 UTC) still fail.
+    dst_refusals = "\n".join([fm_line(1793523720.0), fm_line(1793523840.0)])
+    ambiguous_fm_ok = (
+        "[Nov 01 2026 01:10:00] [INFO] [tid 1] allocated MLID 0xc001 successfully."
+    )
     assert parse(fabric_output(
-        1796940900, healthy, next_sec_outage, fm_ok=fm_ok_utc, tz_offset="+0000",
+        1793524800, healthy, dst_refusals, fm_ok=ambiguous_fm_ok,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    ))[0] is False
+    pre_dst_fm_ok = (
+        "[Nov 01 2026 00:50:00] [INFO] [tid 1] allocated MLID 0xc001 successfully."
+    )
+    pre_dst_refusals = "\n".join([fm_line(1793521800.0), fm_line(1793521920.0)])
+    assert parse(fabric_output(
+        1793524800, healthy, pre_dst_refusals, fm_ok=pre_dst_fm_ok,
+        tz_offset="-0800", tz_name="America/Los_Angeles",
     ))[0] is False
 
-    # DST fall-back / clock jump: a parsed fm_ok more than 5 s in the future
-    # relative to host_time is ignored (fail-safe: does not hide a real fault).
+    # Future-clock guard: a parsed fm_ok > 5 s ahead of host_time is ignored;
+    # within 5 s slack it is accepted (and clears refusals strictly before it).
     future_fm_ok = (
         "[Dec 10 2026 22:14:06] [INFO] [tid 5260] multicast group 7 is allocated."
     )
     assert parse(fabric_output(
-        1796940840, healthy, next_sec_outage, fm_ok=future_fm_ok, tz_offset="+0000",
+        1796940840, healthy, same_sec_outage, fm_ok=future_fm_ok, tz_offset="+0000",
     ))[0] is False
-    # Within the 5 s slack (22:14:05 vs now 22:14:00), fm_ok is accepted.
     within_slack = (
         "[Dec 10 2026 22:14:05] [INFO] [tid 5260] multicast group 7 is allocated."
     )
     assert parse(fabric_output(
-        1796940840, healthy, next_sec_outage, fm_ok=within_slack, tz_offset="+0000",
+        1796940840, healthy, same_sec_outage, fm_ok=within_slack, tz_offset="+0000",
     )) == (True, None)
 
-    # Unparseable fm_ok timestamp or invalid tz_offset fails safe (does not clear).
+    # Unparseable fm_ok timestamp, missing tz_name for non-UTC offset, spring-forward
+    # gap, or unknown IANA tz_name all fail safe (do not clear refusals).
     assert parse(fabric_output(
-        1796940900, healthy, next_sec_outage, fm_ok="garbage line", tz_offset="+0000",
+        1796940900, healthy, same_sec_outage, fm_ok="garbage line", tz_offset="+0000",
     ))[0] is False
     assert parse(fabric_output(
-        1796940900, healthy, next_sec_outage, fm_ok=fm_ok_after, tz_offset="PST",
+        1796940900, healthy, same_sec_outage, fm_ok=fm_ok_after, tz_offset="-0800",
     ))[0] is False
-
-    # Positive offset with minutes (+0530), boundary offsets (+2359 valid; +2400/+0060 invalid),
-    # minute vs second precision, and all 12 English month abbreviations.
     assert reporter_k8s._parse_fm_log_time(
-        "[Dec 10 2026 03:42:55] [INFO] ok", "+0530",
+        "[Mar 08 2026 02:30:00] [INFO] ok", "-0700", tz_name="America/Los_Angeles",
+    ) is None
+    assert reporter_k8s._parse_fm_log_time(
+        "[Dec 10 2026 10:00:00] [INFO] ok", "+0000", tz_name="Mars/Olympus",
+    ) is None
+
+    # Positive IANA timezone (+0530 Asia/Kolkata), minute/second precision, and all 12 months.
+    assert reporter_k8s._parse_fm_log_time(
+        "[Dec 10 2026 03:42:55] [INFO] ok", "+0530", tz_name="Asia/Kolkata",
     ) == 1796854375  # 2026-12-09 22:12:55 UTC
     assert reporter_k8s._parse_fm_log_time(
-        "[Dec 10 2026 23:59:00] [INFO] ok", "+2359",
-    ) is not None
-    assert reporter_k8s._parse_fm_log_time(
-        "[Dec 10 2026 10:00:00] [INFO] ok", "+2400",
-    ) is None
-    assert reporter_k8s._parse_fm_log_time(
-        "[Dec 10 2026 10:00:00] [INFO] ok", "+0060",
-    ) is None
-    assert reporter_k8s._parse_fm_log_time(
-        "[Dec 10 2026 14:17:18] [INFO] ok", "-0800",
+        "[Dec 10 2026 14:17:18] [INFO] ok", "-0800", tz_name="America/Los_Angeles",
     ) == 1796941038
     expected_months = [
         ("Jan", 1767225600), ("Feb", 1769904000), ("Mar", 1772323200),
@@ -1057,6 +1082,7 @@ def test_fabric_script_executes_and_fails_closed_on_journal_error(
         "#!/bin/sh\n"
         "shift\n"
         "case \"$1\" in\n"
+        "  readlink) echo \"/usr/share/zoneinfo/America/Los_Angeles\" ;;\n"
         "  date) echo \"1796941200 -0800\" ;;\n"
         "  journalctl)\n"
         "    if [ \"$FAKE_JOURNAL_FAIL\" = \"1\" ]; then exit 1; fi\n"

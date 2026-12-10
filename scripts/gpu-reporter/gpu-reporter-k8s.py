@@ -55,7 +55,7 @@ Environment variables:
 """
 
 import concurrent.futures
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -63,6 +63,7 @@ import shlex
 import subprocess
 import sys
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import urllib.request
 from datetime import datetime, timezone
 
@@ -400,9 +401,9 @@ def read_network_probes(pod):
 #
 # Refusals are read with wall-clock UTC timestamps (journalctl -o short-unix)
 # instead of dmesg monotonic time, so they compare directly against Fabric
-# Manager's own log without uptime drift. Any refusal at or before FM's newest
-# successful multicast allocation is a transient in-band NACK while FM kept
-# serving multicast (seen 2026-12-01..03 and 2026-12-10), not a dead FM.
+# Manager's own log without uptime drift. Any refusal strictly before FM's
+# newest successful multicast allocation is a transient in-band NACK while FM
+# kept serving multicast (seen 2026-12-01..03 and 2026-12-10), not a dead FM.
 FM_OK_PATTERN = (
     "allocated MLID .* successfully"
     "|successfully setup multicast team"
@@ -418,10 +419,11 @@ FM_LOG_MONTHS = {
 FM_LOG_TS_RE = re.compile(
     r"^\[([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\]"
 )
-TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2})(\d{2})$")
 
 FABRIC_SCRIPT = f"""
-t=$(chroot /host date '+%s %z') && echo "host_time $t"
+tz=$(chroot /host readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
+[ -z "$tz" ] && [ -r /host/etc/timezone ] && tz=$(tr -d ' \\t\\r\\n' < /host/etc/timezone)
+t=$(chroot /host date '+%s %z') && echo "host_time $t $tz"
 (chroot /host journalctl -k -b 0 --since "2 hours ago" -o short-unix --no-pager && echo "{FABRIC_JOURNAL_MARKER}") | grep -F -e NV_ERR_FABRIC_MANAGER_NOT_PRESENT -e "{FABRIC_JOURNAL_MARKER}"
 if [ -r /host/var/log/fabricmanager.log ]; then
   fm_ok=$(tail -c {FM_LOG_TAIL_BYTES} /host/var/log/fabricmanager.log | grep -aE '{FM_OK_PATTERN}' | tail -n 1)
@@ -444,42 +446,54 @@ FABRIC_ERROR_WINDOW = 3600
 FABRIC_ERROR_MIN_SPAN = 60
 
 
-def _parse_fm_log_time(line, tz_offset):
-    """Parse '[Dec 10 2026 14:34:06] ...' + host tz offset ('-0800') -> UTC epoch s.
+def _parse_fm_log_time(line, tz_offset, tz_name=None):
+    """Parse '[Dec 10 2026 14:34:06] ...' in host timezone -> UTC epoch s.
+
+    Uses the host's IANA timezone rules (`tz_name`) so historical timestamps use
+    their own UTC offset across DST transitions and ambiguous fall-back repeated
+    hours or nonexistent spring-forward gaps fail safe (return None). Without an
+    IANA name, only UTC offsets ('+0000'/'-0000') are accepted.
 
     Args:
         line: One line from /var/log/fabricmanager.log.
         tz_offset: Host numeric UTC offset from `date +%z` (e.g. '-0800', '+0000').
+        tz_name: Host IANA timezone name (e.g. 'America/Los_Angeles'), or None.
 
     Returns:
-        UTC epoch seconds as int, or None if the timestamp or offset is invalid.
+        UTC epoch seconds as int, or None if invalid or DST-ambiguous.
     """
     ts_match = FM_LOG_TS_RE.match(line.strip())
-    tz_match = TZ_OFFSET_RE.match((tz_offset or "").strip())
-    if not ts_match or not tz_match:
+    if not ts_match:
         return None
     month = FM_LOG_MONTHS.get(ts_match.group(1))
     if month is None:
         return None
-    sign = 1 if tz_match.group(1) == "+" else -1
-    hours = int(tz_match.group(2))
-    minutes = int(tz_match.group(3))
-    if hours > 23 or minutes > 59:
-        return None
-    tz = timezone(timedelta(minutes=sign * (hours * 60 + minutes)))
     try:
-        dt = datetime(
+        naive = datetime(
             int(ts_match.group(3)),
             month,
             int(ts_match.group(2)),
             int(ts_match.group(4)),
             int(ts_match.group(5)),
             int(ts_match.group(6)),
-            tzinfo=tz,
         )
     except ValueError:
         return None
-    return int(dt.timestamp())
+    if tz_name:
+        try:
+            zi = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+        dt0 = naive.replace(tzinfo=zi, fold=0)
+        dt1 = naive.replace(tzinfo=zi, fold=1)
+        if dt0.utcoffset() != dt1.utcoffset():
+            return None
+        if dt0.astimezone(timezone.utc).astimezone(zi).replace(tzinfo=None) != naive:
+            return None
+        return int(dt0.timestamp())
+    if (tz_offset or "").strip() in ("+0000", "-0000"):
+        return int(naive.replace(tzinfo=timezone.utc).timestamp())
+    return None
 
 
 def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
@@ -495,9 +509,9 @@ def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
     """
     if fm_last_ok_s is not None and fm_last_ok_s <= now_s + FM_FUTURE_SLACK_SECONDS:
         # FM log timestamps have 1-second resolution while journalctl has
-        # microseconds; comparing whole seconds clears a same-second transient
-        # NACK while any refusal in the next second or later stays active.
-        active = [ts for ts in refusals if int(ts) > fm_last_ok_s]
+        # microseconds; clear only refusals strictly before fm_last_ok_s so a
+        # refusal later in the same second as FM's last allocation is retained.
+        active = [ts for ts in refusals if ts >= fm_last_ok_s]
     else:
         active = list(refusals)
     if not active:
@@ -526,7 +540,7 @@ def parse_fabric_output(text):
     Raises when the host clock, the kernel journal or nvlink read, or every
     GPU row is missing: no reading.
     """
-    now_s, tz_offset, fm_ok_line = None, None, None
+    now_s, tz_offset, tz_name, fm_ok_line = None, None, None, None
     refusals, problems = [], {}
     kernel_read = links_read = False
     links = {}  # GPU index -> [links, inactive links]
@@ -541,6 +555,7 @@ def parse_fabric_output(text):
                     pass
                 else:
                     tz_offset = parts[2]
+                    tz_name = parts[3] if len(parts) >= 4 else None
         elif line == FABRIC_JOURNAL_MARKER:
             kernel_read = True
         elif line.startswith("fm_ok "):
@@ -589,7 +604,8 @@ def parse_fabric_output(text):
         raise RuntimeError("no fabric reading")
     errors = []
     fm_last_ok_s = (
-        _parse_fm_log_time(fm_ok_line, tz_offset) if fm_ok_line else None
+        _parse_fm_log_time(fm_ok_line, tz_offset, tz_name=tz_name)
+        if fm_ok_line else None
     )
     confirmed_at = _confirmed_refusal_time(refusals, now_s, fm_last_ok_s)
     if confirmed_at is not None:
