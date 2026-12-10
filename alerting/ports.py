@@ -56,6 +56,7 @@ class AlertPath(StrEnum):
     INFRA = "infra"
     SELECTOR = "selector"
     TRIAGE = "triage"
+    ROCM = "rocm"
 
 
 class DeliveryMode(StrEnum):
@@ -75,6 +76,11 @@ class NotificationIntent:
     `destination` never contains a secret: it is a channel ID for bot-token
     delivery, or a logical webhook name resolved from the environment at
     delivery time.
+
+    `thread_parent` makes the message a reply in the Slack thread of that
+    delivery; `edit_of` makes it an in-place edit (chat.update) of that
+    delivery's message. Either one holds the record back until the target
+    record is delivered, dead-lettered, or known never to post (shadow).
     """
 
     delivery_id: str
@@ -84,6 +90,8 @@ class NotificationIntent:
     destination_mode: DestinationMode
     destination: str
     payload: dict[str, Any] = field(default_factory=dict)
+    thread_parent: str | None = None
+    edit_of: str | None = None
 
 
 @dataclass
@@ -105,6 +113,8 @@ class NotificationIntentRecord:
     slack_ts: str | None = None
     last_error: str | None = None
     superseded_by: str | None = None
+    thread_parent: str | None = None
+    edit_of: str | None = None
 
 
 class SlackTransientError(Exception):
@@ -150,6 +160,8 @@ class OutboxStore(Protocol):
         """Insert the message; an existing `delivery_id` is a silent no-op
         (Postgres: INSERT ... ON CONFLICT (delivery_id) DO NOTHING), so a
         retried handler can safely re-enqueue its deterministic delivery IDs.
+        A newly inserted edit (`edit_of` set) supersedes the still-pending
+        edits of the same target, so only the latest edit is delivered.
         """
         ...
 
@@ -165,7 +177,10 @@ class OutboxStore(Protocol):
 
         Leasing MUST increment each record's attempts, and the returned
         records carry the incremented count — the runtime's max-attempts
-        dead-letter check depends on it.
+        dead-letter check depends on it. A record with `thread_parent` or
+        `edit_of` is due only once that target is delivered, dead-lettered,
+        or a shadow record; records lease in (next_attempt_at, created_at,
+        delivery_id) order.
         """
         ...
 

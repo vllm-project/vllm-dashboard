@@ -115,3 +115,46 @@ recorder, or the selector itself. It opens on the first breaching
 observation and resolves on the first healthy one, so it is one Slack
 message edited in place.
 _Avoid_: Coverage alert
+
+**ROCm Evaluation**:
+One two-minute pass of the ROCm path: it reads every branch of `ci` for ROCm
+jobs, merges what it read into the ROCm attempts ledger, and runs the rules.
+It is good when every required read returned completely and the job data is
+fresh; only a good one can fire, rise or resolve an alert.
+_Avoid_: Scan, poll
+
+**ROCm Attempt**:
+One Buildkite job id of a ROCm job of `ci` (on `amd-cpu` or an `amd_` queue)
+that failed, not soft-failed, or ended without starting. An automatic retry
+is a new attempt.
+_Avoid_: Job failure, run
+
+**Unit**:
+What ROCm counts treat as one: a main build, a pull request with all its
+builds, or another branch with all its builds.
+_Avoid_: Build, author
+
+**ROCm Alert Thread**:
+One problem's Slack thread in the ROCm channel: a top-level message, then
+replies and in-place edits. It pages `@channel` once when it first reaches
+P0, and again only after it resolves and reopens at P0.
+_Avoid_: Alert, message
+
+**ROCm Group**:
+What ROCm counts count failures of: a step of the gate queue (`amd-cpu`,
+named by its step key) or a GPU test group (the job label without its shard
+suffix; the hardware is part of the name).
+_Avoid_: Step, test, job
+
+**Stays Failed**:
+A ROCm job whose last automatic attempt failed, whatever the reason, read
+from the job's own retry rules. A job whose automatic retry passed is
+recovered by retry; a pass after a manual retry is not.
+_Avoid_: Hard failure, final failure
+
+**ROCm Incident**:
+Jobs whose logs or fields show one infrastructure class (credentials,
+Docker Hub, DNS, hardware, pods, Hugging Face) on one thread key, with gaps
+of at most 30 minutes between them. One incident is one ROCm Alert Thread
+(`<key>/<class>`), which never reopens once resolved.
+_Avoid_: Outage, cluster

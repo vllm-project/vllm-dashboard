@@ -243,13 +243,38 @@ class PostgresAlertStore:
         *,
         next_attempt_at: datetime,
     ) -> None:
-        connection.execute(
+        if message.thread_parent is None and message.edit_of is None:
+            connection.execute(
+                """
+                INSERT INTO alerting_notification_outbox (
+                    delivery_id, alert_ref, alert_path, delivery_mode,
+                    destination_mode, destination, payload, next_attempt_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (delivery_id) DO NOTHING
+                """,
+                (
+                    message.delivery_id,
+                    message.alert_ref,
+                    message.alert_path.value,
+                    message.delivery_mode.value,
+                    message.destination_mode.value,
+                    message.destination,
+                    json.dumps(message.payload),
+                    next_attempt_at,
+                ),
+            )
+            return
+        # Thread replies and edits (migration 0053). A new edit supersedes
+        # the target's still-pending edits, so only the latest one posts.
+        inserted = connection.execute(
             """
             INSERT INTO alerting_notification_outbox (
                 delivery_id, alert_ref, alert_path, delivery_mode,
-                destination_mode, destination, payload, next_attempt_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                destination_mode, destination, payload, next_attempt_at,
+                thread_parent, edit_of
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)
             ON CONFLICT (delivery_id) DO NOTHING
+            RETURNING delivery_id
             """,
             (
                 message.delivery_id,
@@ -260,8 +285,22 @@ class PostgresAlertStore:
                 message.destination,
                 json.dumps(message.payload),
                 next_attempt_at,
+                message.thread_parent,
+                message.edit_of,
             ),
-        )
+        ).fetchone()
+        if inserted is not None and message.edit_of is not None:
+            connection.execute(
+                """
+                UPDATE alerting_notification_outbox
+                SET superseded_by = %s
+                WHERE edit_of = %s
+                  AND delivery_id <> %s
+                  AND status IN ('pending', 'retrying')
+                  AND superseded_by IS NULL
+                """,
+                (message.delivery_id, message.edit_of, message.delivery_id),
+            )
 
     def lease_due(
         self,
@@ -276,16 +315,28 @@ class PostgresAlertStore:
                 rows = connection.execute(
                     """
                     WITH due AS (
-                        SELECT delivery_id
-                        FROM alerting_notification_outbox
-                        WHERE status IN ('pending', 'retrying')
-                          AND delivery_mode = 'live'
-                          AND (%s::text IS NULL OR alert_path = %s)
-                          AND superseded_by IS NULL
-                          AND next_attempt_at <= %s
-                          AND (lease_expires_at IS NULL OR lease_expires_at <= %s)
-                        ORDER BY next_attempt_at
-                        FOR UPDATE SKIP LOCKED
+                        SELECT o.delivery_id
+                        FROM alerting_notification_outbox AS o
+                        WHERE o.status IN ('pending', 'retrying')
+                          AND o.delivery_mode = 'live'
+                          AND (%s::text IS NULL OR o.alert_path = %s)
+                          AND o.superseded_by IS NULL
+                          AND o.next_attempt_at <= %s
+                          AND (o.lease_expires_at IS NULL OR o.lease_expires_at <= %s)
+                          -- A thread reply or edit waits for its target.
+                          AND (
+                              COALESCE(o.thread_parent, o.edit_of) IS NULL
+                              OR NOT EXISTS (
+                                  SELECT 1
+                                  FROM alerting_notification_outbox AS target
+                                  WHERE target.delivery_id
+                                        = COALESCE(o.thread_parent, o.edit_of)
+                                    AND target.status IN ('pending', 'retrying')
+                                    AND target.delivery_mode = 'live'
+                              )
+                          )
+                        ORDER BY o.next_attempt_at, o.created_at, o.delivery_id
+                        FOR UPDATE OF o SKIP LOCKED
                         LIMIT %s
                     )
                     UPDATE alerting_notification_outbox AS outbox
@@ -298,7 +349,8 @@ class PostgresAlertStore:
                               outbox.payload, outbox.status, outbox.attempts,
                               outbox.next_attempt_at, outbox.lease_expires_at,
                               outbox.slack_ts, outbox.last_error,
-                              outbox.created_at, outbox.superseded_by
+                              outbox.created_at, outbox.superseded_by,
+                              outbox.thread_parent, outbox.edit_of
                     """,
                     (
                         alert_path.value if alert_path is not None else None,
@@ -329,6 +381,8 @@ class PostgresAlertStore:
             slack_ts=row[11],
             last_error=row[12],
             superseded_by=row[14],
+            thread_parent=row[15] if len(row) > 15 else None,
+            edit_of=row[16] if len(row) > 16 else None,
         )
 
     def mark_delivered(
@@ -396,7 +450,7 @@ class PostgresAlertStore:
                        destination_mode, destination,
                        payload, status, attempts, next_attempt_at,
                        lease_expires_at, slack_ts, last_error, created_at,
-                       superseded_by
+                       superseded_by, thread_parent, edit_of
                 FROM alerting_notification_outbox
                 WHERE delivery_id = %s
                 """,
@@ -413,7 +467,7 @@ class PostgresAlertStore:
                 SELECT delivery_id, alert_ref, alert_path, delivery_mode,
                        destination_mode, destination, payload, status, attempts,
                        next_attempt_at, lease_expires_at, slack_ts, last_error,
-                       created_at, superseded_by
+                       created_at, superseded_by, thread_parent, edit_of
                 FROM alerting_notification_outbox
                 WHERE alert_path = %s AND delivery_mode = 'shadow'
                 ORDER BY created_at DESC, delivery_id DESC

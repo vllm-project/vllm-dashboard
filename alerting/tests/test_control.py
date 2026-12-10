@@ -49,6 +49,7 @@ def test_reconcile_controls_defaults_missing_path_to_shadow_and_disables_one_pat
             AlertPath.INFRA: ControlMode.DISABLED,
             AlertPath.SELECTOR: ControlMode.DISABLED,
             AlertPath.TRIAGE: ControlMode.DISABLED,
+            AlertPath.ROCM: ControlMode.DISABLED,
         }
     )
     units = RecordingUnits()
@@ -82,6 +83,7 @@ def test_reconcile_controls_defaults_missing_path_to_shadow_and_disables_one_pat
         "alerting-triage-ingest.timer",
         "alerting-triage-route.timer",
         "alerting-triage-digest.timer",
+        "alerting-rocm.timer",
     ]
     assert units.stopped == [
         "alerting-full-ci.service",
@@ -96,6 +98,7 @@ def test_reconcile_controls_defaults_missing_path_to_shadow_and_disables_one_pat
         "alerting-triage-ingest.service",
         "alerting-triage-route.service",
         "alerting-triage-digest.service",
+        "alerting-rocm.service",
     ]
 
 
@@ -108,6 +111,7 @@ def test_live_control_enables_only_selected_path(tmp_path: Path) -> None:
             AlertPath.INFRA: ControlMode.DISABLED,
             AlertPath.SELECTOR: ControlMode.DISABLED,
             AlertPath.TRIAGE: ControlMode.DISABLED,
+            AlertPath.ROCM: ControlMode.DISABLED,
         }
     )
     units = RecordingUnits()
@@ -130,6 +134,7 @@ def test_main_ci_live_control_enables_its_independent_timers(tmp_path: Path) -> 
             AlertPath.INFRA: ControlMode.DISABLED,
             AlertPath.SELECTOR: ControlMode.DISABLED,
             AlertPath.TRIAGE: ControlMode.DISABLED,
+            AlertPath.ROCM: ControlMode.DISABLED,
         }
     )
     units = RecordingUnits()
@@ -155,6 +160,7 @@ def test_infra_live_control_enables_its_timer_and_mode(tmp_path: Path) -> None:
             AlertPath.INFRA: ControlMode.LIVE,
             AlertPath.SELECTOR: ControlMode.DISABLED,
             AlertPath.TRIAGE: ControlMode.DISABLED,
+            AlertPath.ROCM: ControlMode.DISABLED,
         }
     )
     units = RecordingUnits()
@@ -177,6 +183,7 @@ def test_missing_infra_control_defaults_to_shadow(tmp_path: Path) -> None:
             AlertPath.INFRA: None,
             AlertPath.SELECTOR: ControlMode.DISABLED,
             AlertPath.TRIAGE: ControlMode.DISABLED,
+            AlertPath.ROCM: ControlMode.DISABLED,
         }
     )
     units = RecordingUnits()
@@ -202,6 +209,7 @@ def test_missing_selector_control_defaults_to_shadow_with_both_timers(
             AlertPath.INFRA: ControlMode.DISABLED,
             AlertPath.SELECTOR: None,
             AlertPath.TRIAGE: ControlMode.DISABLED,
+            AlertPath.ROCM: ControlMode.DISABLED,
         }
     )
     units = RecordingUnits()
@@ -216,3 +224,17 @@ def test_missing_selector_control_defaults_to_shadow_with_both_timers(
         "alerting-selector-health.timer",
         "alerting-selector-health-pr.timer",
     ]
+
+
+def test_missing_rocm_control_defaults_to_shadow_with_its_timer(tmp_path: Path) -> None:
+    """The ROCm path ships inert: no control object means shadow."""
+    controls = MemoryAlertControl(
+        {path: ControlMode.DISABLED for path in AlertPath if path is not AlertPath.ROCM}
+    )
+    units = RecordingUnits()
+
+    reconcile_controls(controls=controls, units=units, mode_dir=tmp_path)
+
+    assert controls.writes == [(AlertPath.ROCM, ControlMode.SHADOW)]
+    assert (tmp_path / "rocm.mode").read_text() == "ALERTING_DELIVERY_MODE=shadow\n"
+    assert units.enabled == ["alerting-rocm.timer"]

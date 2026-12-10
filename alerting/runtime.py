@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from math import isfinite
@@ -17,6 +17,7 @@ from alerting.ports import (
     ClaimOutcome,
     Clock,
     AutomationExecutionStore,
+    DeliveryMode,
     DestinationMode,
     NotificationIntentRecord,
     OutboxStatus,
@@ -100,6 +101,7 @@ class AlertingRuntime:
         max_delivery_attempts: int = DEFAULT_MAX_DELIVERY_ATTEMPTS,
         stale_notifications: StaleNotificationConsolidator | None = None,
         alert_path: AlertPath | None = None,
+        dispatch_rounds: int = 1,
     ) -> None:
         self._executions = executions
         self._outbox = outbox
@@ -111,6 +113,9 @@ class AlertingRuntime:
         self._max_delivery_attempts = max_delivery_attempts
         self._stale_notifications = stale_notifications
         self._alert_path = alert_path
+        # Thread replies and edits lease only after their target delivered;
+        # extra rounds let a reply follow its new root in the same run.
+        self._dispatch_rounds = max(1, dispatch_rounds)
 
     def process_command(self, command: ScheduledCommand) -> ProcessResult:
         handler = self._handlers.get(command.command_type)
@@ -136,6 +141,40 @@ class AlertingRuntime:
             self._executions.complete(key, now=self._clock.now())
         return ProcessResult(key, ProcessStatus.COMPLETED)
 
+    def _deliver_dependent(self, record: NotificationIntentRecord) -> str | None:
+        """Deliver a thread reply or an in-place edit of an earlier delivery.
+
+        A reply goes into its parent's Slack thread; when the parent never
+        posted (dead-lettered, shadow, webhook) it is posted top-level, since
+        every reply carries its own headline. An edit whose target never
+        posted has nothing to edit and is dead-lettered.
+        """
+        target_id = record.edit_of or record.thread_parent or ""
+        target = self._outbox.get_outbox(target_id)
+        ts = (
+            target.slack_ts
+            if target is not None
+            and target.status is OutboxStatus.DELIVERED
+            and target.delivery_mode is DeliveryMode.LIVE
+            else None
+        )
+        if record.edit_of is not None:
+            if target is None or not ts:
+                raise SlackPermanentError(
+                    f"edit target {target_id} was never posted to Slack"
+                )
+            self._slack.update_message(
+                channel=target.destination, ts=ts, payload=record.payload
+            )
+            return ts
+        payload = dict(record.payload)
+        if ts:
+            payload["thread_ts"] = ts
+        else:
+            payload.pop("reply_broadcast", None)
+        record = replace(record, payload=payload)
+        return self._slack.deliver(record)
+
     def _deliver_or_update(self, record: NotificationIntentRecord) -> str | None:
         """A resolve record edits its paired open message in place when possible.
 
@@ -146,6 +185,8 @@ class AlertingRuntime:
         the original is gone (deleted message, shadow-era open, webhook
         destination).
         """
+        if record.thread_parent is not None or record.edit_of is not None:
+            return self._deliver_dependent(record)
         if (
             record.delivery_id.endswith(":resolve")
             and record.destination_mode is DestinationMode.BOT_TOKEN
@@ -175,6 +216,20 @@ class AlertingRuntime:
         now = self._clock.now()
         if self._stale_notifications is not None:
             self._stale_notifications.consolidate_stale_notifications(now=now)
+        total = DispatchResult()
+        for _ in range(self._dispatch_rounds):
+            result = self._dispatch_round(limit=limit - total.delivered)
+            total = DispatchResult(
+                delivered=total.delivered + result.delivered,
+                retried=total.retried + result.retried,
+                dead_lettered=total.dead_lettered + result.dead_lettered,
+            )
+            if result.delivered + result.dead_lettered == 0 or total.delivered >= limit:
+                break
+        return total
+
+    def _dispatch_round(self, *, limit: int) -> DispatchResult:
+        now = self._clock.now()
         records = self._outbox.lease_due(
             now=now,
             lease_until=now + self._dispatch_lease,

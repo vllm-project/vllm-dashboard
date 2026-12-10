@@ -70,6 +70,9 @@ _UNITS = {
         ("alerting-triage-route.timer", "alerting-triage-route.service"),
         ("alerting-triage-digest.timer", "alerting-triage-digest.service"),
     ),
+    # ROCm CI alerts. Shadow until the control says live and
+    # SLACK_CI_ROCM_ALERT_CHANNEL is set (alerting/docs/rocm.md).
+    AlertPath.ROCM: (("alerting-rocm.timer", "alerting-rocm.service"),),
 }
 _MODE_FILES = {
     AlertPath.FAST_CI: "fast-ci.mode",
@@ -78,6 +81,7 @@ _MODE_FILES = {
     AlertPath.INFRA: "infra.mode",
     AlertPath.SELECTOR: "selector.mode",
     AlertPath.TRIAGE: "triage.mode",
+    AlertPath.ROCM: "rocm.mode",
 }
 
 
