@@ -8,13 +8,14 @@ import type {
 } from "@/lib/gpu-report";
 import {
   DESCENDING_FIRST_SORT_KEYS,
+  hostHealthDotStatus,
   hostReportStatus,
   indexHostsByName,
   isContainerPlumbingMount,
   isRamBackedMount,
   sortHostRows,
   worstAlertableDisk,
-  type HostReportStatus,
+  type HostHealthDotStatus,
   type HostRow,
   type HostSortKey,
   type SortDirection,
@@ -62,11 +63,11 @@ function formatAgo(minutes: number): string {
   return `${Math.round(minutes / 1440)}d ago`;
 }
 
-function HealthDot({ status }: { status: HostReportStatus }) {
+function HealthDot({ status }: { status: HostHealthDotStatus }) {
   const color =
     status === "unreporting"
       ? "bg-red-500"
-      : status === "stale"
+      : status === "stale" || status === "cordoned"
         ? "bg-amber-500"
         : "bg-emerald-500";
   return (
@@ -448,6 +449,10 @@ export function GpuHostTable({
                   ? Math.round((now - new Date(h.lastSeen).getTime()) / 60_000)
                   : 0;
               const status = now > 0 ? hostReportStatus(ago) : "fresh";
+              const dotStatus = hostHealthDotStatus(
+                status,
+                host?.node_conditions?.unschedulable === true,
+              );
               const unreporting = status === "unreporting";
               const stale = status !== "fresh";
               const isOpen = expanded === h.hostname;
@@ -473,7 +478,7 @@ export function GpuHostTable({
                   >
                     <td className="whitespace-nowrap px-5 py-3.5 font-medium sm:px-6">
                       <span className="mr-2 inline-flex">
-                        <HealthDot status={status} />
+                        <HealthDot status={dotStatus} />
                       </span>
                       {h.hostname}
                       {unreporting ? (

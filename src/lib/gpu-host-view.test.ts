@@ -6,6 +6,7 @@ import {
   buildHostRows,
   withoutRetiredHosts,
   diskUsedPct,
+  hostHealthDotStatus,
   hostReportStatus,
   indexHostsByName,
   isContainerPlumbingMount,
@@ -43,6 +44,15 @@ test("a host turns stale past five minutes and unreporting past ten", () => {
   assert.equal(hostReportStatus(HOST_STALE_MINUTES + 1), "stale");
   assert.equal(hostReportStatus(HOST_UNREPORTING_MINUTES), "stale");
   assert.equal(hostReportStatus(HOST_UNREPORTING_MINUTES + 1), "unreporting");
+});
+
+test("hostHealthDotStatus marks fresh cordoned hosts as cordoned and preserves silence states", () => {
+  assert.equal(hostHealthDotStatus("fresh", false), "fresh");
+  assert.equal(hostHealthDotStatus("fresh", true), "cordoned");
+  assert.equal(hostHealthDotStatus("stale", false), "stale");
+  assert.equal(hostHealthDotStatus("stale", true), "stale");
+  assert.equal(hostHealthDotStatus("unreporting", false), "unreporting");
+  assert.equal(hostHealthDotStatus("unreporting", true), "unreporting");
 });
 
 test("host temperature is the hottest GPU, not an average", () => {
