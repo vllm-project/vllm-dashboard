@@ -55,6 +55,7 @@ Environment variables:
 """
 
 import concurrent.futures
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -396,14 +397,40 @@ def read_network_probes(pod):
 # sign: NVLS jobs failed for 5 h while every GPU reported a healthy fabric.
 # A separate exec, so a driver without the fabric fields can't read as a
 # GPU hang.
-FABRIC_SCRIPT = """
-read u _ < /proc/uptime; echo "uptime ${u%%.*}"
-k=$(dmesg) && echo "dmesg ok"
-printf '%s\n' "$k" | grep -F NV_ERR_FABRIC_MANAGER_NOT_PRESENT
+#
+# Refusals are read with wall-clock UTC timestamps (journalctl -o short-unix)
+# instead of dmesg monotonic time, so they compare directly against Fabric
+# Manager's own log without uptime drift. Any refusal at or before FM's newest
+# successful multicast allocation is a transient in-band NACK while FM kept
+# serving multicast (seen 2026-12-01..03 and 2026-12-10), not a dead FM.
+FM_OK_PATTERN = (
+    "allocated MLID .* successfully"
+    "|successfully setup multicast team"
+    "|multicast group [0-9]+ is allocated"
+)
+FM_LOG_TAIL_BYTES = 4 * 1024 * 1024
+FM_FUTURE_SLACK_SECONDS = 5
+FABRIC_JOURNAL_MARKER = "__fabric_journal_ok__"
+FM_LOG_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+FM_LOG_TS_RE = re.compile(
+    r"^\[([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\]"
+)
+TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2})(\d{2})$")
+
+FABRIC_SCRIPT = f"""
+t=$(chroot /host date '+%s %z') && echo "host_time $t"
+(chroot /host journalctl -k -b 0 --since "2 hours ago" -o short-unix --no-pager && echo "{FABRIC_JOURNAL_MARKER}") | grep -F -e NV_ERR_FABRIC_MANAGER_NOT_PRESENT -e "{FABRIC_JOURNAL_MARKER}"
+if [ -r /host/var/log/fabricmanager.log ]; then
+  fm_ok=$(tail -c {FM_LOG_TAIL_BYTES} /host/var/log/fabricmanager.log | grep -aE '{FM_OK_PATTERN}' | tail -n 1)
+  [ -n "$fm_ok" ] && echo "fm_ok $fm_ok"
+fi
 n=$(nvidia-smi nvlink -s) && echo "nvlink ok"
-printf '%s\n' "$n"
-nvidia-smi --query-gpu=index,fabric.state,fabric.status,fabric.health.summary,\
-fabric.health.bandwidth,fabric.health.route_recovery_in_progress,\
+printf '%s\\n' "$n"
+nvidia-smi --query-gpu=index,fabric.state,fabric.status,fabric.health.summary,\\
+fabric.health.bandwidth,fabric.health.route_recovery_in_progress,\\
 fabric.health.route_unhealthy,fabric.health.access_timeout_recovery \\
   --format=csv,noheader
 """
@@ -411,9 +438,81 @@ fabric.health.route_unhealthy,fabric.health.access_timeout_recovery \\
 # them in the 2026-11-13 incident was 54 min, so a confirmed fault keeps the
 # host failing this long. A one-second blip (2026-12-01, 2 lines at one
 # timestamp while FM kept serving multicast) must not trip the rule, so
-# refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside the window.
+# unrecovered refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside
+# the window.
 FABRIC_ERROR_WINDOW = 3600
 FABRIC_ERROR_MIN_SPAN = 60
+
+
+def _parse_fm_log_time(line, tz_offset):
+    """Parse '[Dec 10 2026 14:34:06] ...' + host tz offset ('-0800') -> UTC epoch s.
+
+    Args:
+        line: One line from /var/log/fabricmanager.log.
+        tz_offset: Host numeric UTC offset from `date +%z` (e.g. '-0800', '+0000').
+
+    Returns:
+        UTC epoch seconds as int, or None if the timestamp or offset is invalid.
+    """
+    ts_match = FM_LOG_TS_RE.match(line.strip())
+    tz_match = TZ_OFFSET_RE.match((tz_offset or "").strip())
+    if not ts_match or not tz_match:
+        return None
+    month = FM_LOG_MONTHS.get(ts_match.group(1))
+    if month is None:
+        return None
+    sign = 1 if tz_match.group(1) == "+" else -1
+    hours = int(tz_match.group(2))
+    minutes = int(tz_match.group(3))
+    if hours > 23 or minutes > 59:
+        return None
+    tz = timezone(timedelta(minutes=sign * (hours * 60 + minutes)))
+    try:
+        dt = datetime(
+            int(ts_match.group(3)),
+            month,
+            int(ts_match.group(2)),
+            int(ts_match.group(4)),
+            int(ts_match.group(5)),
+            int(ts_match.group(6)),
+            tzinfo=tz,
+        )
+    except ValueError:
+        return None
+    return int(dt.timestamp())
+
+
+def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
+    """Return the newest confirmed refusal timestamp (UTC epoch s), or None.
+
+    Args:
+        refusals: Kernel NV_ERR_FABRIC_MANAGER_NOT_PRESENT timestamps (UTC epoch s).
+        now_s: Current host wall-clock time (UTC epoch s).
+        fm_last_ok_s: Newest FM multicast allocation timestamp (UTC epoch s), or None.
+
+    Returns:
+        Newest confirmed refusal timestamp (float) inside FABRIC_ERROR_WINDOW, or None.
+    """
+    if fm_last_ok_s is not None and fm_last_ok_s <= now_s + FM_FUTURE_SLACK_SECONDS:
+        # FM log timestamps have 1-second resolution while journalctl has
+        # microseconds; comparing whole seconds clears a same-second transient
+        # NACK while any refusal in the next second or later stays active.
+        active = [ts for ts in refusals if int(ts) > fm_last_ok_s]
+    else:
+        active = list(refusals)
+    if not active:
+        return None
+    active.sort()
+    confirmed_at = None
+    lo = 0
+    for later in active:
+        while active[lo] < later - FABRIC_ERROR_WINDOW:
+            lo += 1
+        if later - active[lo] >= FABRIC_ERROR_MIN_SPAN:
+            confirmed_at = later
+    if confirmed_at is not None and now_s - confirmed_at <= FABRIC_ERROR_WINDOW:
+        return confirmed_at
+    return None
 
 
 def parse_fabric_output(text):
@@ -424,18 +523,28 @@ def parse_fabric_output(text):
     timeout recovery (each critical in NVIDIA's health validation) fails the
     host, and so does any inactive NVLink (a sleeping one does not); N/A
     (no NVSwitch fabric, no status or no health detail) does not.
-    Raises when the uptime, the dmesg or nvlink read, or every GPU row is
-    missing: no reading.
+    Raises when the host clock, the kernel journal or nvlink read, or every
+    GPU row is missing: no reading.
     """
-    uptime_s, refusals, problems = None, [], {}
+    now_s, tz_offset, fm_ok_line = None, None, None
+    refusals, problems = [], {}
     kernel_read = links_read = False
     links = {}  # GPU index -> [links, inactive links]
     gpu = None
     for line in text.splitlines():
-        if line.startswith("uptime "):
-            uptime_s = int(line.split()[1])
-        elif line == "dmesg ok":
+        if line.startswith("host_time "):
+            parts = line.split()
+            if len(parts) >= 3:
+                try:
+                    now_s = int(parts[1])
+                except ValueError:
+                    pass
+                else:
+                    tz_offset = parts[2]
+        elif line == FABRIC_JOURNAL_MARKER:
             kernel_read = True
+        elif line.startswith("fm_ok "):
+            fm_ok_line = line[len("fm_ok "):]
         elif line == "nvlink ok":
             links_read = True
         elif line.startswith("GPU "):
@@ -448,8 +557,11 @@ def parse_fabric_output(text):
             links[gpu][0] += 1
             links[gpu][1] += "inactive" in line.lower()
         elif "NV_ERR_FABRIC_MANAGER_NOT_PRESENT" in line:
-            # dmesg time: "[726703.163732] NVRM: ..."
-            refusals.append(float(line[1:line.index("]")]))
+            # journalctl -o short-unix: "1796940775.672054 host kernel: NVRM: ..."
+            try:
+                refusals.append(float(line.split()[0]))
+            except (IndexError, ValueError):
+                pass
         else:
             cols = [col.strip() for col in line.split(",")]
             if len(cols) != 8 or not cols[0].isdigit():
@@ -473,20 +585,15 @@ def parse_fabric_output(text):
             else:
                 problem = ""
             problems.setdefault(problem, []).append(int(index))
-    if uptime_s is None or not kernel_read or not links_read or not problems:
+    if now_s is None or not kernel_read or not links_read or not problems:
         raise RuntimeError("no fabric reading")
     errors = []
-    confirmed_at = None
-    if refusals:
-        refusals.sort()
-        lo = 0
-        for later in refusals:
-            while refusals[lo] < later - FABRIC_ERROR_WINDOW:
-                lo += 1
-            if later - refusals[lo] >= FABRIC_ERROR_MIN_SPAN:
-                confirmed_at = later
-    if confirmed_at is not None and uptime_s - confirmed_at <= FABRIC_ERROR_WINDOW:
-        minutes = round((uptime_s - confirmed_at) / 60)
+    fm_last_ok_s = (
+        _parse_fm_log_time(fm_ok_line, tz_offset) if fm_ok_line else None
+    )
+    confirmed_at = _confirmed_refusal_time(refusals, now_s, fm_last_ok_s)
+    if confirmed_at is not None:
+        minutes = max(0, round((now_s - confirmed_at) / 60))
         errors.append("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
                       f"{minutes} min ago")
     for index, (total, inactive) in links.items():

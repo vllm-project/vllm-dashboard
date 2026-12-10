@@ -1501,11 +1501,11 @@ def test_parse_fabric_output_flags_bad_state_inactive_nvlink_and_recurring_fm_re
         "         Link 2: Sleep\n"
     )
     # Two refusals 120s apart inside the 1h window confirm a real FM loss.
-    dmesg = (
-        "[9500.0] NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
-        "[9620.0] NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    journal = (
+        "1796940500.000000 gpu-node-1 kernel: NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940620.000000 gpu-node-1 kernel: NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
     )
-    ok, err = reporter.parse_fabric_output(10000, dmesg, nvlink, smi)
+    ok, err = reporter.parse_fabric_output(1796941000, journal, nvlink, smi)
     assert ok is False
     assert "NV_ERR_FABRIC_MANAGER_NOT_PRESENT 6 min ago" in err
     assert "GPU 0 1 of 3 NVLinks inactive" in err
@@ -1515,23 +1515,163 @@ def test_parse_fabric_output_flags_bad_state_inactive_nvlink_and_recurring_fm_re
 def test_parse_fabric_output_ignores_single_fm_refusal_blip(reporter):
     smi = "0, Completed, Success, Healthy, Full, False, False, False\n"
     # Two lines 10s apart (< 60s span) do not trip the rule.
-    dmesg = (
-        "[9900.0] NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
-        "[9910.0] NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    journal = (
+        "1796940900.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940910.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
     )
-    assert reporter.parse_fabric_output(10000, dmesg, "", smi) == (True, None)
+    assert reporter.parse_fabric_output(1796941000, journal, "", smi) == (True, None)
+
+
+def test_parse_fabric_output_clears_refusals_followed_by_fm_allocation(reporter):
+    smi = "0, Completed, Success, Healthy, Full, False, False, False\n"
+    journal = (
+        "1796940775.672054 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796941038.190216 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    fm_ok = (
+        "[Dec 10 2026 22:17:13] [INFO] [tid 5260] successfully setup multicast "
+        "team for request id 1796941033000000."
+    )
+    # Refusal 1 cleared by fm_ok (default tz_offset="+0000"); refusal 2 alone has 0 s span -> healthy.
+    assert reporter.parse_fabric_output(
+        1796941040, journal, "", smi, fm_ok_line=fm_ok,
+    ) == (True, None)
+    # FM allocation before both refusals does NOT clear a real outage.
+    fm_before = (
+        "[Dec 10 2026 22:12:50] [INFO] [tid 5260] successfully setup multicast "
+        "team for request id 1796940770000000."
+    )
+    ok, err = reporter.parse_fabric_output(
+        1796941100, journal, "", smi, fm_ok_line=fm_before, tz_offset="+0000",
+    )
+    assert ok is False
+    assert err == "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 1 min ago"
+
+    # Same-second boundary (int(ts) > fm_last_ok_s) and DST future-slack boundary (now_s + 5 vs + 6).
+    fm_at_s = "[Dec 10 2026 22:12:55] [INFO] [tid 5260] multicast group 7 is allocated."
+    same_sec = (
+        "1796940775.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940835.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1796940900, same_sec, "", smi, fm_ok_line=fm_at_s, tz_offset="+0000",
+    ) == (True, None)
+    next_sec = (
+        "1796940776.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940836.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    # Exact 60 s span at exact 3600 s window edge confirms; 3601 s past clears.
+    assert reporter.parse_fabric_output(1796944436, next_sec, "", smi)[0] is False
+    assert reporter.parse_fabric_output(1796944437, next_sec, "", smi) == (True, None)
+    # Exact 0 min and 50 min formatting (3000 / 60 == 50, vs 3000 / 61 == 49).
+    assert reporter.parse_fabric_output(1796940836, next_sec, "", smi) == (
+        False, "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 0 min ago",
+    )
+    assert reporter.parse_fabric_output(1796943836, next_sec, "", smi) == (
+        False, "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 50 min ago",
+    )
+    # Future slack: +5 s accepted, +6 s ignored (fails safe).
+    fm_plus_5 = "[Dec 10 2026 22:14:05] [INFO] [tid 5260] multicast group 7 is allocated."
+    fm_plus_6 = "[Dec 10 2026 22:14:06] [INFO] [tid 5260] multicast group 7 is allocated."
+    assert reporter.parse_fabric_output(
+        1796940840, next_sec, "", smi, fm_ok_line=fm_plus_5, tz_offset="+0000",
+    ) == (True, None)
+    assert reporter.parse_fabric_output(
+        1796940840, next_sec, "", smi, fm_ok_line=fm_plus_6, tz_offset="+0000",
+    )[0] is False
+
+    # Window boundary and lo-advancement in _confirmed_refusal_time.
+    exact_hour_pair = (
+        "1796937236.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940836.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(1796940900, exact_hour_pair, "", smi)[0] is False
+    one_stale_then_pair = (
+        "1796935000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940900.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940990.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796941000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(1796941000, one_stale_then_pair, "", smi)[0] is False
+    two_stale_then_short = (
+        "1796935000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796936000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940990.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796941000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(1796941000, two_stale_then_short, "", smi) == (True, None)
+
+    # Timezone offsets (+0530, -0800, +2359, invalid +2400/+0060/"bad") and all 12 months.
+    assert reporter._parse_fm_log_time("[Dec 10 2026 03:42:55] [INFO] ok", "+0530") == 1796854375
+    assert reporter._parse_fm_log_time("[Dec 10 2026 14:17:18] [INFO] ok", "-0800") == 1796941038
+    assert reporter._parse_fm_log_time("[Dec 10 2026 23:59:00] [INFO] ok", "+2359") is not None
+    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "+2400") is None
+    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "+0060") is None
+    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "bad") is None
+    expected_months = [
+        ("Jan", 1767225600), ("Feb", 1769904000), ("Mar", 1772323200),
+        ("Apr", 1775001600), ("May", 1777593600), ("Jun", 1780272000),
+        ("Jul", 1782864000), ("Aug", 1785542400), ("Sep", 1788220800),
+        ("Oct", 1790812800), ("Nov", 1793491200), ("Dec", 1796083200),
+    ]
+    for abbr, expected_ts in expected_months:
+        assert reporter._parse_fm_log_time(
+            f"[{abbr} 01 2026 00:00:00] [INFO] ok", "+0000",
+        ) == expected_ts
+
+
+def test_fabric_read_fm_last_ok_line_reads_newest_allocation_and_handles_missing(
+    reporter, monkeypatch, tmp_path,
+):
+    assert reporter.FM_LOG_PATH == "/var/log/fabricmanager.log"
+    assert reporter._read_fm_last_ok_line(str(tmp_path / "missing.log")) is None
+    fm_log = tmp_path / "fabricmanager.log"
+    # Byte 0 starts with "[" (catches seek(max(1, ...))) and includes invalid UTF-8 bytes.
+    first_line = "[Dec 10 2026 19:30:00] [INFO] [tid 4443] reduction manager allocated MLID 0xc001 successfully.\n"
+    fm_log.write_bytes(first_line.encode() + b"\xffnoise\n")
+    assert reporter._read_fm_last_ok_line(str(fm_log)) == first_line.strip()
+
+    # File larger than FM_LOG_TAIL_BYTES: match starts at exact size - tail_bytes.
+    target = "[Dec 10 2026 19:32:11] [INFO] [tid 4443] successfully setup multicast team for request id 1.\n"
+    fm_log.write_text(
+        "[Dec 10 2026 19:30:00] [INFO] [tid 4443] multicast group 4 is allocated.\n"
+        + target
+        + "[Dec 10 2026 19:35:46] [INFO] [tid 4443] multicast group 4 is freed.\n"
+        + "[Dec 10 2026 19:36:00] [ERROR] [tid 4443] failed to get MLID for multicast team\n"
+    )
+    tail_len = len(target) + len(
+        "[Dec 10 2026 19:35:46] [INFO] [tid 4443] multicast group 4 is freed.\n"
+        "[Dec 10 2026 19:36:00] [ERROR] [tid 4443] failed to get MLID for multicast team\n"
+    )
+    monkeypatch.setattr(reporter, "FM_LOG_TAIL_BYTES", tail_len)
+    line = reporter._read_fm_last_ok_line(str(fm_log))
+    assert line == target.strip()
 
 
 def test_query_fabric_falls_back_to_basic_fields_on_570_driver(reporter, monkeypatch, tmp_path):
-    uptime = tmp_path / "uptime"
-    uptime.write_text("12345.67 999.0\n")
-    monkeypatch.setattr(reporter, "PROC_UPTIME", str(uptime))
+    fm_log = tmp_path / "fabricmanager.log"
+    now = reporter.datetime.datetime.now().astimezone()
+    now_s = int(now.timestamp())
+    # Two transient refusals 120 s apart, cleared by an FM allocation 5 s ago in local time.
+    fm_ts = (now - reporter.datetime.timedelta(seconds=5)).strftime("%b %d %Y %H:%M:%S")
+    fm_log.write_text(f"[{fm_ts}] [INFO] [tid 1] multicast group 3 is allocated.\n")
+    monkeypatch.setattr(reporter, "FM_LOG_PATH", str(fm_log))
+    journal_out = (
+        f"{now_s - 200}.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        f"{now_s - 80}.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
     calls = []
 
     def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[0] == "dmesg":
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+        calls.append((cmd, kwargs))
+        if cmd[0] == "journalctl":
+            assert cmd == [
+                "journalctl", "-k", "-b", "0", "--since", "2 hours ago",
+                "-o", "short-unix", "--no-pager",
+            ]
+            assert kwargs.get("capture_output") is True
+            assert kwargs.get("text") is True
+            return subprocess.CompletedProcess(cmd, 0, journal_out, "")
         if cmd[:2] == ["nvidia-smi", "nvlink"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if "fabric.health.summary" in cmd[1]:
@@ -1545,16 +1685,15 @@ def test_query_fabric_falls_back_to_basic_fields_on_570_driver(reporter, monkeyp
     monkeypatch.setattr(reporter.subprocess, "run", fake_run)
     assert reporter.query_fabric() == (True, None)
     assert len(calls) == 4
+    assert calls[0][0][0] == "journalctl"
 
 
-def test_query_fabric_raises_when_dmesg_fails(reporter, monkeypatch, tmp_path):
-    uptime = tmp_path / "uptime"
-    uptime.write_text("12345.67 999.0\n")
-    monkeypatch.setattr(reporter, "PROC_UPTIME", str(uptime))
+def test_query_fabric_raises_when_journalctl_fails(reporter, monkeypatch, tmp_path):
+    monkeypatch.setattr(reporter, "FM_LOG_PATH", str(tmp_path / "missing.log"))
 
     def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+        return subprocess.CompletedProcess(cmd, 2, "", "Operation not permitted\n")
 
     monkeypatch.setattr(reporter.subprocess, "run", fake_run)
-    with pytest.raises(RuntimeError, match="dmesg failed"):
+    with pytest.raises(RuntimeError, match="^journalctl failed: Operation not permitted$"):
         reporter.query_fabric()
