@@ -11,6 +11,7 @@ import {
   DESCENDING_FIRST_SORT_KEYS,
   allocationDisplayName,
   analyzeHostAllocations,
+  computeCompactSegmentHeights,
   computePopoverPosition,
   hostHealthDotStatus,
   hostReportStatus,
@@ -356,6 +357,7 @@ function AllocationPopover({
   return createPortal(
     <div
       role="dialog"
+      data-allocation-popover
       aria-label={`GPU ${gpu.index} allocations on ${hostname}`}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
@@ -365,9 +367,10 @@ function AllocationPopover({
         left: pos.left,
         ...(pos.top != null ? { top: pos.top } : {}),
         ...(pos.bottom != null ? { bottom: pos.bottom } : {}),
+        maxHeight: pos.maxHeight,
         zIndex: 50,
       }}
-      className="w-80 rounded-lg border border-zinc-200 bg-white p-3 text-left text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+      className="w-80 overflow-y-auto rounded-lg border border-zinc-200 bg-white p-3 text-left text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
     >
       <div className="flex items-baseline justify-between gap-2 border-b border-zinc-100 pb-1.5 dark:border-zinc-800">
         <span className="font-semibold text-zinc-900 dark:text-zinc-100">
@@ -1006,14 +1009,23 @@ export function GpuHostTable({
       setPopover(null);
       setHoveredJob(null);
     };
+    const onScroll = (event: Event) => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest("[data-allocation-popover]")
+      ) {
+        return;
+      }
+      dismiss();
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") dismiss();
     };
-    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", dismiss);
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("keydown", onKeyDown);
     };
@@ -1269,6 +1281,24 @@ export function GpuHostTable({
                             gpu,
                             meta.hasAllocations,
                           );
+                          const rawShares = [
+                            ...allocs.map((alloc) =>
+                              gpu.memTotalMb > 0
+                                ? Math.max(
+                                    (alloc.mem_quota_mb / gpu.memTotalMb) * 100,
+                                    0.1,
+                                  )
+                                : 6,
+                            ),
+                            ...(unattributedMb > 0 && gpu.memTotalMb > 0
+                              ? [(unattributedMb / gpu.memTotalMb) * 100]
+                              : []),
+                          ];
+                          const fittedHeights = computeCompactSegmentHeights(rawShares);
+                          const unattributedHeightPct =
+                            unattributedMb > 0 && gpu.memTotalMb > 0
+                              ? fittedHeights[allocs.length] ?? 0
+                              : 0;
 
                           return (
                             <div
@@ -1289,16 +1319,9 @@ export function GpuHostTable({
                                 className="flex w-3.5 flex-col-reverse overflow-hidden rounded-sm border border-zinc-200 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
                                 style={{ height: 42 }}
                               >
-                                {allocs.map((alloc) => {
+                                {allocs.map((alloc, allocIdx) => {
                                   const colors = allocationColors(alloc, meta);
-                                  const heightPct =
-                                    gpu.memTotalMb > 0
-                                      ? Math.max(
-                                          (alloc.mem_quota_mb / gpu.memTotalMb) *
-                                            100,
-                                          6,
-                                        )
-                                      : 6;
+                                  const heightPct = fittedHeights[allocIdx] ?? 0;
                                   const nearCap = isAllocationNearCap(
                                     alloc,
                                     gpu.memTotalMb,
@@ -1370,10 +1393,7 @@ export function GpuHostTable({
                                     aria-label={`Unattributed GPU memory on GPU ${gpu.index}`}
                                     className="w-full shrink-0 border-t border-white dark:border-zinc-950"
                                     style={{
-                                      height: `${Math.max(
-                                        (unattributedMb / gpu.memTotalMb) * 100,
-                                        6,
-                                      ).toFixed(2)}%`,
+                                      height: `${unattributedHeightPct.toFixed(2)}%`,
                                       backgroundImage: UNATTRIBUTED_PATTERN,
                                     }}
                                   />

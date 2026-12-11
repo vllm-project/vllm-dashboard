@@ -6,6 +6,7 @@ import {
   allocationDisplayName,
   analyzeHostAllocations,
   buildHostRows,
+  computeCompactSegmentHeights,
   computePopoverPosition,
   withoutRetiredHosts,
   diskUsedPct,
@@ -608,6 +609,15 @@ test("computePopoverPosition flips below near top of viewport and clamps horizon
   assert.equal(topRow.placement, "below");
   assert.equal(topRow.top, 170);
   assert.equal(topRow.bottom, null);
+  assert.ok(topRow.maxHeight >= 120 && topRow.maxHeight <= 440);
+
+  // Short viewport caps maxHeight to available vertical space so tall lists scroll
+  const tightRow = computePopoverPosition(
+    { left: 500, top: 100, bottom: 142, width: 14 },
+    { width: 1440, height: 340 },
+  );
+  assert.equal(tightRow.placement, "below");
+  assert.equal(tightRow.maxHeight, 340 - 142 - 8 - 12);
 
   // Mid-table row: opens above
   const midRow = computePopoverPosition(
@@ -617,6 +627,7 @@ test("computePopoverPosition flips below near top of viewport and clamps horizon
   assert.equal(midRow.placement, "above");
   assert.equal(midRow.top, null);
   assert.equal(midRow.bottom, 408);
+  assert.equal(midRow.maxHeight, 440);
 
   // Near left & right edges: clamped inside [12, width - 320 - 12]
   const leftEdge = computePopoverPosition(
@@ -655,4 +666,17 @@ test("shouldToggleRowOnKeyDown ignores keyboard activation on nested links", () 
     shouldToggleRowOnKeyDown({ key: " ", target: linkEl, currentTarget: rowEl }),
     false,
   );
+});
+
+test("computeCompactSegmentHeights fits 90% + five 2% allocations inside a 100% budget", () => {
+  const heights = computeCompactSegmentHeights([90, 2, 2, 2, 2, 2]);
+  assert.equal(heights.length, 6);
+  const sum = heights.reduce((acc, h) => acc + h, 0);
+  assert.ok(Math.abs(sum - 100) < 1e-6, `expected sum ~100, got ${sum}`);
+  for (const h of heights) {
+    assert.ok(h > 0, `every segment must remain visible, got ${h}`);
+  }
+  // Under-budget shares keep their min-clamped heights without scaling up
+  assert.deepEqual(computeCompactSegmentHeights([20, 2]), [20, 6]);
+  assert.deepEqual(computeCompactSegmentHeights([]), []);
 });

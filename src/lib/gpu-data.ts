@@ -403,7 +403,6 @@ export async function queryGpuHostAgents(): Promise<GpuHostAgent[]> {
         WHERE newer.polled_at > c.polled_at
           AND newer.polled_at > NOW() - INTERVAL '1 hour'
           AND newer.agent_name = c.agent_name
-          AND newer.hostname IS NOT NULL
       )
     ORDER BY h.hostname
   `;

@@ -1547,6 +1547,14 @@ def test_build_gpu_allocations_combines_hami_and_unshared_dcgm_pods(reporter_k8s
     assert allocs_no_mon[0][0]["mem_used_mb"] is None
 
 
+def test_scrape_hami_monitor_returns_none_on_network_error(reporter_k8s, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(reporter_k8s.urllib.request, "urlopen", boom)
+    assert reporter_k8s.scrape_hami_monitor("10.0.0.5") is None
+
+
 def test_rbac_grants_cluster_pod_list_without_cluster_exec(reporter_k8s):
     text = (Path(reporter_k8s.__file__).parent
             / "gpu-reporter-k8s-rbac.yaml").read_text()

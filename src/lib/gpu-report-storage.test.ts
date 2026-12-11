@@ -120,7 +120,10 @@ test("allocation lifecycle: create -> replace -> empty removal -> collection fai
       const sql = first.join(" ");
       if (sql.includes("DELETE FROM gpu_allocations")) {
         const hostname = String(params[0]);
-        table = table.filter((r) => r.hostname !== hostname);
+        const reportedIndices = new Set((params[1] as number[]) ?? []);
+        table = table.filter(
+          (r) => !(r.hostname === hostname && reportedIndices.has(r.gpu_index)),
+        );
         return Promise.resolve([]);
       }
       if (sql.includes("INSERT INTO gpu_allocations")) {
@@ -235,4 +238,25 @@ test("allocation lifecycle: create -> replace -> empty removal -> collection fai
   assert.equal(stored.length, 0);
   attached = attachAllocationsToLatest(latestAt(t3.toISOString()), stored, new Map());
   assert.equal(attached[0].allocations, undefined);
+
+  // 5. Mixed-GPU partial update: GPU 0 has a stored job; a follow-up report with
+  // GPU 0 allocations=null and GPU 1 allocations=[] preserves GPU 0's allocation.
+  const t4 = new Date("2026-12-10T10:04:00Z");
+  await storeGpuReport(baseReport([makeAlloc("job-keep", 25000)]), t4, fakeDb);
+  const t5 = new Date("2026-12-10T10:04:30Z");
+  await storeGpuReport(
+    {
+      ...baseReport(null),
+      gpus: [
+        gpu({ index: 0, mem_used_mb: 25000, mem_total_mb: 184320, allocations: null }),
+        gpu({ index: 1, mem_used_mb: 0, mem_total_mb: 184320, allocations: [] }),
+      ],
+    },
+    t5,
+    fakeDb,
+  );
+  stored = await queryGpuAllocations(fakeDb as never);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].gpu_index, 0);
+  assert.equal(stored[0].allocation_key, "job-keep");
 });

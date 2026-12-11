@@ -219,6 +219,7 @@ export async function storeGpuReport(
       await tx`
         DELETE FROM gpu_allocations
         WHERE hostname = ${report.hostname}
+          AND gpu_index = ANY(${allocationUpdate.reportedGpuIndices}::int[])
       `;
       if (allocationUpdate.rows.length > 0) {
         await tx`

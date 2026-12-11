@@ -449,12 +449,14 @@ export interface PopoverPosition {
   left: number;
   top: number | null;
   bottom: number | null;
+  maxHeight: number;
 }
 
 /**
  * Viewport-aware fixed position for a portal-rendered GPU allocation popover.
- * Opens above the bar when space permits; flips below near the top of the
- * viewport (e.g. first table rows) and clamps horizontally within viewport bounds.
+ * Opens above the bar when space permits; otherwise chooses the side with more
+ * vertical room and returns a `maxHeight` bound so tall lists scroll internally
+ * instead of clipping outside the viewport.
  */
 export function computePopoverPosition(
   anchor: PopoverAnchorRect,
@@ -467,23 +469,47 @@ export function computePopoverPosition(
   const centeredLeft = anchor.left + anchor.width / 2 - popoverSize.width / 2;
   const left = Math.min(Math.max(centeredLeft, margin), maxLeft);
 
-  if (anchor.top >= popoverSize.height + gap + margin) {
+  const spaceAbove = Math.max(0, anchor.top - gap - margin);
+  const spaceBelow = Math.max(0, viewport.height - anchor.bottom - gap - margin);
+  const placeAbove =
+    spaceAbove >= popoverSize.height || spaceAbove >= spaceBelow;
+
+  if (placeAbove) {
     return {
       placement: "above",
       left,
       top: null,
       bottom: Math.max(margin, viewport.height - anchor.top + gap),
+      maxHeight: Math.max(120, Math.min(440, spaceAbove)),
     };
   }
   return {
     placement: "below",
     left,
-    top: Math.min(
-      anchor.bottom + gap,
-      Math.max(margin, viewport.height - popoverSize.height - margin),
-    ),
+    top: anchor.bottom + gap,
     bottom: null,
+    maxHeight: Math.max(120, Math.min(440, spaceBelow)),
   };
+}
+
+/**
+ * Fits compact vertical bar segment heights (percentage of bar height) inside a
+ * shared 100% budget while preserving a minimum clickable height per segment.
+ * Prevents overflowing and clipping trailing job links when many small slices
+ * share a GPU alongside one large quota.
+ */
+export function computeCompactSegmentHeights(
+  rawPcts: readonly number[],
+  minPct = 6,
+): number[] {
+  if (rawPcts.length === 0) return [];
+  const clamped = rawPcts.map((pct) =>
+    pct > 0 ? Math.max(pct, minPct) : 0,
+  );
+  const total = clamped.reduce((sum, h) => sum + h, 0);
+  if (total <= 100) return clamped;
+  const scale = 100 / total;
+  return clamped.map((h) => h * scale);
 }
 
 /**
