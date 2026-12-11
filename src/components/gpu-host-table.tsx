@@ -529,7 +529,8 @@ function HostDrillDown({
   hoveredJob: HoveredJob | null;
   onHoverJob: (job: HoveredJob | null) => void;
 }) {
-  const showAllocationView = meta.hasAllocations;
+  const isHami = isHamiSharedHost(row, host);
+  const showAllocationView = isHami && meta.hasAllocations;
   const hostHoverActive = hoveredJob?.hostname === row.hostname;
 
   return (
@@ -567,12 +568,12 @@ function HostDrillDown({
               {host.node_conditions && (
                 <NodeConditionChips conditions={host.node_conditions} />
               )}
-              {isHamiSharedHost(row, host) && (
+              {isHami && (
                 <span className="rounded-full bg-violet-100 px-2 py-0.5 font-medium text-violet-700 dark:bg-violet-900/40 dark:text-violet-300">
                   HAMi{meta.primaryQueue ? ` · ${meta.primaryQueue}` : ""}
                 </span>
               )}
-              {isHamiSharedHost(row, host) && !meta.hasAllocations && (
+              {isHami && !meta.hasAllocations && (
                 <span className="text-zinc-500 dark:text-zinc-400">
                   Allocation breakdown unavailable or no active jobs
                 </span>
@@ -1122,7 +1123,7 @@ export function GpuHostTable({
               const agent = agents?.get(h.hostname);
               const meta = allocationMetaByHost.get(h.hostname)!;
               const isHami = isHamiSharedHost(h, host);
-              const useSegmentedBars = meta.hasAllocations;
+              const useSegmentedBars = isHami && meta.hasAllocations;
               const hostHoverActive = hoveredJob?.hostname === h.hostname;
               const ago =
                 now > 0
@@ -1195,7 +1196,7 @@ export function GpuHostTable({
                               (agent.currentJob.label ?? "running job")
                             ))}
                         </div>
-                      ) : meta.distinctJobs > 0 ? (
+                      ) : isHami && meta.distinctJobs > 0 ? (
                         <div className="mt-0.5 whitespace-normal text-xs font-normal text-zinc-500 dark:text-zinc-400">
                           {meta.primaryQueue ? `${meta.primaryQueue} · ` : ""}
                           {meta.distinctJobs} active{" "}

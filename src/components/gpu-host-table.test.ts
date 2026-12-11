@@ -607,3 +607,61 @@ test("sibling GPU without pods but with 50000 MiB VRAM renders Unattributed GPU 
   assert.match(markup, /48\.8 GB/);
   assert.doesNotMatch(markup, /Idle —/);
 });
+
+test("non-HAMi Kubernetes host keeps the original single-bar look even when allocations are present", () => {
+  const nonHamiRow = hostRow({
+    hostname: "gpu-unshared-1",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 55,
+        memUsedMb: 40000,
+        memTotalMb: 184320,
+        temperatureC: 58,
+        powerDrawW: 400,
+        powerLimitW: 1000,
+        allocations: [
+          {
+            allocation_key: "job-1",
+            kind: "public",
+            pipeline: "ci",
+            build_number: 110022,
+            job_uuid: "job-1",
+            job_label: "(B200) V1 Attention",
+            job_url: "https://buildkite.com/vllm/ci/builds/110022#job-1",
+            queue: "b200-k8s",
+            mem_quota_mb: 184320,
+            mem_used_mb: 40000,
+          },
+        ],
+      },
+      {
+        index: 1,
+        gpuUtil: 0,
+        memUsedMb: 0,
+        memTotalMb: 184320,
+        temperatureC: 35,
+        powerDrawW: 100,
+        powerLimitW: 1000,
+      },
+    ],
+  });
+
+  // allocatable_gpus === gpuCount (2 === 2) -> not a HAMi shared node
+  const markup = render(
+    [nonHamiRow],
+    [hostLatest({ hostname: "gpu-unshared-1", allocatable_gpus: 2 })],
+    "gpu-unshared-1",
+  );
+
+  // Keeps the original look: no HAMi badge, no active-jobs subline, no segmented
+  // allocation links or dual-layer drill-down table.
+  assert.doesNotMatch(markup, />HAMi</);
+  assert.doesNotMatch(markup, /active job/);
+  assert.doesNotMatch(markup, /GPU Allocations \(solid = live VRAM/);
+  assert.doesNotMatch(markup, /buildkite\.com\/vllm\/ci\/builds\/110022/);
+  // Still renders original live VRAM tooltip and drill-down memory ratio.
+  assert.match(markup, /39\.1 GB \/ 180\.0 GB/);
+});
