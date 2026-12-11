@@ -1546,6 +1546,31 @@ def test_build_gpu_allocations_combines_hami_and_unshared_dcgm_pods(reporter_k8s
     )
     assert allocs_no_mon[0][0]["mem_used_mb"] is None
 
+    # Positive HAMi memory quota must be preserved even when cores == 100
+    limited_mem_full_core_pod = [
+        {
+            "metadata": {
+                "name": "buildkite-job3-z",
+                "namespace": "buildkite-jobs",
+                "labels": {"buildkite.com/job-uuid": "job-3"},
+                "annotations": {
+                    "hami.io/vgpu-devices-allocated": "GPU-aaa,NVIDIA,10000,100:;",
+                    "buildkite.com/pipeline-slug": "ci",
+                    "buildkite.com/job-url": "https://buildkite.com/vllm/ci/builds/109992#job-3",
+                },
+            }
+        }
+    ]
+    allocs_mem_cap = reporter_k8s.build_gpu_allocations(
+        "node-1",
+        gpus,
+        limited_mem_full_core_pod,
+        dcgm_pod_mem={},
+        hami_pod_mem={("buildkite-jobs", "buildkite-job3-z", "GPU-aaa"): 9500.0},
+    )
+    assert allocs_mem_cap[0][0]["mem_quota_mb"] == 10000.0
+    assert allocs_mem_cap[0][0]["mem_used_mb"] == 9500.0
+
 
 def test_scrape_hami_monitor_returns_none_on_network_error(reporter_k8s, monkeypatch):
     def boom(*_args, **_kwargs):

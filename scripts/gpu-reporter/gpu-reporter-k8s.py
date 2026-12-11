@@ -1069,9 +1069,12 @@ def build_gpu_allocations(node_name, gpus, node_pods, dcgm_pod_mem,
                 continue
             gpu_idx = gpu["index"]
             hami_covered_pods.add((gpu_idx, ns, pod_name))
+            # HAMi records memory and core reservations independently: only
+            # mem_mb == 0 means full-card memory; a positive mem_mb with
+            # cores == 100 still reserves only mem_mb MiB.
             quota_mb = (
                 float(gpu["mem_total_mb"])
-                if dev["mem_mb"] == 0 or dev["cores"] >= 100
+                if dev["mem_mb"] <= 0
                 else float(dev["mem_mb"])
             )
             used_mb = (

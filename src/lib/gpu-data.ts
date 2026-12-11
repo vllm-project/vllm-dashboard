@@ -245,128 +245,33 @@ export async function queryGpuLatest(): Promise<GpuLatest[]> {
 // agent — reporters without an agent, or agents whose Buildkite hostname does
 // not line up with the reported GPU hostname — come back with null agent
 // fields so the mismatch is visible instead of silently dropped.
-export interface AgentHostCandidateRow {
-  gpu_hostname: string;
-  agent_name: string | null;
-  hostname: string | null;
-  queues: unknown;
-  job_id: string | null;
-  job_label: string | null;
-  build_number: number | null;
-  job_url: string | null;
-  polled_at: DbValue;
-}
-
-/**
- * Deduplicate candidate agent-host rows by keeping each agent's newest polled_at
- * snapshot so an agent that moved between hosts cannot be restored to an older host.
- */
-export function selectLatestAgentSnapshots(rows: AgentHostCandidateRow[]): {
-  hostnames: string[];
-  agents: Array<{
-    agentName: string;
-    hostname: string | null;
-    queues: string[];
-    job: {
-      id: string;
-      label: string | null;
-      buildNumber: number | null;
-      url: string | null;
-    } | null;
-  }>;
-  polledAtByAgent: Map<string, string>;
-} {
-  const hostnamesSet = new Set<string>();
-  const latestByAgent = new Map<
-    string,
-    {
-      polledMs: number;
-      polledIso: string;
-      agent: {
-        agentName: string;
-        hostname: string | null;
-        queues: string[];
-        job: {
-          id: string;
-          label: string | null;
-          buildNumber: number | null;
-          url: string | null;
-        } | null;
-      };
-    }
-  >();
-
-  for (const row of rows) {
-    hostnamesSet.add(String(row.gpu_hostname));
-    if (row.agent_name == null) continue;
-    const agentName = String(row.agent_name);
-    const polledIso = isoString(row.polled_at);
-    const polledMs = Date.parse(polledIso);
-    const existing = latestByAgent.get(agentName);
-    if (
-      existing &&
-      Number.isFinite(existing.polledMs) &&
-      (!Number.isFinite(polledMs) || polledMs <= existing.polledMs)
-    ) {
-      continue;
-    }
-    latestByAgent.set(agentName, {
-      polledMs,
-      polledIso,
-      agent: {
-        agentName,
-        hostname: row.hostname == null ? null : String(row.hostname),
-        queues: Array.isArray(row.queues) ? (row.queues as unknown[]).map(String) : [],
-        job:
-          row.job_id == null
-            ? null
-            : {
-                id: String(row.job_id),
-                label: row.job_label == null ? null : String(row.job_label),
-                buildNumber: row.build_number == null ? null : Number(row.build_number),
-                url: row.job_url == null ? null : String(row.job_url),
-              },
-      },
-    });
-  }
-
-  const agents = [];
-  const polledAtByAgent = new Map<string, string>();
-  for (const [agentName, entry] of latestByAgent) {
-    agents.push(entry.agent);
-    polledAtByAgent.set(agentName, entry.polledIso);
-  }
-  return { hostnames: [...hostnamesSet], agents, polledAtByAgent };
-}
-
 export async function queryGpuHostAgents(): Promise<GpuHostAgent[]> {
   const db = getDb();
-  // Pure skip-scan over distinct hostnames in idx_gpu_snapshots_host (one seek
-  // per host, avoiding retired-host index scans), filter to hosts active within
-  // LATEST_LOOKBACK_HOURS, probe idx_buildkite_agent_snapshots_short_host, and
-  // verify no newer global snapshot exists for each candidate agent_name so a
-  // moved agent can never be restored to its previous host.
-  const rows = await db`
-    WITH RECURSIVE all_hosts(hostname) AS (
-      (
-        SELECT hostname
-        FROM gpu_snapshots
-        ORDER BY hostname
-        LIMIT 1
+  // Pure skip-scan over distinct hostnames in idx_gpu_snapshots_host avoids
+  // scanning 16M+ rows for DISTINCT hostname (~1 ms vs ~20.6 s), while keeping
+  // the exact org-wide latest agent snapshot query (~63 ms) in parallel so
+  // normalizeHostname matching semantics stay identical.
+  const [hostRows, agentRows] = await Promise.all([
+    db`
+      WITH RECURSIVE all_hosts(hostname) AS (
+        (
+          SELECT hostname
+          FROM gpu_snapshots
+          ORDER BY hostname
+          LIMIT 1
+        )
+        UNION ALL
+        SELECT next_key.hostname
+        FROM all_hosts current_key
+        CROSS JOIN LATERAL (
+          SELECT hostname
+          FROM gpu_snapshots
+          WHERE hostname > current_key.hostname
+          ORDER BY hostname
+          LIMIT 1
+        ) next_key
       )
-      UNION ALL
-      SELECT next_key.hostname
-      FROM all_hosts current_key
-      CROSS JOIN LATERAL (
-        SELECT hostname
-        FROM gpu_snapshots
-        WHERE hostname > current_key.hostname
-        ORDER BY hostname
-        LIMIT 1
-      ) next_key
-    ),
-    host_keys AS (
-      SELECT h.hostname, split_part(lower(h.hostname), '.', 1) AS short_host
+      SELECT h.hostname
       FROM all_hosts h
       WHERE EXISTS (
         SELECT 1
@@ -374,41 +279,41 @@ export async function queryGpuHostAgents(): Promise<GpuHostAgent[]> {
         WHERE g.hostname = h.hostname
           AND g.reported_at > NOW() - INTERVAL '1 hour' * ${LATEST_LOOKBACK_HOURS}
       )
-    ),
-    candidates AS (
-      SELECT DISTINCT ON (a.agent_name)
-        a.agent_name, a.hostname, a.short_host, a.queues,
-        a.job_id, a.job_label, a.build_number, a.job_url, a.polled_at
-      FROM host_keys h
-      JOIN LATERAL (
-        SELECT DISTINCT ON (s.agent_name)
-          s.agent_name, s.hostname, split_part(lower(s.hostname), '.', 1) AS short_host,
-          s.queues, s.job_id, s.job_label, s.build_number, s.job_url, s.polled_at
-        FROM buildkite_agent_snapshots s
-        WHERE split_part(lower(s.hostname), '.', 1) = h.short_host
-          AND s.polled_at > NOW() - INTERVAL '1 hour'
-        ORDER BY s.agent_name, s.polled_at DESC
-      ) a ON true
-      ORDER BY a.agent_name, a.polled_at DESC
-    )
-    SELECT h.hostname AS gpu_hostname,
-           c.agent_name, c.hostname, c.queues,
-           c.job_id, c.job_label, c.build_number, c.job_url, c.polled_at
-    FROM host_keys h
-    LEFT JOIN candidates c
-      ON c.short_host = h.short_host
-      AND NOT EXISTS (
-        SELECT 1
-        FROM buildkite_agent_snapshots newer
-        WHERE newer.polled_at > c.polled_at
-          AND newer.polled_at > NOW() - INTERVAL '1 hour'
-          AND newer.agent_name = c.agent_name
-      )
-    ORDER BY h.hostname
-  `;
+      ORDER BY h.hostname
+    `,
+    db`
+      SELECT DISTINCT ON (agent_name)
+        agent_name, hostname, queues,
+        job_id, job_label, build_number, job_url, polled_at
+      FROM buildkite_agent_snapshots
+      WHERE polled_at > NOW() - INTERVAL '1 hour'
+      ORDER BY agent_name, polled_at DESC
+    `,
+  ]);
 
-  const { hostnames, agents, polledAtByAgent } = selectLatestAgentSnapshots(
-    rows as unknown as AgentHostCandidateRow[],
+  const agents = (agentRows as unknown as DbRow[]).map((row) => ({
+    agentName: String(row.agent_name),
+    hostname: row.hostname == null ? null : String(row.hostname),
+    queues: Array.isArray(row.queues) ? (row.queues as unknown[]).map(String) : [],
+    job:
+      row.job_id == null
+        ? null
+        : {
+            id: String(row.job_id),
+            label: row.job_label == null ? null : String(row.job_label),
+            buildNumber: row.build_number == null ? null : Number(row.build_number),
+            url: row.job_url == null ? null : String(row.job_url),
+          },
+  }));
+  const polledAtByAgent = new Map(
+    (agentRows as unknown as DbRow[]).map((row) => [
+      String(row.agent_name),
+      isoString(row.polled_at),
+    ]),
+  );
+
+  const hostnames = (hostRows as unknown as DbRow[]).map((row) =>
+    String(row.hostname),
   );
   const joined = joinGpuHostsToAgents(hostnames, agents);
 
