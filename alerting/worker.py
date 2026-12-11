@@ -10,6 +10,7 @@ from pathlib import Path
 
 from alerting.commands import ScheduledCommand
 from alerting.daily_summary import CLUSTERS
+from alerting.fast_ci import rocm_slack_channel
 from alerting.ports import Clock, DeliveryMode
 from alerting.postgres import (
     build_daily_summary_runtime,
@@ -22,6 +23,7 @@ from alerting.postgres import (
     build_main_ci_runtime,
     build_selector_health_runtime,
 )
+from alerting.rocm.store import build_rocm_runtime
 from alerting.runtime import AlertingRuntime, ProcessStatus
 from alerting.slack import SlackDeliveryPort
 
@@ -194,6 +196,21 @@ def _runtime(
             delivery_mode=delivery_mode,
             ingest_full_runs=consumer == "selector-health",
         )
+    if consumer == "rocm":
+        # Posts only when the control is live AND the ROCm channel is set;
+        # either one missing keeps every record shadow.
+        return build_rocm_runtime(
+            database_url=database_url,
+            buildkite_token=_required_environment("BUILDKITE_TOKEN"),
+            clickhouse_url=_required_environment("CLICKHOUSE_URL"),
+            clickhouse_user=_required_environment("CLICKHOUSE_READ_USER"),
+            clickhouse_password=_required_environment("CLICKHOUSE_READ_PASSWORD"),
+            slack=_slack(),
+            clock=clock,
+            channel=rocm_slack_channel(),
+            owner=os.environ.get("SLACK_CI_ROCM_OWNER") or None,
+            live=delivery_mode is DeliveryMode.LIVE,
+        )
     if consumer == "main-ci-analyze":
         return build_main_ci_analysis_runtime(
             database_url=database_url,
@@ -236,6 +253,7 @@ def scheduled_command(consumer: str, target_time: datetime) -> ScheduledCommand:
         "daily-summary": "daily_summary",
         "selector-health": "selector_health_scan",
         "selector-health-pr": "selector_health_pr_scan",
+        "rocm": "rocm_evaluate",
     }
     try:
         command_type = command_types[consumer]
@@ -258,6 +276,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         "daily-summary",
         "selector-health",
         "selector-health-pr",
+        "rocm",
     }:
         return 2
 

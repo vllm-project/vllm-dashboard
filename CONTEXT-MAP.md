@@ -12,6 +12,9 @@
   Fast CI observations, Full CI comparisons, Main CI Job Alert episodes,
   infra episodes, and CI selector recording health (runs, decisions, and
   Selector Health Episodes).
+  It also writes ROCm alert state (attempts, group results, threads), and its
+  ROCm path reads the Dashboard-owned `queue_snapshots` and
+  `buildkite_agent_snapshots` the queue poll writes.
   CI Dashboard reads those records, independently owns Queue Wait Alerts, and
   does not mutate schema during requests. Main CI diagnosis remains a curated
   Slack concern rather than dashboard state.

@@ -12,7 +12,7 @@ from typing import Any
 from alerting.ports import AlertPath, NotificationIntentRecord
 from alerting.postgres import PostgresAlertStore
 
-_SLACK_DELIVERY_PATHS = (AlertPath.FAST_CI, AlertPath.FULL_CI)
+_SLACK_DELIVERY_PATHS = (AlertPath.FAST_CI, AlertPath.FULL_CI, AlertPath.ROCM)
 
 
 def _database_url() -> str:

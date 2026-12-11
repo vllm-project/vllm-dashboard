@@ -10,6 +10,7 @@ case "$consumer" in
   infra|daily-summary) alert_path=infra ;;
   selector-health|selector-health-pr) alert_path=selector ;;
   triage-ingest|triage-route|triage-digest) alert_path=triage ;;
+  rocm) alert_path=rocm ;;
   *) echo "unknown consumer: $consumer" >&2; exit 2 ;;
 esac
 mode_path="/run/alerting/${alert_path}.mode"

@@ -449,3 +449,70 @@ def test_fast_ci_requires_clickhouse_read_credentials(
 
     with pytest.raises(RuntimeError, match=missing):
         worker._runtime("fast-ci", worker.SystemClock(), DeliveryMode.SHADOW)
+
+
+def test_rocm_timer_uses_its_evaluation_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = RecordingRuntime()
+    monkeypatch.setattr(worker, "_runtime", lambda *args: runtime)
+
+    assert worker.main(["rocm"]) == 0
+    assert [command.command_type for command in runtime.commands] == ["rocm_evaluate"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "channel", "live"),
+    [
+        (DeliveryMode.LIVE, "C0ROCM", True),
+        (DeliveryMode.SHADOW, "C0ROCM", False),
+        (DeliveryMode.LIVE, None, True),
+    ],
+)
+def test_rocm_runtime_reads_its_channel_owner_and_mode(
+    monkeypatch: pytest.MonkeyPatch, mode: DeliveryMode, channel: str | None, live: bool
+) -> None:
+    """The channel defaults to #rocm-ci-alerts and the variable overrides it;
+    the owner is optional."""
+    captured: dict[str, object] = {}
+
+    def fake_build(**kwargs: object) -> RecordingRuntime:
+        captured.update(kwargs)
+        return RecordingRuntime()
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example.invalid/alerting")
+    monkeypatch.setenv("BUILDKITE_TOKEN", "bk-token")
+    for name in ("CLICKHOUSE_URL", "CLICKHOUSE_READ_USER", "CLICKHOUSE_READ_PASSWORD"):
+        monkeypatch.setenv(name, "configured")
+    if channel is None:
+        monkeypatch.delenv("SLACK_CI_ROCM_ALERT_CHANNEL", raising=False)
+    else:
+        monkeypatch.setenv("SLACK_CI_ROCM_ALERT_CHANNEL", channel)
+    monkeypatch.delenv("SLACK_CI_ROCM_OWNER", raising=False)
+    monkeypatch.setattr(worker, "build_rocm_runtime", fake_build)
+
+    worker._runtime("rocm", worker.SystemClock(), mode)
+
+    assert captured["channel"] == (channel or "C0CRPQ4L7FW")
+    assert captured["owner"] is None
+    assert captured["live"] is live
+    assert captured["buildkite_token"] == "bk-token"
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["BUILDKITE_TOKEN", "CLICKHOUSE_URL", "CLICKHOUSE_READ_USER", "CLICKHOUSE_READ_PASSWORD"],
+)
+def test_rocm_requires_buildkite_and_clickhouse_credentials(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
+    for name in (
+        "BUILDKITE_TOKEN",
+        "CLICKHOUSE_URL",
+        "CLICKHOUSE_READ_USER",
+        "CLICKHOUSE_READ_PASSWORD",
+    ):
+        monkeypatch.setenv(name, "configured")
+    monkeypatch.delenv(missing)
+
+    with pytest.raises(RuntimeError, match=missing):
+        worker._runtime("rocm", worker.SystemClock(), DeliveryMode.SHADOW)

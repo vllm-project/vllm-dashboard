@@ -9,8 +9,9 @@ leasing of due outbox rows.
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Mapping
 
 from alerting.analyzer import (
@@ -61,6 +62,21 @@ from alerting.selector_health import (
     SelectorHealthState,
     SelectorNotificationFactory,
 )
+from alerting.rocm.config import Config as RocmConfig
+from alerting.rocm.model import (
+    AttemptRow,
+    DayMessageRow,
+    EngineState,
+    EpisodeRow,
+    GroupResultRow,
+    PoolAgents,
+    RunningAgent,
+    StateDelta,
+    StateRow,
+    ThreadRow,
+    ThreadStatus,
+)
+from alerting.rocm.store import StaleStateError as RocmStaleStateError
 from alerting.ports import (
     AlertPath,
     ClaimOutcome,
@@ -175,6 +191,14 @@ class InMemoryOutboxStore:
     ) -> None:
         if message.delivery_id in self._records:
             return
+        if message.edit_of is not None:
+            for record in self._records.values():
+                if (
+                    record.edit_of == message.edit_of
+                    and record.status in (OutboxStatus.PENDING, OutboxStatus.RETRYING)
+                    and record.superseded_by is None
+                ):
+                    record.superseded_by = message.delivery_id
         self._records[message.delivery_id] = NotificationIntentRecord(
             delivery_id=message.delivery_id,
             alert_ref=message.alert_ref,
@@ -187,6 +211,18 @@ class InMemoryOutboxStore:
             attempts=0,
             next_attempt_at=next_attempt_at if next_attempt_at is not None else now,
             created_at=now,
+            thread_parent=message.thread_parent,
+            edit_of=message.edit_of,
+        )
+
+    def _target_settled(self, record: NotificationIntentRecord) -> bool:
+        target_id = record.thread_parent or record.edit_of
+        if target_id is None:
+            return True
+        target = self._records.get(target_id)
+        return target is None or (
+            target.status in (OutboxStatus.DELIVERED, OutboxStatus.DEAD_LETTER)
+            or target.delivery_mode is DeliveryMode.SHADOW
         )
 
     def lease_due(
@@ -206,8 +242,15 @@ class InMemoryOutboxStore:
             and record.superseded_by is None
             and record.next_attempt_at <= now
             and (record.lease_expires_at is None or record.lease_expires_at <= now)
+            and self._target_settled(record)
         ]
-        due.sort(key=lambda record: record.next_attempt_at)
+        due.sort(
+            key=lambda record: (
+                record.next_attempt_at,
+                record.created_at or record.next_attempt_at,
+                record.delivery_id,
+            )
+        )
         leased = due[:limit]
         for record in leased:
             record.lease_expires_at = lease_until
@@ -1041,14 +1084,140 @@ class InMemoryAnalyzerStore:
         )
 
 
+class InMemoryRocmStore:
+    """Atomic in-memory model of the ROCm tables (migration 0054), plus the
+    dashboard snapshots it reads."""
+
+    def __init__(
+        self,
+        *,
+        executions: InMemoryAutomationExecutionStore,
+        outbox: InMemoryOutboxStore,
+    ) -> None:
+        self._executions = executions
+        self._outbox = outbox
+        self.state = StateRow()
+        self.attempts: dict[str, AttemptRow] = {}
+        self.group_results: dict[tuple[str, int, str], GroupResultRow] = {}
+        self.threads: dict[str, ThreadRow] = {}
+        self.episodes: dict[str, EpisodeRow] = {}
+        self.days: dict[date, DayMessageRow] = {}
+        self.agents: list[PoolAgents] = []
+        self.running: list[RunningAgent] = []
+        self._fail_commit = False
+
+    def load(self, *, now: datetime, cfg: RocmConfig) -> EngineState:
+        since = now - cfg.lookback
+        history = now - cfg.history
+        return EngineState(
+            state=self.state,
+            attempts=tuple(
+                sorted(
+                    (
+                        row
+                        for row in self.attempts.values()
+                        if row.attempt.finished_at is not None
+                        and row.attempt.finished_at >= since
+                    ),
+                    key=lambda row: (row.attempt.finished_at, row.job_uuid),
+                )
+            ),
+            group_results=tuple(
+                row for row in self.group_results.values() if row.at >= since
+            ),
+            threads=tuple(
+                row
+                for row in self.threads.values()
+                if row.status is ThreadStatus.OPEN
+                or (row.resolved_at is not None and row.resolved_at >= history)
+            ),
+            episodes=tuple(
+                row
+                for row in self.episodes.values()
+                if row.status == "open"
+                or (row.ended_at is not None and row.ended_at >= history)
+            ),
+            days=tuple(
+                row
+                for day, row in sorted(self.days.items())
+                if day >= (now - timedelta(days=1)).date()
+            ),
+        )
+
+    def commit(
+        self,
+        *,
+        command: ScheduledCommand,
+        delta: StateDelta,
+        intents: Sequence[NotificationIntent],
+        expected_version: int,
+        now: datetime,
+    ) -> None:
+        if self.state.version != expected_version:
+            raise RocmStaleStateError(
+                f"ROCm state moved past version {expected_version}; not overwriting it"
+            )
+        snapshot = (
+            self._executions._snapshot(),
+            self._outbox._snapshot(),
+            self.state,
+            dict(self.attempts),
+            dict(self.group_results),
+            dict(self.threads),
+            dict(self.episodes),
+            dict(self.days),
+        )
+        try:
+            self.state = delta.state
+            for row in delta.attempts:
+                self.attempts[row.job_uuid] = row
+            for result in delta.group_results:
+                self.group_results[(result.grp, result.build_number, result.result)] = result
+            for thread in delta.threads:
+                self.threads[thread.thread_uid] = thread
+            for episode in delta.episodes:
+                self.episodes[episode.episode_uid] = episode
+            for day in delta.days:
+                self.days[day.day] = day
+            for intent in intents:
+                self._outbox.enqueue(intent, now=now)
+            if self._fail_commit:
+                self._fail_commit = False
+                raise RuntimeError("ROCm transaction failed")
+            self._executions.complete(command.idempotency_key, now=now)
+        except Exception:
+            self._executions._restore(snapshot[0])
+            self._outbox._restore(snapshot[1])
+            self.state = snapshot[2]
+            self.attempts, self.group_results = snapshot[3], snapshot[4]
+            self.threads, self.episodes, self.days = snapshot[5], snapshot[6], snapshot[7]
+            raise
+
+    def pool_agents(self, *, since: datetime) -> list[PoolAgents]:
+        return [
+            row
+            for row in self.agents
+            if row.newest_polled_at is None or row.newest_polled_at >= since
+        ]
+
+    def running_agents(self, *, since: datetime) -> list[RunningAgent]:
+        return [row for row in self.running if row.last_seen >= since]
+
+    def fail_next_commit(self) -> None:
+        self._fail_commit = True
+
+
 class RecordingSlackPort:
     """Records deliveries; scripted failures are raised once per `fail_next`."""
 
-    def __init__(self, ts: str = "0.0") -> None:
+    def __init__(self, ts: str = "0.0", *, unique_ts: bool = False) -> None:
         self.ts = ts
         self.deliveries: list[NotificationIntentRecord] = []
         self.updates: list[dict[str, Any]] = []
         self._failures: dict[str, list[Exception]] = {}
+        # Real Slack returns a new ts per message; threads need that to tell
+        # their parents apart.
+        self._unique_ts = unique_ts
 
     def fail_next(self, delivery_id: str, error: Exception) -> None:
         self._failures.setdefault(delivery_id, []).append(error)
@@ -1058,6 +1227,8 @@ class RecordingSlackPort:
         if queued:
             raise queued.pop(0)
         self.deliveries.append(record)
+        if self._unique_ts:
+            return f"1.{len(self.deliveries):06d}"
         return self.ts
 
     def update_message(

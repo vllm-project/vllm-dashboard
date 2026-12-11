@@ -34,6 +34,7 @@ GITHUB_5XX = ("GraphQL: HTTP 502", "GraphQL: HTTP 503", "GraphQL: HTTP 504")
 HOLDS = {
     "alerting-infra.service": (600, DB_TIMEOUTS),
     "alerting-main-ci.service": (600, DB_TIMEOUTS),
+    "alerting-rocm.service": (600, DB_TIMEOUTS),
     "alerting-h200-pauser.service": (600, DB_TIMEOUTS),
     "alerting-triage-ingest.service": (1800, GITHUB_5XX),
 }

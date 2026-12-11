@@ -16,7 +16,10 @@ must be JSON objects whose keys are environment-variable names.
   security group allows no egress on 8443), and `SLACK_BOT_TOKEN`, plus
   `KIMI_FULL_CI_API_KEY`, `KIMI_FULL_CI_BASE_URL`, and `KIMI_FULL_CI_MODEL`
   for Full CI, and `KIMI_API_KEY` for Main CI. The old
-  `DATABRICKS_*` keys are no longer read and can be removed.
+  `DATABRICKS_*` keys are no longer read and can be removed. ROCm CI alerts
+  (`alerting/docs/rocm.md`) read the same `BUILDKITE_TOKEN` (which needs
+  GraphQL API access for them) and ClickHouse keys, plus the optional
+  `SLACK_CI_ROCM_ALERT_CHANNEL` and `SLACK_CI_ROCM_OWNER`.
 - `GitHubReadOnlySecretArn` supplies `GITHUB_TOKEN`. Use a fine-grained token
   limited to read-only metadata and contents for required repositories. The
   worker must have no repository write permission.
@@ -125,6 +128,12 @@ CI selector health (`alerting/docs/selector-health.md`) has its own control,
 `alerting-selector-health.timer` and `alerting-selector-health-pr.timer`.
 After `install.sh` ships the units, the control reconciler creates the
 missing object as `shadow` and enables both timers; write `live` to post.
+
+ROCm CI alerts (`alerting/docs/rocm.md`) have their own control,
+`s3://CHECKPOINT_BUCKET/control/rocm.mode`, applied to
+`alerting-rocm.timer`. They stay in shadow until that control is `live`. Apply migration 0054 before deploying
+them: the outbox lease of every path reads its new columns. Write `disabled`
+to the control first to keep even the reads off.
 
 Run the repeatable operator wizard from the repository root:
 
