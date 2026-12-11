@@ -1283,6 +1283,7 @@ def test_main_starts_every_nodes_execs_before_the_node_loop(
     monkeypatch.setattr(reporter_k8s, "get_pod_ips", lambda: {})
     monkeypatch.setattr(reporter_k8s, "get_plugin_pods", lambda: {
         "inf-4x8h100-1": "pod-1", "inf-4x8h100-2": "pod-2"})
+    monkeypatch.setattr(reporter_k8s, "list_running_pods", lambda: (_ for _ in ()).throw(RuntimeError("skip")))
     monkeypatch.setattr(reporter_k8s, "process_node", fake_process_node)
     monkeypatch.setattr(reporter_k8s, "report", lambda payload: None)
     reporter_k8s.main()
@@ -1375,3 +1376,213 @@ def test_driver_reader_daemonset_matches_what_the_reporter_execs(reporter_k8s):
     assert 'nvidia.com/gpu.deploy.device-plugin: "false"' in text
     assert "key: vllm.ci/quarantine" in text
     assert "mountPath: /host" in text
+
+
+def test_parse_hami_allocated_devices_parses_multi_gpu_and_multi_container(reporter_k8s):
+    # Two containers separated by ';', second container has two GPUs separated by ':'
+    anno = (
+        "GPU-aaa,NVIDIA,40000,0:;"
+        "GPU-bbb,NVIDIA,90000,50:GPU-ccc,NVIDIA,0,100:;"
+        "malformed-entry:;GPU-ddd,NVIDIA,-5,0:;"
+    )
+    assert reporter_k8s.parse_hami_allocated_devices(anno) == [
+        {"uuid": "GPU-aaa", "mem_mb": 40000, "cores": 0},
+        {"uuid": "GPU-bbb", "mem_mb": 90000, "cores": 50},
+        {"uuid": "GPU-ccc", "mem_mb": 0, "cores": 100},
+    ]
+    assert reporter_k8s.parse_hami_allocated_devices(None) == []
+    assert reporter_k8s.parse_hami_allocated_devices("") == []
+
+
+def test_parse_hami_vgpu_memory_prefers_modern_over_legacy_and_sums_containers(reporter_k8s):
+    metrics = "\n".join([
+        # Modern metric with two containers in the same pod on GPU-aaa
+        'hami_vgpu_memory_used_bytes{namespace="buildkite-b200-jobs",pod="bk-1",container="c0",vdevice_index="0",device_uuid="GPU-aaa"} 104857600',
+        'hami_vgpu_memory_used_bytes{namespace="buildkite-b200-jobs",pod="bk-1",container="c1",vdevice_index="0",device_uuid="GPU-aaa"} 52428800',
+        # Legacy alias for the same pod+GPU must NOT double-count
+        'vGPU_device_memory_usage_in_bytes{podnamespace="buildkite-b200-jobs",podname="bk-1",ctrname="c0",vdeviceid="0",deviceuuid="GPU-aaa"} 104857600',
+        # Legacy-only metric for another pod still works
+        'vGPU_device_memory_usage_in_bytes{podnamespace="buildkite-b200-jobs",podname="bk-2",ctrname="c0",vdeviceid="0",deviceuuid="GPU-bbb"} 209715200',
+    ])
+    parsed = reporter_k8s.parse_hami_vgpu_memory(metrics)
+    assert parsed == {
+        ("buildkite-b200-jobs", "bk-1", "GPU-aaa"): 150.0,
+        ("buildkite-b200-jobs", "bk-2", "GPU-bbb"): 200.0,
+    }
+
+
+def test_parse_dcgm_pod_memory_extracts_labeled_rows_only(reporter_k8s):
+    dcgm = "\n".join([
+        'DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-aaa",Hostname="node-1",namespace="buildkite-h100-jobs",pod="bk-pod-0"} 3406',
+        'DCGM_FI_DEV_FB_USED{gpu="1",UUID="GPU-bbb",Hostname="node-1",namespace="",pod=""} 0',
+        'DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-aaa",Hostname="node-1",namespace="buildkite-h100-jobs",pod="bk-pod-0"} 80',
+    ])
+    assert reporter_k8s.parse_dcgm_pod_memory(dcgm) == {
+        ("node-1", 0): ("buildkite-h100-jobs", "bk-pod-0", 3406.0),
+    }
+
+
+def test_classify_pod_identity_allowlists_public_and_anonymizes_others(reporter_k8s):
+    public_pod = {
+        "metadata": {
+            "name": "buildkite-01a2-abc",
+            "namespace": "buildkite-b200-jobs",
+            "labels": {
+                "buildkite.com/job-uuid": "01a2-uuid",
+                "tag.buildkite.com/queue": "b200-k8s-hami",
+            },
+            "annotations": {
+                "buildkite.com/pipeline-slug": "vllm-omni",
+                "buildkite.com/build-url": "https://buildkite.com/vllm/vllm-omni/builds/22271",
+                "buildkite.com/job-url": "https://buildkite.com/vllm/vllm-omni/builds/22271#01a2-uuid",
+            },
+        }
+    }
+    assert reporter_k8s.classify_pod_identity(public_pod) == {
+        "allocation_key": "01a2-uuid",
+        "kind": "public",
+        "pod_name": "buildkite-01a2-abc",
+        "pipeline": "vllm-omni",
+        "build_number": 22271,
+        "job_uuid": "01a2-uuid",
+        "job_url": "https://buildkite.com/vllm/vllm-omni/builds/22271#01a2-uuid",
+        "queue": "b200-k8s-hami",
+    }
+
+    # Non-allowlisted pipeline or mismatched URL must anonymize
+    private_pod = {
+        "metadata": {
+            "name": "buildkite-priv-xyz",
+            "namespace": "buildkite-jobs",
+            "labels": {"buildkite.com/job-uuid": "priv-uuid"},
+            "annotations": {
+                "buildkite.com/pipeline-slug": "private-pipeline",
+                "buildkite.com/job-url": "https://buildkite.com/vllm/private-pipeline/builds/88#priv-uuid",
+            },
+        }
+    }
+    anon = reporter_k8s.classify_pod_identity(private_pod)
+    assert anon["kind"] == "other"
+    assert anon["allocation_key"].startswith("other:")
+    assert anon["pod_name"] is None
+    assert anon["pipeline"] is None
+    assert anon["job_url"] is None
+
+
+def test_build_gpu_allocations_combines_hami_and_unshared_dcgm_pods(reporter_k8s):
+    gpus = [
+        {"index": 0, "uuid": "GPU-aaa", "mem_total_mb": 184320.0},
+        {"index": 1, "uuid": "GPU-bbb", "mem_total_mb": 184320.0},
+        {"index": 2, "uuid": "GPU-ccc", "mem_total_mb": 184320.0},
+    ]
+    pods = [
+        # HAMi 2-GPU public job (40000 MiB/GPU) on GPU 0 and GPU 1
+        {
+            "metadata": {
+                "name": "buildkite-job1-x",
+                "namespace": "buildkite-b200-jobs",
+                "labels": {
+                    "buildkite.com/job-uuid": "job-1",
+                    "tag.buildkite.com/queue": "b200-k8s-hami",
+                },
+                "annotations": {
+                    "buildkite.com/pipeline-slug": "ci",
+                    "buildkite.com/job-url": "https://buildkite.com/vllm/ci/builds/109990#job-1",
+                    "hami.io/vgpu-devices-allocated": "GPU-aaa,NVIDIA,40000,0:GPU-bbb,NVIDIA,40000,0:;",
+                },
+            }
+        },
+        # HAMi whole-GPU quarantine check (cores=100, non-Buildkite) on GPU 1
+        {
+            "metadata": {
+                "name": "quarantine-check-1",
+                "namespace": "vllm-quarantine-verify",
+                "annotations": {
+                    "hami.io/vgpu-devices-allocated": "GPU-bbb,NVIDIA,0,100:;",
+                },
+            }
+        },
+        # Ordinary K8s public job on GPU 2 (no HAMi annotation, mapped via DCGM)
+        {
+            "metadata": {
+                "name": "buildkite-job2-y",
+                "namespace": "buildkite-b200-jobs",
+                "labels": {
+                    "buildkite.com/job-uuid": "job-2",
+                    "tag.buildkite.com/queue": "b200-k8s",
+                },
+                "annotations": {
+                    "buildkite.com/pipeline-slug": "ci",
+                    "buildkite.com/job-url": "https://buildkite.com/vllm/ci/builds/109991#job-2",
+                },
+            }
+        },
+    ]
+    dcgm_pod_mem = {("node-1", 2): ("buildkite-b200-jobs", "buildkite-job2-y", 51200.0)}
+    hami_pod_mem = {("buildkite-b200-jobs", "buildkite-job1-x", "GPU-aaa"): 12345.0}
+
+    allocs = reporter_k8s.build_gpu_allocations(
+        "node-1", gpus, pods, dcgm_pod_mem, hami_pod_mem
+    )
+    assert len(allocs[0]) == 1
+    assert allocs[0][0]["allocation_key"] == "job-1"
+    assert allocs[0][0]["mem_quota_mb"] == 40000.0
+    assert allocs[0][0]["mem_used_mb"] == 12345.0
+
+    # GPU 1 has whole-GPU quarantine pod (184320) + job-1 (40000, 0.0 live because monitor succeeded)
+    assert [a["kind"] for a in allocs[1]] == ["other", "public"]
+    assert allocs[1][0]["mem_quota_mb"] == 184320.0
+    assert allocs[1][1]["mem_used_mb"] == 0.0
+
+    # GPU 2 mapped via DCGM
+    assert len(allocs[2]) == 1
+    assert allocs[2][0]["allocation_key"] == "job-2"
+    assert allocs[2][0]["mem_quota_mb"] == 184320.0
+    assert allocs[2][0]["mem_used_mb"] == 51200.0
+
+    # When HAMi monitor scrape failed (None), HAMi live memory stays None
+    allocs_no_mon = reporter_k8s.build_gpu_allocations(
+        "node-1", gpus, pods, dcgm_pod_mem, hami_pod_mem=None
+    )
+    assert allocs_no_mon[0][0]["mem_used_mb"] is None
+
+    # Positive HAMi memory quota must be preserved even when cores == 100
+    limited_mem_full_core_pod = [
+        {
+            "metadata": {
+                "name": "buildkite-job3-z",
+                "namespace": "buildkite-jobs",
+                "labels": {"buildkite.com/job-uuid": "job-3"},
+                "annotations": {
+                    "hami.io/vgpu-devices-allocated": "GPU-aaa,NVIDIA,10000,100:;",
+                    "buildkite.com/pipeline-slug": "ci",
+                    "buildkite.com/job-url": "https://buildkite.com/vllm/ci/builds/109992#job-3",
+                },
+            }
+        }
+    ]
+    allocs_mem_cap = reporter_k8s.build_gpu_allocations(
+        "node-1",
+        gpus,
+        limited_mem_full_core_pod,
+        dcgm_pod_mem={},
+        hami_pod_mem={("buildkite-jobs", "buildkite-job3-z", "GPU-aaa"): 9500.0},
+    )
+    assert allocs_mem_cap[0][0]["mem_quota_mb"] == 10000.0
+    assert allocs_mem_cap[0][0]["mem_used_mb"] == 9500.0
+
+
+def test_scrape_hami_monitor_returns_none_on_network_error(reporter_k8s, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(reporter_k8s.urllib.request, "urlopen", boom)
+    assert reporter_k8s.scrape_hami_monitor("10.0.0.5") is None
+
+
+def test_rbac_grants_cluster_pod_list_without_cluster_exec(reporter_k8s):
+    text = (Path(reporter_k8s.__file__).parent
+            / "gpu-reporter-k8s-rbac.yaml").read_text()
+    cluster_role = text.split("kind: ClusterRole", 1)[1].split("---", 1)[0]
+    assert '"nodes", "pods"' in cluster_role
+    assert "pods/exec" not in cluster_role

@@ -5,8 +5,10 @@ const ABSOLUTE_GPU_REPORT_MAX_BYTES = 4 * 1024 * 1024;
 
 const MAX_HOSTNAME_LENGTH = 253;
 const MAX_GPU_COUNT = 64;
+const MAX_ALLOCATIONS_PER_GPU = 64;
 const MAX_DISK_COUNT = 64;
 const MAX_NAME_LENGTH = 256;
+const MAX_URL_LENGTH = 512;
 const MAX_PATH_LENGTH = 1024;
 const MAX_ERROR_LENGTH = 2048;
 const MAX_XID_COUNT = 500;
@@ -15,8 +17,29 @@ const MAX_ROOT_OWNED_SLOTS = 256;
 const MAX_NETWORK_PROBES = 8;
 const MAX_BYTES_VALUE = Number.MAX_SAFE_INTEGER;
 
+/** Buildkite pipelines whose job metadata may appear on public ci.vllm.ai/gpu. */
+export const PUBLIC_BUILDKITE_PIPELINES: ReadonlySet<string> = new Set([
+  "ci",
+  "vllm-omni",
+  "vllm-omni-rebase",
+]);
+
 export type ReporterStatus = "ok" | "degraded";
 export type DiskRole = "workspace" | "images" | "data" | "system" | "other";
+export type GpuAllocationKind = "public" | "other";
+
+export interface NormalizedGpuAllocation {
+  allocation_key: string;
+  kind: GpuAllocationKind;
+  pod_name: string | null;
+  pipeline: string | null;
+  build_number: number | null;
+  job_uuid: string | null;
+  job_url: string | null;
+  queue: string | null;
+  mem_quota_mb: number;
+  mem_used_mb: number | null;
+}
 
 export interface NormalizedGpuMetric {
   index: number;
@@ -32,6 +55,8 @@ export interface NormalizedGpuMetric {
   recovery_action: string | null;
   remapped_rows_failure: boolean | null;
   ecc_uncorrected: number | null;
+  /** Null when the reporter does not collect per-GPU workload allocations. */
+  allocations: NormalizedGpuAllocation[] | null;
 }
 
 export interface NormalizedXidEvent {
@@ -237,6 +262,88 @@ function networkProbe(value: unknown, index: number): NormalizedNetworkProbe {
   };
 }
 
+function gpuAllocation(
+  value: unknown,
+  gpuPath: string,
+  index: number,
+): NormalizedGpuAllocation {
+  const path = `${gpuPath}.allocations[${index}]`;
+  const alloc = objectValue(value, path);
+  exactKeys(
+    alloc,
+    [
+      "allocation_key",
+      "kind",
+      "pod_name",
+      "pipeline",
+      "build_number",
+      "job_uuid",
+      "job_url",
+      "queue",
+      "mem_quota_mb",
+      "mem_used_mb",
+    ],
+    path,
+  );
+  const allocationKey = stringValue(alloc.allocation_key, `${path}.allocation_key`, {
+    maxLength: MAX_NAME_LENGTH,
+  });
+  if (alloc.kind !== "public" && alloc.kind !== "other") {
+    invalid(`${path}.kind`, "must be 'public' or 'other'");
+  }
+  const kind: GpuAllocationKind = alloc.kind;
+  const podName = optionalString(alloc.pod_name, `${path}.pod_name`, MAX_NAME_LENGTH);
+  const pipeline = optionalString(alloc.pipeline, `${path}.pipeline`, 64);
+  const buildNumber = optionalNumber(alloc.build_number, `${path}.build_number`, {
+    min: 1,
+    max: MAX_BYTES_VALUE,
+    integer: true,
+  });
+  const jobUuid = optionalString(alloc.job_uuid, `${path}.job_uuid`, 64);
+  const jobUrl = optionalString(alloc.job_url, `${path}.job_url`, MAX_URL_LENGTH);
+  const queue = optionalString(alloc.queue, `${path}.queue`, 128);
+
+  if (kind === "other") {
+    if (
+      podName !== null ||
+      pipeline !== null ||
+      buildNumber !== null ||
+      jobUuid !== null ||
+      jobUrl !== null ||
+      queue !== null
+    ) {
+      invalid(path, "must not include job identity fields when kind is 'other'");
+    }
+  } else {
+    if (pipeline === null || !PUBLIC_BUILDKITE_PIPELINES.has(pipeline)) {
+      invalid(`${path}.pipeline`, "must be an allowlisted public pipeline");
+    }
+    const expectedPrefix = `https://buildkite.com/vllm/${pipeline}/builds/`;
+    if (jobUrl !== null && !jobUrl.startsWith(expectedPrefix)) {
+      invalid(`${path}.job_url`, `must start with '${expectedPrefix}'`);
+    }
+  }
+
+  return {
+    allocation_key: allocationKey,
+    kind,
+    pod_name: podName,
+    pipeline,
+    build_number: buildNumber,
+    job_uuid: jobUuid,
+    job_url: jobUrl,
+    queue,
+    mem_quota_mb: numberValue(alloc.mem_quota_mb, `${path}.mem_quota_mb`, {
+      min: 0,
+      max: 1_000_000_000,
+    }),
+    mem_used_mb: optionalNumber(alloc.mem_used_mb, `${path}.mem_used_mb`, {
+      min: 0,
+      max: 1_000_000_000,
+    }),
+  };
+}
+
 function gpuMetric(value: unknown, index: number): NormalizedGpuMetric {
   const path = `gpus[${index}]`;
   const gpu = objectValue(value, path);
@@ -255,6 +362,7 @@ function gpuMetric(value: unknown, index: number): NormalizedGpuMetric {
       "recovery_action",
       "remapped_rows_failure",
       "ecc_uncorrected",
+      "allocations",
     ],
     path,
   );
@@ -268,6 +376,27 @@ function gpuMetric(value: unknown, index: number): NormalizedGpuMetric {
   });
   if (memUsed > memTotal && memTotal > 0) {
     invalid(`${path}.mem_used_mb`, "must not exceed mem_total_mb");
+  }
+  let allocations: NormalizedGpuAllocation[] | null = null;
+  if (gpu.allocations !== undefined && gpu.allocations !== null) {
+    if (
+      !Array.isArray(gpu.allocations) ||
+      gpu.allocations.length > MAX_ALLOCATIONS_PER_GPU
+    ) {
+      invalid(
+        `${path}.allocations`,
+        `must be an array with at most ${MAX_ALLOCATIONS_PER_GPU} entries`,
+      );
+    }
+    allocations = gpu.allocations.map((entry, allocIndex) =>
+      gpuAllocation(entry, path, allocIndex),
+    );
+    if (
+      new Set(allocations.map((entry) => entry.allocation_key)).size !==
+      allocations.length
+    ) {
+      invalid(`${path}.allocations`, "must not contain duplicate allocation_key entries");
+    }
   }
   return {
     index: numberValue(gpu.index, `${path}.index`, {
@@ -309,6 +438,7 @@ function gpuMetric(value: unknown, index: number): NormalizedGpuMetric {
       max: MAX_BYTES_VALUE,
       integer: true,
     }),
+    allocations,
   };
 }
 
