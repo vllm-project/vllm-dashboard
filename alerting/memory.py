@@ -1085,7 +1085,7 @@ class InMemoryAnalyzerStore:
 
 
 class InMemoryRocmStore:
-    """Atomic in-memory model of the ROCm tables (migration 0053), plus the
+    """Atomic in-memory model of the ROCm tables (migration 0054), plus the
     dashboard snapshots it reads."""
 
     def __init__(

@@ -49,3 +49,20 @@ reassign, drop, slop, done, reopen), written in the same transaction as the
 assignment change it causes. It is the feedback the router and scorer are
 tuned against.
 _Avoid_: Event, vote
+
+### GPU Fleet View
+
+**GPU Allocation**:
+One Kubernetes workload's assigned share of a single physical GPU, with a
+reserved memory quota and current live memory usage.
+_Avoid_: Slice, bar section, slot
+
+**Shared GPU Node**:
+A Kubernetes GPU node managed by HAMi where multiple GPU Allocations can share
+one physical GPU up to its memory capacity.
+_Avoid_: MIG host, virtual GPU host
+
+**Unattributed GPU Memory**:
+Live device memory reported on a physical GPU that is not accounted for by any
+active GPU Allocation.
+_Avoid_: Orphan bar, unknown job

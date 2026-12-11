@@ -1,12 +1,18 @@
-import type { GpuLatest, HostLatest } from "./gpu-types";
+import type { GpuAllocation, GpuLatest, HostLatest } from "./gpu-types";
 import type { NormalizedDiskMetric } from "./gpu-report";
 
 /** A host is dimmed as Stale once its newest report is this old. */
 export const HOST_STALE_MINUTES = 5;
 /** A host is badged Unreporting once its newest report is this old. */
 export const HOST_UNREPORTING_MINUTES = 10;
+/**
+ * Minimum excess live VRAM (MiB) above summed pod live memory before showing
+ * an "Unattributed GPU memory" sliver (absorbs driver context & scrape skew).
+ */
+export const UNATTRIBUTED_VRAM_THRESHOLD_MB = 512;
 
 export type HostReportStatus = "fresh" | "stale" | "unreporting";
+export type HostHealthDotStatus = HostReportStatus | "cordoned";
 
 /**
  * Freshness of a host's newest report. "Unreporting" says only that no report
@@ -19,6 +25,19 @@ export function hostReportStatus(minutesAgo: number): HostReportStatus {
   return "fresh";
 }
 
+/**
+ * Dot status in the host summary table. Reporting silence takes precedence
+ * over a Kubernetes cordon so a silent cordoned node keeps its stale/red
+ * indicator; a fresh cordoned node shows yellow instead of green.
+ */
+export function hostHealthDotStatus(
+  reportStatus: HostReportStatus,
+  cordoned: boolean,
+): HostHealthDotStatus {
+  if (reportStatus !== "fresh") return reportStatus;
+  return cordoned ? "cordoned" : "fresh";
+}
+
 export interface HostGpuRow {
   index: number;
   /** Null when the GPU can't report utilization (MIG without DCGM). */
@@ -28,6 +47,7 @@ export interface HostGpuRow {
   temperatureC: number | null;
   powerDrawW: number | null;
   powerLimitW: number | null;
+  allocations?: GpuAllocation[];
 }
 
 export interface HostRow {
@@ -107,6 +127,7 @@ export function buildHostRows(
       temperatureC: g.temperature_c,
       powerDrawW: g.power_draw_w,
       powerLimitW: g.power_limit_w,
+      ...(g.allocations ? { allocations: g.allocations } : {}),
     };
     const existing = map.get(g.hostname);
     if (!existing) {
@@ -291,4 +312,215 @@ export function sortHostRows(
     if (compared !== 0) return compared * sign;
     return a.hostname.localeCompare(b.hostname);
   });
+}
+
+/** True for Kubernetes GPU nodes managed by HAMi (virtual shares > physical GPUs). */
+export function isHamiSharedHost(
+  row: Pick<HostRow, "gpuCount">,
+  host: Pick<HostLatest, "allocatable_gpus"> | undefined,
+): boolean {
+  return (
+    host?.allocatable_gpus != null &&
+    row.gpuCount > 0 &&
+    host.allocatable_gpus > row.gpuCount
+  );
+}
+
+/**
+ * Live card VRAM (MiB) not accounted for by active pod allocations on this GPU.
+ * Returns 0 when allocation telemetry is absent for the host, any allocation's
+ * live memory is unread (null), or the difference is below
+ * UNATTRIBUTED_VRAM_THRESHOLD_MB. When `hostReportsAllocations` is true, a GPU
+ * with no allocation rows still surfaces >= 512 MiB live VRAM as unattributed
+ * rather than letting the UI label a busy card as idle.
+ */
+export function unattributedGpuMemoryMb(
+  gpu: Pick<HostGpuRow, "memUsedMb" | "allocations">,
+  hostReportsAllocations = false,
+): number {
+  const allocs = gpu.allocations ?? (hostReportsAllocations ? [] : undefined);
+  if (!allocs) return 0;
+  let attributed = 0;
+  for (const alloc of allocs) {
+    if (alloc.mem_used_mb == null) return 0;
+    attributed += alloc.mem_used_mb;
+  }
+  const diff = gpu.memUsedMb - attributed;
+  return diff >= UNATTRIBUTED_VRAM_THRESHOLD_MB ? diff : 0;
+}
+
+/** True when an allocation's live VRAM reaches >= 90% of its quota or the card. */
+export function isAllocationNearCap(
+  alloc: Pick<GpuAllocation, "mem_quota_mb" | "mem_used_mb">,
+  gpuTotalMb: number,
+): boolean {
+  if (alloc.mem_used_mb == null) return false;
+  if (alloc.mem_quota_mb > 0 && alloc.mem_used_mb / alloc.mem_quota_mb >= 0.9) {
+    return true;
+  }
+  if (gpuTotalMb > 0 && alloc.mem_used_mb / gpuTotalMb >= 0.9) {
+    return true;
+  }
+  return false;
+}
+
+/** Human-readable display label for one GPU Allocation on public /gpu. */
+export function allocationDisplayName(
+  alloc: Pick<GpuAllocation, "kind" | "job_label" | "pipeline" | "build_number">,
+): string {
+  if (alloc.kind === "other") return "Other workload";
+  if (alloc.job_label) return alloc.job_label;
+  if (alloc.pipeline && alloc.build_number != null) {
+    return `${alloc.pipeline} #${alloc.build_number}`;
+  }
+  return alloc.pipeline ?? "Buildkite job";
+}
+
+export interface HostAllocationSummary {
+  hasAllocations: boolean;
+  distinctJobs: number;
+  primaryQueue: string | null;
+  /** Palette index (0..N) assigned deterministically per public allocation_key. */
+  colorIndexByKey: Map<string, number>;
+  /** Number of GPUs occupied by each allocation_key on this host. */
+  gpuCountByKey: Map<string, number>;
+}
+
+/** Precomputes per-host color indices, multi-GPU spans, and active job counts. */
+export function analyzeHostAllocations(row: Pick<HostRow, "gpus">): HostAllocationSummary {
+  const colorIndexByKey = new Map<string, number>();
+  const gpuSetByKey = new Map<string, Set<number>>();
+  const queueCounts = new Map<string, number>();
+  let nextColor = 0;
+  let hasAllocations = false;
+
+  for (const gpu of row.gpus) {
+    if (!gpu.allocations || gpu.allocations.length === 0) continue;
+    hasAllocations = true;
+    for (const alloc of gpu.allocations) {
+      let gpus = gpuSetByKey.get(alloc.allocation_key);
+      if (!gpus) {
+        gpus = new Set<number>();
+        gpuSetByKey.set(alloc.allocation_key, gpus);
+      }
+      gpus.add(gpu.index);
+      if (alloc.kind === "public" && !colorIndexByKey.has(alloc.allocation_key)) {
+        colorIndexByKey.set(alloc.allocation_key, nextColor);
+        nextColor += 1;
+      }
+      if (alloc.kind === "public" && alloc.queue) {
+        queueCounts.set(alloc.queue, (queueCounts.get(alloc.queue) ?? 0) + 1);
+      }
+    }
+  }
+
+  let primaryQueue: string | null = null;
+  let primaryQueueCount = 0;
+  for (const [queue, count] of queueCounts) {
+    if (count > primaryQueueCount) {
+      primaryQueue = queue;
+      primaryQueueCount = count;
+    }
+  }
+
+  const gpuCountByKey = new Map<string, number>();
+  for (const [key, gpus] of gpuSetByKey) {
+    gpuCountByKey.set(key, gpus.size);
+  }
+
+  return {
+    hasAllocations,
+    distinctJobs: gpuSetByKey.size,
+    primaryQueue,
+    colorIndexByKey,
+    gpuCountByKey,
+  };
+}
+
+export interface PopoverAnchorRect {
+  left: number;
+  top: number;
+  bottom: number;
+  width: number;
+}
+
+export interface PopoverPosition {
+  placement: "above" | "below";
+  left: number;
+  top: number | null;
+  bottom: number | null;
+  maxHeight: number;
+}
+
+/**
+ * Viewport-aware fixed position for a portal-rendered GPU allocation popover.
+ * Opens above the bar when space permits; otherwise chooses the side with more
+ * vertical room and returns a `maxHeight` bound so tall lists scroll internally
+ * instead of clipping outside the viewport.
+ */
+export function computePopoverPosition(
+  anchor: PopoverAnchorRect,
+  viewport: { width: number; height: number },
+  popoverSize: { width: number; height: number } = { width: 320, height: 260 },
+): PopoverPosition {
+  const gap = 8;
+  const margin = 12;
+  const maxLeft = Math.max(margin, viewport.width - popoverSize.width - margin);
+  const centeredLeft = anchor.left + anchor.width / 2 - popoverSize.width / 2;
+  const left = Math.min(Math.max(centeredLeft, margin), maxLeft);
+
+  const spaceAbove = Math.max(0, anchor.top - gap - margin);
+  const spaceBelow = Math.max(0, viewport.height - anchor.bottom - gap - margin);
+  const placeAbove =
+    spaceAbove >= popoverSize.height || spaceAbove >= spaceBelow;
+
+  if (placeAbove) {
+    return {
+      placement: "above",
+      left,
+      top: null,
+      bottom: Math.max(margin, viewport.height - anchor.top + gap),
+      maxHeight: Math.max(120, Math.min(440, spaceAbove)),
+    };
+  }
+  return {
+    placement: "below",
+    left,
+    top: anchor.bottom + gap,
+    bottom: null,
+    maxHeight: Math.max(120, Math.min(440, spaceBelow)),
+  };
+}
+
+/**
+ * Fits compact vertical bar segment heights (percentage of bar height) inside a
+ * shared 100% budget while preserving a minimum clickable height per segment.
+ * Prevents overflowing and clipping trailing job links when many small slices
+ * share a GPU alongside one large quota.
+ */
+export function computeCompactSegmentHeights(
+  rawPcts: readonly number[],
+  minPct = 6,
+): number[] {
+  if (rawPcts.length === 0) return [];
+  const clamped = rawPcts.map((pct) =>
+    pct > 0 ? Math.max(pct, minPct) : 0,
+  );
+  const total = clamped.reduce((sum, h) => sum + h, 0);
+  if (total <= 100) return clamped;
+  const scale = 100 / total;
+  return clamped.map((h) => h * scale);
+}
+
+/**
+ * Keyboard row-toggle guard: only toggle expansion when Enter/Space originates
+ * on the row element itself, never when activating a nested link or button.
+ */
+export function shouldToggleRowOnKeyDown(event: {
+  key: string;
+  target: unknown;
+  currentTarget: unknown;
+}): boolean {
+  if (event.target !== event.currentTarget) return false;
+  return event.key === "Enter" || event.key === " ";
 }

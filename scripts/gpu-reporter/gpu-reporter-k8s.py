@@ -55,6 +55,8 @@ Environment variables:
 """
 
 import concurrent.futures
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import re
@@ -62,14 +64,32 @@ import shlex
 import subprocess
 import sys
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import urllib.request
-from datetime import datetime, timezone
 
 REPORT_URL = os.environ.get("GPU_REPORT_URL", "")
 REPORT_SECRET = os.environ.get("GPU_REPORT_SECRET", "")
 DCGM_NS = os.environ.get("DCGM_EXPORTER_NS", "gpu-operator")
 DCGM_LABEL = os.environ.get("DCGM_EXPORTER_LABEL", "app=nvidia-dcgm-exporter")
 DCGM_PORT = os.environ.get("DCGM_EXPORTER_PORT", "9400")
+HAMI_NS = os.environ.get("HAMI_NS", "hami-system")
+HAMI_MONITOR_PORT = os.environ.get("HAMI_MONITOR_PORT", "9394")
+HAMI_ALLOCATED_ANNOTATION = "hami.io/vgpu-devices-allocated"
+# Only Buildkite pipelines in this allowlist may send public job metadata to
+# ci.vllm.ai/gpu. Every other GPU pod (private/internal pipelines, quarantine
+# verification pods, manual debug pods) is anonymized to kind="other".
+PUBLIC_BUILDKITE_PIPELINES = frozenset({
+    "ci",
+    "vllm-omni",
+    "vllm-omni-rebase",
+})
+BUILDKITE_URL_RE = re.compile(
+    r"^https://buildkite\.com/vllm/([a-zA-Z0-9_-]+)/builds/(\d+)(?:#[a-zA-Z0-9-]+)?$"
+)
+HAMI_MEM_METRIC_RE = re.compile(
+    r"^(hami_vgpu_memory_used_bytes|vGPU_device_memory_usage_in_bytes)"
+    r"\{([^}]+)\}\s+(\S+)$"
+)
 PLUGIN_LABEL = os.environ.get("DEVICE_PLUGIN_LABEL",
                               "app=nvidia-device-plugin-daemonset")
 PLUGIN_CONTAINER = "nvidia-device-plugin"
@@ -396,14 +416,41 @@ def read_network_probes(pod):
 # sign: NVLS jobs failed for 5 h while every GPU reported a healthy fabric.
 # A separate exec, so a driver without the fabric fields can't read as a
 # GPU hang.
-FABRIC_SCRIPT = """
-read u _ < /proc/uptime; echo "uptime ${u%%.*}"
-k=$(dmesg) && echo "dmesg ok"
-printf '%s\n' "$k" | grep -F NV_ERR_FABRIC_MANAGER_NOT_PRESENT
+#
+# Refusals are read with wall-clock UTC timestamps (journalctl -o short-unix)
+# instead of dmesg monotonic time, so they compare directly against Fabric
+# Manager's own log without uptime drift. Any refusal strictly before FM's
+# newest successful multicast allocation is a transient in-band NACK while FM
+# kept serving multicast (seen 2026-12-01..03 and 2026-12-10), not a dead FM.
+FM_OK_PATTERN = (
+    "allocated MLID .* successfully"
+    "|successfully setup multicast team"
+    "|multicast group [0-9]+ is allocated"
+)
+FM_LOG_TAIL_BYTES = 4 * 1024 * 1024
+FM_FUTURE_SLACK_SECONDS = 5
+FABRIC_JOURNAL_MARKER = "__fabric_journal_ok__"
+FM_LOG_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+FM_LOG_TS_RE = re.compile(
+    r"^\[([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\]"
+)
+
+FABRIC_SCRIPT = f"""
+tz=$(chroot /host readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
+[ -z "$tz" ] && [ -r /host/etc/timezone ] && tz=$(tr -d ' \\t\\r\\n' < /host/etc/timezone)
+t=$(chroot /host date '+%s %z') && echo "host_time $t $tz"
+(chroot /host journalctl -k -b 0 --since "2 hours ago" -o short-unix --no-pager && echo "{FABRIC_JOURNAL_MARKER}") | grep -F -e NV_ERR_FABRIC_MANAGER_NOT_PRESENT -e "{FABRIC_JOURNAL_MARKER}"
+if [ -r /host/var/log/fabricmanager.log ]; then
+  fm_ok=$(tail -c {FM_LOG_TAIL_BYTES} /host/var/log/fabricmanager.log | grep -aE '{FM_OK_PATTERN}' | tail -n 1)
+  [ -n "$fm_ok" ] && echo "fm_ok $fm_ok"
+fi
 n=$(nvidia-smi nvlink -s) && echo "nvlink ok"
-printf '%s\n' "$n"
-nvidia-smi --query-gpu=index,fabric.state,fabric.status,fabric.health.summary,\
-fabric.health.bandwidth,fabric.health.route_recovery_in_progress,\
+printf '%s\\n' "$n"
+nvidia-smi --query-gpu=index,fabric.state,fabric.status,fabric.health.summary,\\
+fabric.health.bandwidth,fabric.health.route_recovery_in_progress,\\
 fabric.health.route_unhealthy,fabric.health.access_timeout_recovery \\
   --format=csv,noheader
 """
@@ -411,9 +458,93 @@ fabric.health.route_unhealthy,fabric.health.access_timeout_recovery \\
 # them in the 2026-11-13 incident was 54 min, so a confirmed fault keeps the
 # host failing this long. A one-second blip (2026-12-01, 2 lines at one
 # timestamp while FM kept serving multicast) must not trip the rule, so
-# refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside the window.
+# unrecovered refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside
+# the window.
 FABRIC_ERROR_WINDOW = 3600
 FABRIC_ERROR_MIN_SPAN = 60
+
+
+def _parse_fm_log_time(line, tz_offset, tz_name=None):
+    """Parse '[Dec 10 2026 14:34:06] ...' in host timezone -> UTC epoch s.
+
+    Uses the host's IANA timezone rules (`tz_name`) so historical timestamps use
+    their own UTC offset across DST transitions and ambiguous fall-back repeated
+    hours or nonexistent spring-forward gaps fail safe (return None). Without an
+    IANA name, only UTC offsets ('+0000'/'-0000') are accepted.
+
+    Args:
+        line: One line from /var/log/fabricmanager.log.
+        tz_offset: Host numeric UTC offset from `date +%z` (e.g. '-0800', '+0000').
+        tz_name: Host IANA timezone name (e.g. 'America/Los_Angeles'), or None.
+
+    Returns:
+        UTC epoch seconds as int, or None if invalid or DST-ambiguous.
+    """
+    ts_match = FM_LOG_TS_RE.match(line.strip())
+    if not ts_match:
+        return None
+    month = FM_LOG_MONTHS.get(ts_match.group(1))
+    if month is None:
+        return None
+    try:
+        naive = datetime(
+            int(ts_match.group(3)),
+            month,
+            int(ts_match.group(2)),
+            int(ts_match.group(4)),
+            int(ts_match.group(5)),
+            int(ts_match.group(6)),
+        )
+    except ValueError:
+        return None
+    if tz_name:
+        try:
+            zi = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+        dt0 = naive.replace(tzinfo=zi, fold=0)
+        dt1 = naive.replace(tzinfo=zi, fold=1)
+        if dt0.utcoffset() != dt1.utcoffset():
+            return None
+        if dt0.astimezone(timezone.utc).astimezone(zi).replace(tzinfo=None) != naive:
+            return None
+        return int(dt0.timestamp())
+    if (tz_offset or "").strip() in ("+0000", "-0000"):
+        return int(naive.replace(tzinfo=timezone.utc).timestamp())
+    return None
+
+
+def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
+    """Return the newest confirmed refusal timestamp (UTC epoch s), or None.
+
+    Args:
+        refusals: Kernel NV_ERR_FABRIC_MANAGER_NOT_PRESENT timestamps (UTC epoch s).
+        now_s: Current host wall-clock time (UTC epoch s).
+        fm_last_ok_s: Newest FM multicast allocation timestamp (UTC epoch s), or None.
+
+    Returns:
+        Newest confirmed refusal timestamp (float) inside FABRIC_ERROR_WINDOW, or None.
+    """
+    if fm_last_ok_s is not None and fm_last_ok_s <= now_s + FM_FUTURE_SLACK_SECONDS:
+        # FM log timestamps have 1-second resolution while journalctl has
+        # microseconds; clear only refusals strictly before fm_last_ok_s so a
+        # refusal later in the same second as FM's last allocation is retained.
+        active = [ts for ts in refusals if ts >= fm_last_ok_s]
+    else:
+        active = list(refusals)
+    if not active:
+        return None
+    active.sort()
+    confirmed_at = None
+    lo = 0
+    for later in active:
+        while active[lo] < later - FABRIC_ERROR_WINDOW:
+            lo += 1
+        if later - active[lo] >= FABRIC_ERROR_MIN_SPAN:
+            confirmed_at = later
+    if confirmed_at is not None and now_s - confirmed_at <= FABRIC_ERROR_WINDOW:
+        return confirmed_at
+    return None
 
 
 def parse_fabric_output(text):
@@ -424,18 +555,29 @@ def parse_fabric_output(text):
     timeout recovery (each critical in NVIDIA's health validation) fails the
     host, and so does any inactive NVLink (a sleeping one does not); N/A
     (no NVSwitch fabric, no status or no health detail) does not.
-    Raises when the uptime, the dmesg or nvlink read, or every GPU row is
-    missing: no reading.
+    Raises when the host clock, the kernel journal or nvlink read, or every
+    GPU row is missing: no reading.
     """
-    uptime_s, refusals, problems = None, [], {}
+    now_s, tz_offset, tz_name, fm_ok_line = None, None, None, None
+    refusals, problems = [], {}
     kernel_read = links_read = False
     links = {}  # GPU index -> [links, inactive links]
     gpu = None
     for line in text.splitlines():
-        if line.startswith("uptime "):
-            uptime_s = int(line.split()[1])
-        elif line == "dmesg ok":
+        if line.startswith("host_time "):
+            parts = line.split()
+            if len(parts) >= 3:
+                try:
+                    now_s = int(parts[1])
+                except ValueError:
+                    pass
+                else:
+                    tz_offset = parts[2]
+                    tz_name = parts[3] if len(parts) >= 4 else None
+        elif line == FABRIC_JOURNAL_MARKER:
             kernel_read = True
+        elif line.startswith("fm_ok "):
+            fm_ok_line = line[len("fm_ok "):]
         elif line == "nvlink ok":
             links_read = True
         elif line.startswith("GPU "):
@@ -448,8 +590,11 @@ def parse_fabric_output(text):
             links[gpu][0] += 1
             links[gpu][1] += "inactive" in line.lower()
         elif "NV_ERR_FABRIC_MANAGER_NOT_PRESENT" in line:
-            # dmesg time: "[726703.163732] NVRM: ..."
-            refusals.append(float(line[1:line.index("]")]))
+            # journalctl -o short-unix: "1796940775.672054 host kernel: NVRM: ..."
+            try:
+                refusals.append(float(line.split()[0]))
+            except (IndexError, ValueError):
+                pass
         else:
             cols = [col.strip() for col in line.split(",")]
             if len(cols) != 8 or not cols[0].isdigit():
@@ -473,20 +618,16 @@ def parse_fabric_output(text):
             else:
                 problem = ""
             problems.setdefault(problem, []).append(int(index))
-    if uptime_s is None or not kernel_read or not links_read or not problems:
+    if now_s is None or not kernel_read or not links_read or not problems:
         raise RuntimeError("no fabric reading")
     errors = []
-    confirmed_at = None
-    if refusals:
-        refusals.sort()
-        lo = 0
-        for later in refusals:
-            while refusals[lo] < later - FABRIC_ERROR_WINDOW:
-                lo += 1
-            if later - refusals[lo] >= FABRIC_ERROR_MIN_SPAN:
-                confirmed_at = later
-    if confirmed_at is not None and uptime_s - confirmed_at <= FABRIC_ERROR_WINDOW:
-        minutes = round((uptime_s - confirmed_at) / 60)
+    fm_last_ok_s = (
+        _parse_fm_log_time(fm_ok_line, tz_offset, tz_name=tz_name)
+        if fm_ok_line else None
+    )
+    confirmed_at = _confirmed_refusal_time(refusals, now_s, fm_last_ok_s)
+    if confirmed_at is not None:
+        minutes = max(0, round((now_s - confirmed_at) / 60))
         errors.append("the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT "
                       f"{minutes} min ago")
     for index, (total, inactive) in links.items():
@@ -646,6 +787,339 @@ def parse_metrics(text):
         by_host.setdefault(hostname, []).append(entry)
 
     return by_host
+
+
+def parse_dcgm_pod_memory(text):
+    """Extract per-GPU pod ownership and FB_USED MiB from DCGM exporter text.
+
+    On unshared Kubernetes nodes, DCGM attaches `namespace` and `pod` labels
+    to `DCGM_FI_DEV_FB_USED`. Rows without both labels are ignored.
+
+    Args:
+        text: Raw Prometheus text from DCGM exporter `/metrics`.
+
+    Returns:
+        Dict mapping `(hostname, gpu_index)` to `(namespace, pod_name, mem_used_mb)`.
+    """
+    pod_mem = {}
+    for line in text.split("\n"):
+        if not line.startswith("DCGM_FI_DEV_FB_USED{"):
+            continue
+        m = METRIC_RE.match(line)
+        if not m:
+            continue
+        labels = parse_labels(m.group(2))
+        namespace = labels.get("namespace", "").strip()
+        pod_name = labels.get("pod", "").strip()
+        hostname = labels.get("Hostname", "").strip()
+        if not (namespace and pod_name and hostname):
+            continue
+        try:
+            gpu_idx = int(labels.get("gpu", ""))
+            used_mb = float(m.group(3))
+        except ValueError:
+            continue
+        pod_mem[(hostname, gpu_idx)] = (namespace, pod_name, used_mb)
+    return pod_mem
+
+
+def parse_hami_allocated_devices(annotation):
+    """Parse HAMi's `hami.io/vgpu-devices-allocated` pod annotation.
+
+    Format from HAMi `pkg/device/devices.go`: containers separated by `;`,
+    devices within a container separated by `:`, and each device entry encoded
+    as `<UUID>,<vendor>,<mem_mib>,<cores>`.
+
+    Args:
+        annotation: Raw annotation string or None.
+
+    Returns:
+        List of dicts `{uuid, mem_mb, cores}` for each valid device entry.
+    """
+    if not annotation or not isinstance(annotation, str):
+        return []
+    entries = []
+    for container_part in annotation.split(";"):
+        if not container_part:
+            continue
+        for device_part in container_part.split(":"):
+            if not device_part:
+                continue
+            fields = device_part.split(",")
+            if len(fields) < 4:
+                continue
+            uuid = fields[0].strip()
+            vendor = fields[1].strip()
+            if not uuid or not vendor:
+                continue
+            try:
+                mem_mb = int(fields[2].strip())
+                cores = int(fields[3].strip())
+            except ValueError:
+                continue
+            if mem_mb < 0 or cores < 0:
+                continue
+            entries.append({"uuid": uuid, "mem_mb": mem_mb, "cores": cores})
+    return entries
+
+
+def parse_hami_vgpu_memory(text):
+    """Parse per-pod live VRAM (MiB) from HAMi vgpu-monitor `/metrics`.
+
+    Prefers the v2.11+ `hami_vgpu_memory_used_bytes` metric and falls back to
+    legacy `vGPU_device_memory_usage_in_bytes` per `(namespace, pod, device_uuid)`
+    without double-counting when both aliases are emitted.
+
+    Args:
+        text: Raw Prometheus text from HAMi vgpu-monitor port 9394.
+
+    Returns:
+        Dict mapping `(namespace, pod_name, device_uuid)` to live memory in MiB.
+    """
+    modern_bytes = {}
+    legacy_bytes = {}
+    for line in text.splitlines():
+        m = HAMI_MEM_METRIC_RE.match(line)
+        if not m:
+            continue
+        metric_name, label_str, value_str = m.group(1), m.group(2), m.group(3)
+        labels = parse_labels(label_str)
+        try:
+            used_bytes = float(value_str)
+        except ValueError:
+            continue
+        if used_bytes < 0:
+            continue
+        if metric_name == "hami_vgpu_memory_used_bytes":
+            ns = labels.get("namespace", "").strip()
+            pod = labels.get("pod", "").strip()
+            uuid = labels.get("device_uuid", "").strip()
+            target = modern_bytes
+        else:
+            ns = labels.get("podnamespace", "").strip()
+            pod = labels.get("podname", "").strip()
+            uuid = labels.get("deviceuuid", "").strip()
+            target = legacy_bytes
+        if not (ns and pod and uuid):
+            continue
+        key = (ns, pod, uuid)
+        target[key] = target.get(key, 0.0) + used_bytes
+
+    merged_bytes = dict(legacy_bytes)
+    merged_bytes.update(modern_bytes)
+    return {
+        key: round(total_bytes / (1024 * 1024), 2)
+        for key, total_bytes in merged_bytes.items()
+    }
+
+
+def list_running_pods():
+    """Return all Running pods across the cluster from one kubectl list call."""
+    out = kubectl(
+        "get", "pods", "-A",
+        "--field-selector=status.phase=Running",
+        "-o", "json",
+        timeout=15,
+    )
+    return json.loads(out).get("items", [])
+
+
+def find_hami_monitor_ips(running_pods):
+    """Map node name -> hami-device-plugin pod IP from the running pods list."""
+    ips = {}
+    for pod in running_pods:
+        meta = pod.get("metadata") or {}
+        if meta.get("namespace") != HAMI_NS:
+            continue
+        labels = meta.get("labels") or {}
+        if labels.get("app.kubernetes.io/component") != "hami-device-plugin":
+            continue
+        node_name = (pod.get("spec") or {}).get("nodeName")
+        pod_ip = (pod.get("status") or {}).get("podIP")
+        if node_name and pod_ip:
+            ips[node_name] = pod_ip
+    return ips
+
+
+def scrape_hami_monitor(pod_ip):
+    """Scrape HAMi vgpu-monitor `/metrics` -> per-pod VRAM map, or None on error."""
+    url = f"http://{pod_ip}:{HAMI_MONITOR_PORT}/metrics"
+    req = urllib.request.Request(url)
+    try:
+        with urllib.request.urlopen(req, timeout=KUBECTL_TIMEOUT) as resp:
+            return parse_hami_vgpu_memory(resp.read().decode())
+    except Exception as e:
+        print(f"  WARNING: failed to scrape HAMi monitor {pod_ip}: {e}",
+              file=sys.stderr)
+        return None
+
+
+def _anonymized_key(namespace, pod_name):
+    digest = hashlib.sha256(f"{namespace}/{pod_name}".encode("utf-8")).hexdigest()
+    return f"other:{digest[:12]}"
+
+
+def classify_pod_identity(pod, fallback_ns="", fallback_pod=""):
+    """Classify a GPU pod as an allowlisted public Buildkite job or 'other'.
+
+    Non-Buildkite pods and non-allowlisted pipelines are anonymized so internal
+    pod names, namespaces, and private URLs never leave the cluster.
+
+    Args:
+        pod: Kubernetes Pod dict (or None when only namespace/name are known).
+        fallback_ns: Namespace when `pod` is None.
+        fallback_pod: Pod name when `pod` is None.
+
+    Returns:
+        Dict with `allocation_key`, `kind`, and nullable Buildkite identity fields.
+    """
+    meta = (pod or {}).get("metadata") or {}
+    ns = (meta.get("namespace") or fallback_ns or "").strip()
+    pod_name = (meta.get("name") or fallback_pod or "").strip()
+    labels = meta.get("labels") or {}
+    annotations = meta.get("annotations") or {}
+
+    pipeline = (annotations.get("buildkite.com/pipeline-slug") or "").strip()
+    job_uuid = (labels.get("buildkite.com/job-uuid") or "").strip()
+    job_url = (annotations.get("buildkite.com/job-url") or "").strip()
+    build_url = (annotations.get("buildkite.com/build-url") or "").strip()
+    queue = (labels.get("tag.buildkite.com/queue") or "").strip() or None
+
+    url_match = BUILDKITE_URL_RE.match(job_url) if job_url else None
+    build_match = BUILDKITE_URL_RE.match(build_url) if build_url else None
+    build_number = None
+    if url_match and url_match.group(1) == pipeline:
+        build_number = int(url_match.group(2))
+    elif build_match and build_match.group(1) == pipeline:
+        build_number = int(build_match.group(2))
+
+    is_public = (
+        pipeline in PUBLIC_BUILDKITE_PIPELINES
+        and bool(job_uuid)
+        and bool(pod_name)
+        and url_match is not None
+        and url_match.group(1) == pipeline
+    )
+    if is_public:
+        return {
+            "allocation_key": job_uuid,
+            "kind": "public",
+            "pod_name": pod_name,
+            "pipeline": pipeline,
+            "build_number": build_number,
+            "job_uuid": job_uuid,
+            "job_url": job_url,
+            "queue": queue,
+        }
+    return {
+        "allocation_key": _anonymized_key(ns, pod_name),
+        "kind": "other",
+        "pod_name": None,
+        "pipeline": None,
+        "build_number": None,
+        "job_uuid": None,
+        "job_url": None,
+        "queue": None,
+    }
+
+
+def build_gpu_allocations(node_name, gpus, node_pods, dcgm_pod_mem,
+                          hami_pod_mem=None):
+    """Map running pods on `node_name` to per-GPU allocation lists.
+
+    Uses HAMi's `hami.io/vgpu-devices-allocated` annotation + vgpu-monitor live
+    VRAM for HAMi pods, and DCGM's `pod`/`namespace` labels for unshared GPU
+    pods.
+
+    Args:
+        node_name: Kubernetes node name.
+        gpus: List of GPU dicts (still carrying `uuid`, `index`, `mem_total_mb`).
+        node_pods: List of Running pod dicts scheduled onto `node_name`.
+        dcgm_pod_mem: Output of `parse_dcgm_pod_memory`.
+        hami_pod_mem: Output of `parse_hami_vgpu_memory`, or None if unread.
+
+    Returns:
+        Dict mapping each GPU `index` to a list of normalized allocation dicts.
+    """
+    allocs_by_gpu = {gpu["index"]: {} for gpu in gpus}
+    gpu_by_uuid = {
+        gpu["uuid"]: gpu for gpu in gpus if gpu.get("uuid")
+    }
+    gpu_by_index = {gpu["index"]: gpu for gpu in gpus}
+    pods_by_ns_name = {}
+    hami_covered_pods = set()
+
+    for pod in node_pods:
+        meta = pod.get("metadata") or {}
+        ns = (meta.get("namespace") or "").strip()
+        pod_name = (meta.get("name") or "").strip()
+        if ns and pod_name:
+            pods_by_ns_name[(ns, pod_name)] = pod
+        annotations = meta.get("annotations") or {}
+        hami_anno = annotations.get(HAMI_ALLOCATED_ANNOTATION)
+        if not hami_anno:
+            continue
+        devices = parse_hami_allocated_devices(hami_anno)
+        if not devices:
+            continue
+        identity = classify_pod_identity(pod)
+        for dev in devices:
+            gpu = gpu_by_uuid.get(dev["uuid"])
+            if gpu is None:
+                continue
+            gpu_idx = gpu["index"]
+            hami_covered_pods.add((gpu_idx, ns, pod_name))
+            # HAMi records memory and core reservations independently: only
+            # mem_mb == 0 means full-card memory; a positive mem_mb with
+            # cores == 100 still reserves only mem_mb MiB.
+            quota_mb = (
+                float(gpu["mem_total_mb"])
+                if dev["mem_mb"] <= 0
+                else float(dev["mem_mb"])
+            )
+            used_mb = (
+                None if hami_pod_mem is None
+                else float(hami_pod_mem.get((ns, pod_name, dev["uuid"]), 0.0))
+            )
+            key = identity["allocation_key"]
+            existing = allocs_by_gpu[gpu_idx].get(key)
+            if existing is None:
+                allocs_by_gpu[gpu_idx][key] = {
+                    **identity,
+                    "mem_quota_mb": quota_mb,
+                    "mem_used_mb": used_mb,
+                }
+            else:
+                existing["mem_quota_mb"] = min(
+                    float(gpu["mem_total_mb"]) or (existing["mem_quota_mb"] + quota_mb),
+                    existing["mem_quota_mb"] + quota_mb,
+                )
+                if existing["mem_used_mb"] is not None and used_mb is not None:
+                    existing["mem_used_mb"] = used_mb
+
+    for (host, gpu_idx), (ns, pod_name, used_mb) in dcgm_pod_mem.items():
+        if host != node_name or gpu_idx not in gpu_by_index:
+            continue
+        if (gpu_idx, ns, pod_name) in hami_covered_pods:
+            continue
+        gpu = gpu_by_index[gpu_idx]
+        pod = pods_by_ns_name.get((ns, pod_name))
+        identity = classify_pod_identity(pod, fallback_ns=ns, fallback_pod=pod_name)
+        key = identity["allocation_key"]
+        if key not in allocs_by_gpu[gpu_idx]:
+            allocs_by_gpu[gpu_idx][key] = {
+                **identity,
+                "mem_quota_mb": float(gpu["mem_total_mb"]),
+                "mem_used_mb": float(used_mb),
+            }
+
+    return {
+        gpu_idx: sorted(
+            entries.values(),
+            key=lambda a: (-a["mem_quota_mb"], a["allocation_key"]),
+        )
+        for gpu_idx, entries in allocs_by_gpu.items()
+    }
 
 
 def fetch_stats_summary(node_name):
@@ -845,7 +1319,8 @@ def driver_fields(node):
     }
 
 
-def process_node(node, pod_ip, disk_state, now, plugin_pod=None, reads=None):
+def process_node(node, pod_ip, disk_state, now, plugin_pod=None, reads=None,
+                 node_pods=None, hami_pod_mem=None):
     """Build the full report payload for one node. Never raises.
 
     reads are the node's execs from start_pod_reads, started early by main;
@@ -862,6 +1337,7 @@ def process_node(node, pod_ip, disk_state, now, plugin_pod=None, reads=None):
         **driver_fields(node),
     }
     errors = []
+    dcgm_pod_mem = {}
 
     if pod_ip is None:
         errors.append("no DCGM exporter pod on this node")
@@ -872,6 +1348,7 @@ def process_node(node, pod_ip, disk_state, now, plugin_pod=None, reads=None):
             errors.append(f"DCGM scrape of pod {pod_ip} failed")
         else:
             by_host = parse_metrics(text)
+            dcgm_pod_mem = parse_dcgm_pod_memory(text)
             gpus = by_host.get(name)
             if gpus is None:
                 errors.append(
@@ -918,11 +1395,18 @@ def process_node(node, pod_ip, disk_state, now, plugin_pod=None, reads=None):
         except Exception as e:
             print(f"  WARNING: kernel journal read on {name} failed: {e}",
                   file=sys.stderr)
+    allocs_by_gpu = None
+    if node_pods is not None and payload["gpus"]:
+        allocs_by_gpu = build_gpu_allocations(
+            name, payload["gpus"], node_pods, dcgm_pod_mem, hami_pod_mem
+        )
     for gpu in payload["gpus"]:
         reading = smi.get(gpu.pop("uuid"), {})
         gpu["recovery_action"] = reading.get("recovery_action")
         gpu["remapped_rows_failure"] = reading.get("remapped_rows_failure")
         gpu["ecc_uncorrected"] = reading.get("ecc_uncorrected")
+        if allocs_by_gpu is not None:
+            gpu["allocations"] = allocs_by_gpu.get(gpu["index"], [])
 
     try:
         capacity = node["status"].get("capacity", {})
@@ -1006,6 +1490,24 @@ def main():
               file=sys.stderr)
         plugin_pods = {}
 
+    running_pods_by_node = None
+    hami_monitor_futures = {}
+    try:
+        all_running_pods = list_running_pods()
+        running_pods_by_node = {}
+        for pod in all_running_pods:
+            node_name = (pod.get("spec") or {}).get("nodeName")
+            if node_name in gpu_node_names:
+                running_pods_by_node.setdefault(node_name, []).append(pod)
+        for node_name, monitor_ip in find_hami_monitor_ips(all_running_pods).items():
+            if node_name in gpu_node_names:
+                hami_monitor_futures[node_name] = POD_READS.submit(
+                    scrape_hami_monitor, monitor_ip
+                )
+    except Exception as e:
+        print(f"  WARNING: failed to list running pods for GPU allocations: {e}",
+              file=sys.stderr)
+
     state_path = resolve_state_path()
     disk_state = load_disk_state(state_path)
     now = time.time()
@@ -1021,10 +1523,28 @@ def main():
         name = node["metadata"]["name"]
         print(f"Processing {name}...")
         prev_cursor = disk_state.get(XID_STATE_KEY, {}).get(name)
+        node_pods = (
+            None if running_pods_by_node is None
+            else running_pods_by_node.get(name, [])
+        )
+        hami_pod_mem = None
+        if name in hami_monitor_futures:
+            try:
+                hami_pod_mem = hami_monitor_futures[name].result()
+            except Exception as e:
+                print(f"  WARNING: HAMi monitor read on {name} failed: {e}",
+                      file=sys.stderr)
         try:
-            payload = process_node(node, pods_by_node.get(name),
-                                   disk_state, now, plugin_pods.get(name),
-                                   reads.get(name))
+            if node_pods is not None:
+                payload = process_node(node, pods_by_node.get(name),
+                                       disk_state, now, plugin_pods.get(name),
+                                       reads.get(name),
+                                       node_pods=node_pods,
+                                       hami_pod_mem=hami_pod_mem)
+            else:
+                payload = process_node(node, pods_by_node.get(name),
+                                       disk_state, now, plugin_pods.get(name),
+                                       reads.get(name))
         except Exception as e:
             print(f"ERROR: node {name}: unhandled failure: {e}",
                   file=sys.stderr)

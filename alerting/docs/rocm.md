@@ -143,7 +143,7 @@ in the new channel before going live.
 - ClickHouse: three queries per evaluation at most (spans, Fivetran, and
   the hourly statistics).
 
-## Tables (migration 0053)
+## Tables (migration 0054)
 
 | Table | Holds | Retention |
 |---|---|---|
@@ -154,14 +154,14 @@ in the new channel before going live.
 | `alerting_rocm_day_messages` | one daily message per UTC day | 180 days |
 | `alerting_rocm_state` | cursors, waiting set, budget, the monitor's health | one row |
 
-The outbox gains `thread_parent` and `edit_of`. Apply migration 0053
+The outbox gains `thread_parent` and `edit_of`. Apply migration 0054
 before deploying this code: the outbox lease of every path reads the new
 columns.
 
 ## Shadow and live
 
 A Slack post needs both: `control/rocm.mode` set to `live` (a missing
-object is written as `shadow`) and migration 0053 applied. In shadow the timer still runs and makes its reads.
+object is written as `shadow`) and migration 0054 applied. In shadow the timer still runs and makes its reads.
 `disabled` stops the timer. Export shadow payloads for review with
 `vllm-alerting-cutover export-shadow --path rocm`.
 

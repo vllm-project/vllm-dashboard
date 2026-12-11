@@ -374,3 +374,188 @@ test("accepts the fabric health fields, and leaves them null when absent", () =>
     /fabric_error/,
   );
 });
+
+test("accepts valid public and anonymized per-GPU allocations, and defaults to null when omitted", () => {
+  const legacy = parseGpuReportPayload(legacyPayload);
+  assert.equal(legacy.gpus[0].allocations, null);
+
+  const report = parseGpuReportPayload({
+    ...legacyPayload,
+    gpus: [
+      {
+        ...legacyPayload.gpus[0],
+        allocations: [
+          {
+            allocation_key: "01a26301-1111-2222-3333-444455556666",
+            kind: "public",
+            pod_name: "buildkite-01a26301-1111-2222-3333-444455556666-abcde",
+            pipeline: "ci",
+            build_number: 109990,
+            job_uuid: "01a26301-1111-2222-3333-444455556666",
+            job_url:
+              "https://buildkite.com/vllm/ci/builds/109990#01a26301-1111-2222-3333-444455556666",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40000,
+            mem_used_mb: 28400,
+          },
+          {
+            allocation_key: "other:deadbeef1234",
+            kind: "other",
+            pod_name: null,
+            pipeline: null,
+            build_number: null,
+            job_uuid: null,
+            job_url: null,
+            queue: null,
+            mem_quota_mb: 90000,
+            mem_used_mb: null,
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(report.gpus[0].allocations?.length, 2);
+  assert.equal(report.gpus[0].allocations?.[0].pipeline, "ci");
+  assert.equal(report.gpus[0].allocations?.[0].mem_quota_mb, 40000);
+  assert.equal(report.gpus[0].allocations?.[1].kind, "other");
+  assert.equal(report.gpus[0].allocations?.[1].mem_used_mb, null);
+});
+
+test("rejects private pipelines, mismatched URLs, leaked fields on 'other', and duplicate allocation keys", () => {
+  const withAllocs = (allocations: unknown) =>
+    parseGpuReportPayload({
+      ...legacyPayload,
+      gpus: [{ ...legacyPayload.gpus[0], allocations }],
+    });
+
+  // Non-allowlisted pipeline rejected
+  assert.throws(
+    () =>
+      withAllocs([
+        {
+          allocation_key: "k1",
+          kind: "public",
+          pod_name: "pod-1",
+          pipeline: "private-pipeline",
+          build_number: 12,
+          job_uuid: "u1",
+          job_url: "https://buildkite.com/vllm/private-pipeline/builds/12#u1",
+          queue: "b200-k8s",
+          mem_quota_mb: 1000,
+          mem_used_mb: 500,
+        },
+      ]),
+    /allowlisted public pipeline/,
+  );
+
+  // URL pointing to another org or pipeline rejected
+  assert.throws(
+    () =>
+      withAllocs([
+        {
+          allocation_key: "k1",
+          kind: "public",
+          pod_name: "pod-1",
+          pipeline: "ci",
+          build_number: 12,
+          job_uuid: "u1",
+          job_url: "https://evil.example/vllm/ci/builds/12#u1",
+          queue: "b200-k8s",
+          mem_quota_mb: 1000,
+          mem_used_mb: 500,
+        },
+      ]),
+    /job_url/,
+  );
+
+  // Kind 'other' carrying pod_name or URL rejected
+  assert.throws(
+    () =>
+      withAllocs([
+        {
+          allocation_key: "other:abc",
+          kind: "other",
+          pod_name: "secret-pod",
+          pipeline: null,
+          build_number: null,
+          job_uuid: null,
+          job_url: null,
+          queue: null,
+          mem_quota_mb: 1000,
+          mem_used_mb: 500,
+        },
+      ]),
+    /must not include job identity fields/,
+  );
+
+  // Duplicate allocation_key on the same GPU rejected
+  assert.throws(
+    () =>
+      withAllocs([
+        {
+          allocation_key: "other:dup",
+          kind: "other",
+          pod_name: null,
+          pipeline: null,
+          build_number: null,
+          job_uuid: null,
+          job_url: null,
+          queue: null,
+          mem_quota_mb: 1000,
+          mem_used_mb: 0,
+        },
+        {
+          allocation_key: "other:dup",
+          kind: "other",
+          pod_name: null,
+          pipeline: null,
+          build_number: null,
+          job_uuid: null,
+          job_url: null,
+          queue: null,
+          mem_quota_mb: 2000,
+          mem_used_mb: 0,
+        },
+      ]),
+    /duplicate allocation_key/,
+  );
+
+  // Invalid kind and negative quota rejected
+  assert.throws(
+    () =>
+      withAllocs([
+        {
+          allocation_key: "k1",
+          kind: "private",
+          pod_name: null,
+          pipeline: null,
+          build_number: null,
+          job_uuid: null,
+          job_url: null,
+          queue: null,
+          mem_quota_mb: 1000,
+          mem_used_mb: null,
+        },
+      ]),
+    /kind/,
+  );
+  assert.throws(
+    () =>
+      withAllocs([
+        {
+          allocation_key: "other:neg",
+          kind: "other",
+          pod_name: null,
+          pipeline: null,
+          build_number: null,
+          job_uuid: null,
+          job_url: null,
+          queue: null,
+          mem_quota_mb: -1,
+          mem_used_mb: null,
+        },
+      ]),
+    /mem_quota_mb/,
+  );
+});

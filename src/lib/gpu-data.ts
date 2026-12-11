@@ -1,6 +1,10 @@
 import { unstable_cache } from "next/cache";
 import { getDb } from "@/lib/db";
 import { joinGpuHostsToAgents } from "@/lib/buildkite-agent-query";
+import {
+  attachAllocationsToLatest,
+  queryLatestEnrichedGpuAllocations,
+} from "@/lib/gpu-allocations";
 import { queryHostLatest, queryRetiredHosts } from "@/lib/gpu-host-data";
 import { withoutRetiredHosts } from "@/lib/gpu-host-view";
 import type {
@@ -243,12 +247,39 @@ export async function queryGpuLatest(): Promise<GpuLatest[]> {
 // fields so the mismatch is visible instead of silently dropped.
 export async function queryGpuHostAgents(): Promise<GpuHostAgent[]> {
   const db = getDb();
+  // Pure skip-scan over distinct hostnames in idx_gpu_snapshots_host avoids
+  // scanning 16M+ rows for DISTINCT hostname (~1 ms vs ~20.6 s), while keeping
+  // the exact org-wide latest agent snapshot query (~63 ms) in parallel so
+  // normalizeHostname matching semantics stay identical.
   const [hostRows, agentRows] = await Promise.all([
     db`
-      SELECT DISTINCT hostname
-      FROM gpu_snapshots
-      WHERE reported_at > NOW() - INTERVAL '1 hour' * ${LATEST_LOOKBACK_HOURS}
-      ORDER BY hostname
+      WITH RECURSIVE all_hosts(hostname) AS (
+        (
+          SELECT hostname
+          FROM gpu_snapshots
+          ORDER BY hostname
+          LIMIT 1
+        )
+        UNION ALL
+        SELECT next_key.hostname
+        FROM all_hosts current_key
+        CROSS JOIN LATERAL (
+          SELECT hostname
+          FROM gpu_snapshots
+          WHERE hostname > current_key.hostname
+          ORDER BY hostname
+          LIMIT 1
+        ) next_key
+      )
+      SELECT h.hostname
+      FROM all_hosts h
+      WHERE EXISTS (
+        SELECT 1
+        FROM gpu_snapshots g
+        WHERE g.hostname = h.hostname
+          AND g.reported_at > NOW() - INTERVAL '1 hour' * ${LATEST_LOOKBACK_HOURS}
+      )
+      ORDER BY h.hostname
     `,
     db`
       SELECT DISTINCT ON (agent_name)
@@ -306,20 +337,26 @@ const getCachedInitialHistory = unstable_cache(
 
 /** Current GPU and host rows, without hosts the alert worker retired. */
 export async function queryLatestGpuResponse(): Promise<GpuLatestResponse> {
-  const [latest, hosts, retiredAt] = await Promise.all([
+  const [latest, hosts, retiredAt, allocationData] = await Promise.all([
     queryGpuLatest(),
     queryHostLatest(),
     queryRetiredHosts(),
+    queryLatestEnrichedGpuAllocations(),
   ]);
+  const withAllocations = attachAllocationsToLatest(
+    latest,
+    allocationData.rows,
+    allocationData.labelsByPod,
+  );
   return {
-    ...withoutRetiredHosts(latest, hosts, retiredAt),
+    ...withoutRetiredHosts(withAllocations, hosts, retiredAt),
     checked_at: new Date().toISOString(),
   };
 }
 
 const getCachedInitialLatest = unstable_cache(
   queryLatestGpuResponse,
-  ["gpu-initial-latest-v5"],
+  ["gpu-initial-latest-v6"],
   { revalidate: 30, tags: ["gpu-latest"] },
 );
 

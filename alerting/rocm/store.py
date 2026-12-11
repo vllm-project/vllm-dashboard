@@ -1,4 +1,4 @@
-"""Postgres state of the ROCm alert path (migration 0053) and its wiring.
+"""Postgres state of the ROCm alert path (migration 0054) and its wiring.
 
 `load` reads what one evaluation needs; `commit` writes the evaluation's
 delta, its outbox intents and the execution's completion in one

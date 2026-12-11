@@ -264,7 +264,7 @@ class PostgresAlertStore:
                 ),
             )
             return
-        # Thread replies and edits (migration 0053). A new edit supersedes
+        # Thread replies and edits (migration 0054). A new edit supersedes
         # the target's still-pending edits, so only the latest one posts.
         inserted = connection.execute(
             """

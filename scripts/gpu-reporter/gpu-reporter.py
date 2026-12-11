@@ -55,6 +55,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPORT_URL = os.environ.get("GPU_REPORT_URL", "")
 REPORT_SECRET = os.environ.get("GPU_REPORT_SECRET", "")
@@ -85,10 +86,27 @@ FABRIC_FULL_FIELDS = (
     "fabric.health.route_unhealthy,fabric.health.access_timeout_recovery"
 )
 FABRIC_BASIC_FIELDS = "index,fabric.state,fabric.status"
-# Refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside
-# FABRIC_ERROR_WINDOW to confirm Fabric Manager lost multicast grants.
+# Unrecovered refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside
+# FABRIC_ERROR_WINDOW to confirm Fabric Manager lost multicast grants. Any
+# refusal strictly before FM's newest successful multicast allocation in
+# FM_LOG_PATH is a transient in-band NACK while FM kept serving multicast.
 FABRIC_ERROR_WINDOW = 3600
 FABRIC_ERROR_MIN_SPAN = 60
+FM_LOG_PATH = "/var/log/fabricmanager.log"
+FM_LOG_TAIL_BYTES = 4 * 1024 * 1024
+FM_FUTURE_SLACK_SECONDS = 5
+FM_OK_RE = re.compile(
+    r"allocated MLID .* successfully"
+    r"|successfully setup multicast team"
+    r"|multicast group [0-9]+ is allocated"
+)
+FM_LOG_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+FM_LOG_TS_RE = re.compile(
+    r"^\[([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\]"
+)
 
 # The main nvidia-smi query erroring or running past this is a GPU hang
 # (reported as gpu_query_hung=true). The unit's TimeoutSec leaves room for it.
@@ -951,8 +969,126 @@ def collect_host_metrics():
     }
 
 
-def parse_fabric_output(uptime_s, dmesg_out, nvlink_out, smi_out):
-    """Parse uptime, dmesg, nvlink -s and nvidia-smi fabric fields -> (ok, error).
+def _read_host_tz_name(localtime_path="/etc/localtime", timezone_path="/etc/timezone"):
+    """Return the host's IANA timezone name (e.g. 'America/Los_Angeles'), or None."""
+    resolved = os.path.realpath(localtime_path)
+    marker = "/zoneinfo/"
+    if marker in resolved:
+        return resolved.split(marker, 1)[1]
+    try:
+        with open(timezone_path, encoding="utf-8") as f:
+            name = f.read().strip()
+        return name or None
+    except OSError:
+        # Hosts without /etc/timezone fall back to UTC-only numeric offset handling.
+        return None
+
+
+def _parse_fm_log_time(line, tz_offset, tz_name=None):
+    """Parse '[Dec 10 2026 14:34:06] ...' in host timezone -> UTC epoch s.
+
+    Uses the host's IANA timezone rules (`tz_name`) so historical timestamps use
+    their own UTC offset across DST transitions and ambiguous fall-back repeated
+    hours or nonexistent spring-forward gaps fail safe (return None). Without an
+    IANA name, only UTC offsets ('+0000'/'-0000') are accepted.
+
+    Args:
+        line: One line from /var/log/fabricmanager.log.
+        tz_offset: Host numeric UTC offset from `date +%z` (e.g. '-0800', '+0000').
+        tz_name: Host IANA timezone name (e.g. 'America/Los_Angeles'), or None.
+
+    Returns:
+        UTC epoch seconds as int, or None if invalid or DST-ambiguous.
+    """
+    ts_match = FM_LOG_TS_RE.match(line.strip())
+    if not ts_match:
+        return None
+    month = FM_LOG_MONTHS.get(ts_match.group(1))
+    if month is None:
+        return None
+    try:
+        naive = datetime.datetime(
+            int(ts_match.group(3)),
+            month,
+            int(ts_match.group(2)),
+            int(ts_match.group(4)),
+            int(ts_match.group(5)),
+            int(ts_match.group(6)),
+        )
+    except ValueError:
+        return None
+    if tz_name:
+        try:
+            zi = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+        dt0 = naive.replace(tzinfo=zi, fold=0)
+        dt1 = naive.replace(tzinfo=zi, fold=1)
+        if dt0.utcoffset() != dt1.utcoffset():
+            return None
+        if dt0.astimezone(datetime.timezone.utc).astimezone(zi).replace(tzinfo=None) != naive:
+            return None
+        return int(dt0.timestamp())
+    if (tz_offset or "").strip() in ("+0000", "-0000"):
+        return int(naive.replace(tzinfo=datetime.timezone.utc).timestamp())
+    return None
+
+
+def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
+    """Return the newest confirmed refusal timestamp (UTC epoch s), or None.
+
+    Args:
+        refusals: Kernel NV_ERR_FABRIC_MANAGER_NOT_PRESENT timestamps (UTC epoch s).
+        now_s: Current host wall-clock time (UTC epoch s).
+        fm_last_ok_s: Newest FM multicast allocation timestamp (UTC epoch s), or None.
+
+    Returns:
+        Newest confirmed refusal timestamp (float) inside FABRIC_ERROR_WINDOW, or None.
+    """
+    if fm_last_ok_s is not None and fm_last_ok_s <= now_s + FM_FUTURE_SLACK_SECONDS:
+        active = [ts for ts in refusals if ts >= fm_last_ok_s]
+    else:
+        active = list(refusals)
+    if not active:
+        return None
+    active.sort()
+    confirmed_at = None
+    lo = 0
+    for later in active:
+        while active[lo] < later - FABRIC_ERROR_WINDOW:
+            lo += 1
+        if later - active[lo] >= FABRIC_ERROR_MIN_SPAN:
+            confirmed_at = later
+    if confirmed_at is not None and now_s - confirmed_at <= FABRIC_ERROR_WINDOW:
+        return confirmed_at
+    return None
+
+
+def _read_fm_last_ok_line(log_path=None):
+    """Read the newest successful multicast allocation line from FM's log tail.
+
+    Returns None when the log is absent, unreadable, or has no allocation line.
+    """
+    path = log_path or FM_LOG_PATH
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - FM_LOG_TAIL_BYTES))
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        # Hosts without Fabric Manager (or with no log yet) fail safe: no
+        # refusals are suppressed.
+        return None
+    for line in reversed(chunk.splitlines()):
+        if FM_OK_RE.search(line):
+            return line
+    return None
+
+
+def parse_fabric_output(now_s, journal_out, nvlink_out, smi_out,
+                        fm_ok_line=None, tz_offset="+0000", tz_name=None):
+    """Parse wall-clock time, kernel journal, nvlink -s and nvidia-smi fabric fields -> (ok, error).
 
     Accepts both 8-column (driver 580+/595+) and 3-column (driver 570, where
     fabric.health.* fields are unsupported and values carry 'state '/'status '
@@ -960,16 +1096,14 @@ def parse_fabric_output(uptime_s, dmesg_out, nvlink_out, smi_out):
     healthy. Raises RuntimeError when no GPU fabric row was parsed.
     """
     refusals = []
-    for line in dmesg_out.splitlines():
+    for line in journal_out.splitlines():
         if "NV_ERR_FABRIC_MANAGER_NOT_PRESENT" not in line:
             continue
-        start = line.find("[")
-        end = line.find("]", start + 1)
-        if start != -1 and end != -1:
-            try:
-                refusals.append(float(line[start + 1:end]))
-            except ValueError:
-                pass
+        # journalctl -o short-unix: "1796940775.672054 host kernel: NVRM: ..."
+        try:
+            refusals.append(float(line.split()[0]))
+        except (IndexError, ValueError):
+            pass
 
     links = {}  # GPU index -> [total, inactive]
     gpu = None
@@ -1022,17 +1156,13 @@ def parse_fabric_output(uptime_s, dmesg_out, nvlink_out, smi_out):
         raise RuntimeError("no fabric reading")
 
     errors = []
-    confirmed_at = None
-    if refusals:
-        refusals.sort()
-        lo = 0
-        for later in refusals:
-            while refusals[lo] < later - FABRIC_ERROR_WINDOW:
-                lo += 1
-            if later - refusals[lo] >= FABRIC_ERROR_MIN_SPAN:
-                confirmed_at = later
-    if confirmed_at is not None and uptime_s - confirmed_at <= FABRIC_ERROR_WINDOW:
-        minutes = round((uptime_s - confirmed_at) / 60)
+    fm_last_ok_s = (
+        _parse_fm_log_time(fm_ok_line, tz_offset, tz_name=tz_name)
+        if fm_ok_line else None
+    )
+    confirmed_at = _confirmed_refusal_time(refusals, now_s, fm_last_ok_s)
+    if confirmed_at is not None:
+        minutes = max(0, round((now_s - confirmed_at) / 60))
         errors.append(
             f"the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT {minutes} min ago"
         )
@@ -1052,14 +1182,22 @@ def parse_fabric_output(uptime_s, dmesg_out, nvlink_out, smi_out):
 
 
 def query_fabric():
-    """Read host uptime, dmesg, nvlink status and GPU fabric fields."""
-    with open(PROC_UPTIME) as f:
-        uptime_s = int(float(f.read().split()[0]))
-    dmesg_res = subprocess.run(
-        ["dmesg"], capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+    """Read wall clock, recent kernel journal, FM log tail, nvlink and GPU fabric fields."""
+    local_now = datetime.datetime.now().astimezone()
+    now_s = int(local_now.timestamp())
+    tz_offset = local_now.strftime("%z")
+    tz_name = _read_host_tz_name()
+    journal_res = subprocess.run(
+        [
+            "journalctl", "-k", "-b", "0",
+            "--since", "2 hours ago",
+            "-o", "short-unix", "--no-pager",
+        ],
+        capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
     )
-    if dmesg_res.returncode != 0:
-        raise RuntimeError(f"dmesg failed: {dmesg_res.stderr.strip()}")
+    if journal_res.returncode != 0:
+        raise RuntimeError(f"journalctl failed: {journal_res.stderr.strip()}")
+    fm_ok_line = _read_fm_last_ok_line()
     nvlink_res = subprocess.run(
         ["nvidia-smi", "nvlink", "-s"],
         capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
@@ -1081,7 +1219,10 @@ def query_fabric():
             raise RuntimeError(
                 f"nvidia-smi fabric query failed: {(smi_res.stderr or smi_res.stdout).strip()}"
             )
-    return parse_fabric_output(uptime_s, dmesg_res.stdout, nvlink_res.stdout, smi_res.stdout)
+    return parse_fabric_output(
+        now_s, journal_res.stdout, nvlink_res.stdout, smi_res.stdout,
+        fm_ok_line=fm_ok_line, tz_offset=tz_offset, tz_name=tz_name,
+    )
 
 
 def report(gpus, host, status, last_error, faults=None):

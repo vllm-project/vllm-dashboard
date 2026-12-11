@@ -78,6 +78,7 @@ def test_expected_tables_are_created() -> None:
         "alerting_rocm_day_messages",
         "alerting_rocm_state",
         "force_merge_records",
+        "gpu_allocations",
     }
 
     for table in expected_tables:
@@ -570,7 +571,7 @@ def test_cli_reports_apply_lock_failure_without_traceback(
 
 
 def test_rocm_schema_threads_the_outbox_and_locks_down_its_tables() -> None:
-    sql = (MIGRATIONS_DIR / "0053_rocm_alerts.sql").read_text()
+    sql = (MIGRATIONS_DIR / "0054_rocm_alerts.sql").read_text()
 
     assert "'fast_ci', 'full_ci', 'main_ci', 'infra', 'selector', 'triage', 'rocm'" in sql
     assert "ADD COLUMN IF NOT EXISTS thread_parent text" in sql
@@ -589,3 +590,14 @@ def test_rocm_schema_threads_the_outbox_and_locks_down_its_tables() -> None:
     ):
         assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY" in sql
         assert f"public.{table}" in sql.split("protected_tables constant text :=")[1]
+
+
+def test_gpu_allocations_schema_keys_by_host_gpu_and_locks_down_api_roles() -> None:
+    sql = (MIGRATIONS_DIR / "0053_gpu_allocations.sql").read_text()
+
+    assert "CREATE TABLE IF NOT EXISTS gpu_allocations" in sql
+    assert "PRIMARY KEY (hostname, gpu_index, allocation_key)" in sql
+    assert "CHECK (kind IN ('public', 'other'))" in sql
+    assert "idx_gpu_allocations_reported" in sql
+    assert "ALTER TABLE gpu_allocations ENABLE ROW LEVEL SECURITY;" in sql
+    assert "REVOKE ALL ON TABLE gpu_allocations FROM %I" in sql
