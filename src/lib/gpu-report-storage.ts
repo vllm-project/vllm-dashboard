@@ -99,8 +99,8 @@ export function buildGpuAllocationRows(
 export async function storeGpuReport(
   report: NormalizedGpuReport,
   reportedAt = new Date(),
+  db = getDb(),
 ) {
-  const db = getDb();
   const bucket = new Date(
     Math.floor(reportedAt.getTime() / 300_000) * 300_000,
   );

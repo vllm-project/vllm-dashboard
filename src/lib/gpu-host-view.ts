@@ -328,13 +328,17 @@ export function isHamiSharedHost(
 
 /**
  * Live card VRAM (MiB) not accounted for by active pod allocations on this GPU.
- * Returns 0 when allocations are absent, any allocation's live memory is unread
- * (null), or the difference is below UNATTRIBUTED_VRAM_THRESHOLD_MB.
+ * Returns 0 when allocation telemetry is absent for the host, any allocation's
+ * live memory is unread (null), or the difference is below
+ * UNATTRIBUTED_VRAM_THRESHOLD_MB. When `hostReportsAllocations` is true, a GPU
+ * with no allocation rows still surfaces >= 512 MiB live VRAM as unattributed
+ * rather than letting the UI label a busy card as idle.
  */
 export function unattributedGpuMemoryMb(
   gpu: Pick<HostGpuRow, "memUsedMb" | "allocations">,
+  hostReportsAllocations = false,
 ): number {
-  const allocs = gpu.allocations;
+  const allocs = gpu.allocations ?? (hostReportsAllocations ? [] : undefined);
   if (!allocs) return 0;
   let attributed = 0;
   for (const alloc of allocs) {
@@ -431,4 +435,66 @@ export function analyzeHostAllocations(row: Pick<HostRow, "gpus">): HostAllocati
     colorIndexByKey,
     gpuCountByKey,
   };
+}
+
+export interface PopoverAnchorRect {
+  left: number;
+  top: number;
+  bottom: number;
+  width: number;
+}
+
+export interface PopoverPosition {
+  placement: "above" | "below";
+  left: number;
+  top: number | null;
+  bottom: number | null;
+}
+
+/**
+ * Viewport-aware fixed position for a portal-rendered GPU allocation popover.
+ * Opens above the bar when space permits; flips below near the top of the
+ * viewport (e.g. first table rows) and clamps horizontally within viewport bounds.
+ */
+export function computePopoverPosition(
+  anchor: PopoverAnchorRect,
+  viewport: { width: number; height: number },
+  popoverSize: { width: number; height: number } = { width: 320, height: 260 },
+): PopoverPosition {
+  const gap = 8;
+  const margin = 12;
+  const maxLeft = Math.max(margin, viewport.width - popoverSize.width - margin);
+  const centeredLeft = anchor.left + anchor.width / 2 - popoverSize.width / 2;
+  const left = Math.min(Math.max(centeredLeft, margin), maxLeft);
+
+  if (anchor.top >= popoverSize.height + gap + margin) {
+    return {
+      placement: "above",
+      left,
+      top: null,
+      bottom: Math.max(margin, viewport.height - anchor.top + gap),
+    };
+  }
+  return {
+    placement: "below",
+    left,
+    top: Math.min(
+      anchor.bottom + gap,
+      Math.max(margin, viewport.height - popoverSize.height - margin),
+    ),
+    bottom: null,
+  };
+}
+
+/**
+ * Keyboard row-toggle guard: only toggle expansion when Enter/Space originates
+ * on the row element itself, never when activating a nested link or button.
+ */
+export function shouldToggleRowOnKeyDown(event: {
+  key: string;
+  target: unknown;
+  currentTarget: unknown;
+}): boolean {
+  if (event.target !== event.currentTarget) return false;
+  return event.key === "Enter" || event.key === " ";
 }

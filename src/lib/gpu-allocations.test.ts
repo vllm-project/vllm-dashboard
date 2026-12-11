@@ -12,6 +12,7 @@ import {
   type StoredGpuAllocationRow,
 } from "./gpu-allocations";
 import type { GpuLatest } from "./gpu-types";
+import { selectLatestAgentSnapshots } from "./gpu-data";
 
 function storedRow(
   overrides: Partial<StoredGpuAllocationRow> = {},
@@ -291,4 +292,36 @@ test("queryAgentLabelsByPodNames filters empty strings before querying Postgres"
   }) as unknown as AllocDb;
   await queryAgentLabelsByPodNames(["", "pod-x", "pod-x"], db);
   assert.deepEqual(captured, [["pod-x"]]);
+});
+
+test("selectLatestAgentSnapshots keeps the newest host when an agent moves between hosts", () => {
+  const { hostnames, agents } = selectLatestAgentSnapshots([
+    {
+      gpu_hostname: "host-a",
+      agent_name: "agent-1",
+      hostname: "host-a",
+      queues: ["h200"],
+      job_id: "old-job",
+      job_label: "Old job",
+      build_number: 1,
+      job_url: "https://buildkite.com/vllm/ci/builds/1#old-job",
+      polled_at: "2026-12-10T10:00:00Z",
+    },
+    {
+      gpu_hostname: "host-b",
+      agent_name: "agent-1",
+      hostname: "host-b",
+      queues: ["h200"],
+      job_id: "new-job",
+      job_label: "New job",
+      build_number: 2,
+      job_url: "https://buildkite.com/vllm/ci/builds/2#new-job",
+      polled_at: "2026-12-10T10:30:00Z",
+    },
+  ]);
+
+  assert.deepEqual(hostnames, ["host-a", "host-b"]);
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].hostname, "host-b");
+  assert.equal(agents[0].job?.id, "new-job");
 });

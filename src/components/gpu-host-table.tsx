@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { GpuAllocation, GpuHostAgent, HostLatest } from "@/lib/gpu-types";
 import type {
   NormalizedDiskMetric,
@@ -10,6 +11,7 @@ import {
   DESCENDING_FIRST_SORT_KEYS,
   allocationDisplayName,
   analyzeHostAllocations,
+  computePopoverPosition,
   hostHealthDotStatus,
   hostReportStatus,
   indexHostsByName,
@@ -17,6 +19,7 @@ import {
   isContainerPlumbingMount,
   isHamiSharedHost,
   isRamBackedMount,
+  shouldToggleRowOnKeyDown,
   sortHostRows,
   unattributedGpuMemoryMb,
   worstAlertableDisk,
@@ -25,6 +28,7 @@ import {
   type HostHealthDotStatus,
   type HostRow,
   type HostSortKey,
+  type PopoverAnchorRect,
   type SortDirection,
 } from "@/lib/gpu-host-view";
 
@@ -71,6 +75,7 @@ interface PopoverState {
   hostname: string;
   gpuIndex: number;
   activeKey: string | null;
+  anchorRect: PopoverAnchorRect;
 }
 
 function allocationColors(
@@ -322,6 +327,7 @@ function AllocationPopover({
   gpu,
   meta,
   activeKey,
+  anchorRect,
   onEnter,
   onLeave,
   onHoverJob,
@@ -330,24 +336,38 @@ function AllocationPopover({
   gpu: HostGpuRow;
   meta: HostAllocationSummary;
   activeKey: string | null;
+  anchorRect: PopoverAnchorRect;
   onEnter: () => void;
   onLeave: () => void;
   onHoverJob: (job: HoveredJob | null) => void;
 }) {
+  if (typeof document === "undefined") return null;
+
   const allocs = gpu.allocations ?? [];
   const totalQuotaMb = allocs.reduce((sum, a) => sum + a.mem_quota_mb, 0);
   const livePct =
     gpu.memTotalMb > 0 ? Math.round((gpu.memUsedMb / gpu.memTotalMb) * 100) : 0;
-  const unattributedMb = unattributedGpuMemoryMb(gpu);
+  const unattributedMb = unattributedGpuMemoryMb(gpu, meta.hasAllocations);
+  const pos = computePopoverPosition(anchorRect, {
+    width: window.innerWidth,
+    height: window.innerHeight,
+  });
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-label={`GPU ${gpu.index} allocations on ${hostname}`}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       onClick={(event) => event.stopPropagation()}
-      className="absolute bottom-full left-1/2 z-50 mb-2 w-80 -translate-x-1/2 rounded-lg border border-zinc-200 bg-white p-3 text-left text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+      style={{
+        position: "fixed",
+        left: pos.left,
+        ...(pos.top != null ? { top: pos.top } : {}),
+        ...(pos.bottom != null ? { bottom: pos.bottom } : {}),
+        zIndex: 50,
+      }}
+      className="w-80 rounded-lg border border-zinc-200 bg-white p-3 text-left text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
     >
       <div className="flex items-baseline justify-between gap-2 border-b border-zinc-100 pb-1.5 dark:border-zinc-800">
         <span className="font-semibold text-zinc-900 dark:text-zinc-100">
@@ -488,7 +508,8 @@ function AllocationPopover({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -505,7 +526,7 @@ function HostDrillDown({
   hoveredJob: HoveredJob | null;
   onHoverJob: (job: HoveredJob | null) => void;
 }) {
-  const showAllocationView = meta.hasAllocations || isHamiSharedHost(row, host);
+  const showAllocationView = meta.hasAllocations;
   const hostHoverActive = hoveredJob?.hostname === row.hostname;
 
   return (
@@ -548,6 +569,11 @@ function HostDrillDown({
                   HAMi{meta.primaryQueue ? ` · ${meta.primaryQueue}` : ""}
                 </span>
               )}
+              {isHamiSharedHost(row, host) && !meta.hasAllocations && (
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  Allocation breakdown unavailable or no active jobs
+                </span>
+              )}
             </>
           ) : (
             <span className="text-zinc-500 dark:text-zinc-400">
@@ -584,7 +610,10 @@ function HostDrillDown({
                       (sum, a) => sum + a.mem_quota_mb,
                       0,
                     );
-                    const unattributedMb = unattributedGpuMemoryMb(gpu);
+                    const unattributedMb = unattributedGpuMemoryMb(
+                      gpu,
+                      meta.hasAllocations,
+                    );
                     return (
                       <tr
                         key={gpu.index}
@@ -970,13 +999,46 @@ export function GpuHostTable({
     }
   }
 
+  useEffect(() => {
+    if (!popover) return;
+    const dismiss = () => {
+      cancelPopoverClose();
+      setPopover(null);
+      setHoveredJob(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") dismiss();
+    };
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [popover]);
+
   function openPopover(
     hostname: string,
     gpuIndex: number,
     activeKey: string | null,
+    anchorElement: Element | null,
   ) {
+    if (!anchorElement) return;
     cancelPopoverClose();
-    setPopover({ hostname, gpuIndex, activeKey });
+    const rect = anchorElement.getBoundingClientRect();
+    setPopover({
+      hostname,
+      gpuIndex,
+      activeKey,
+      anchorRect: {
+        left: rect.left,
+        top: rect.top,
+        bottom: rect.bottom,
+        width: rect.width,
+      },
+    });
     if (activeKey) setHoveredJob({ hostname, key: activeKey });
   }
 
@@ -1048,7 +1110,7 @@ export function GpuHostTable({
               const agent = agents?.get(h.hostname);
               const meta = allocationMetaByHost.get(h.hostname)!;
               const isHami = isHamiSharedHost(h, host);
-              const useSegmentedBars = meta.hasAllocations || isHami;
+              const useSegmentedBars = meta.hasAllocations;
               const hostHoverActive = hoveredJob?.hostname === h.hostname;
               const ago =
                 now > 0
@@ -1073,7 +1135,7 @@ export function GpuHostTable({
                   <tr
                     onClick={() => setExpanded(isOpen ? null : h.hostname)}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
+                      if (shouldToggleRowOnKeyDown(event)) {
                         event.preventDefault();
                         setExpanded(isOpen ? null : h.hostname);
                       }
@@ -1203,17 +1265,23 @@ export function GpuHostTable({
                           }
 
                           const allocs = gpu.allocations ?? [];
-                          const unattributedMb = unattributedGpuMemoryMb(gpu);
-                          const isPopoverOpen =
-                            popover?.hostname === h.hostname &&
-                            popover.gpuIndex === gpu.index;
+                          const unattributedMb = unattributedGpuMemoryMb(
+                            gpu,
+                            meta.hasAllocations,
+                          );
 
                           return (
                             <div
                               key={gpu.index}
+                              data-gpu-bar
                               className="relative flex flex-col items-center"
-                              onMouseEnter={() =>
-                                openPopover(h.hostname, gpu.index, null)
+                              onMouseEnter={(event) =>
+                                openPopover(
+                                  h.hostname,
+                                  gpu.index,
+                                  null,
+                                  event.currentTarget,
+                                )
                               }
                               onMouseLeave={schedulePopoverClose}
                             >
@@ -1264,11 +1332,12 @@ export function GpuHostTable({
                                         aria-label={`${label} on GPU ${gpu.index}`}
                                         className={segClass}
                                         style={style}
-                                        onMouseEnter={() =>
+                                        onMouseEnter={(event) =>
                                           openPopover(
                                             h.hostname,
                                             gpu.index,
                                             alloc.allocation_key,
+                                            event.currentTarget.closest("[data-gpu-bar]"),
                                           )
                                         }
                                         onClick={(event) => event.stopPropagation()}
@@ -1283,11 +1352,12 @@ export function GpuHostTable({
                                       aria-label={`${label} on GPU ${gpu.index}`}
                                       className={segClass}
                                       style={style}
-                                      onMouseEnter={() =>
+                                      onMouseEnter={(event) =>
                                         openPopover(
                                           h.hostname,
                                           gpu.index,
                                           alloc.allocation_key,
+                                          event.currentTarget.closest("[data-gpu-bar]"),
                                         )
                                       }
                                     >
@@ -1309,17 +1379,6 @@ export function GpuHostTable({
                                   />
                                 )}
                               </div>
-                              {isPopoverOpen && (
-                                <AllocationPopover
-                                  hostname={h.hostname}
-                                  gpu={gpu}
-                                  meta={meta}
-                                  activeKey={popover.activeKey}
-                                  onEnter={cancelPopoverClose}
-                                  onLeave={schedulePopoverClose}
-                                  onHoverJob={setHoveredJob}
-                                />
-                              )}
                             </div>
                           );
                         })}
@@ -1393,6 +1452,24 @@ export function GpuHostTable({
           </tbody>
         </table>
       </div>
+      {popover && (() => {
+        const hostRow = sortedRows.find((r) => r.hostname === popover.hostname);
+        const gpu = hostRow?.gpus.find((g) => g.index === popover.gpuIndex);
+        const meta = hostRow ? allocationMetaByHost.get(hostRow.hostname) : undefined;
+        if (!hostRow || !gpu || !meta) return null;
+        return (
+          <AllocationPopover
+            hostname={hostRow.hostname}
+            gpu={gpu}
+            meta={meta}
+            activeKey={popover.activeKey}
+            anchorRect={popover.anchorRect}
+            onEnter={cancelPopoverClose}
+            onLeave={schedulePopoverClose}
+            onHoverJob={setHoveredJob}
+          />
+        );
+      })()}
     </div>
   );
 }

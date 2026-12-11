@@ -6,6 +6,7 @@ import {
   allocationDisplayName,
   analyzeHostAllocations,
   buildHostRows,
+  computePopoverPosition,
   withoutRetiredHosts,
   diskUsedPct,
   hostHealthDotStatus,
@@ -15,6 +16,7 @@ import {
   isContainerPlumbingMount,
   isHamiSharedHost,
   isRamBackedMount,
+  shouldToggleRowOnKeyDown,
   sortHostRows,
   unattributedGpuMemoryMb,
   worstAlertableDisk,
@@ -580,4 +582,77 @@ test("analyzeHostAllocations assigns consistent colors across multi-GPU jobs and
   assert.equal(summary.colorIndexByKey.get("job-a"), 0);
   assert.equal(summary.colorIndexByKey.get("job-b"), 1);
   assert.equal(summary.colorIndexByKey.has("other:1"), false);
+});
+
+test("unattributedGpuMemoryMb surfaces busy unallocated GPU when host reports allocations", () => {
+  assert.equal(
+    unattributedGpuMemoryMb({ memUsedMb: 50000, allocations: undefined }, false),
+    0,
+  );
+  assert.equal(
+    unattributedGpuMemoryMb({ memUsedMb: 50000, allocations: undefined }, true),
+    50000,
+  );
+  assert.equal(
+    unattributedGpuMemoryMb({ memUsedMb: 200, allocations: undefined }, true),
+    0,
+  );
+});
+
+test("computePopoverPosition flips below near top of viewport and clamps horizontally", () => {
+  // First table row near top: not enough space above -> flip below
+  const topRow = computePopoverPosition(
+    { left: 500, top: 120, bottom: 162, width: 14 },
+    { width: 1440, height: 900 },
+  );
+  assert.equal(topRow.placement, "below");
+  assert.equal(topRow.top, 170);
+  assert.equal(topRow.bottom, null);
+
+  // Mid-table row: opens above
+  const midRow = computePopoverPosition(
+    { left: 500, top: 500, bottom: 542, width: 14 },
+    { width: 1440, height: 900 },
+  );
+  assert.equal(midRow.placement, "above");
+  assert.equal(midRow.top, null);
+  assert.equal(midRow.bottom, 408);
+
+  // Near left & right edges: clamped inside [12, width - 320 - 12]
+  const leftEdge = computePopoverPosition(
+    { left: 20, top: 500, bottom: 542, width: 14 },
+    { width: 1000, height: 900 },
+  );
+  assert.equal(leftEdge.left, 12);
+
+  const rightEdge = computePopoverPosition(
+    { left: 980, top: 500, bottom: 542, width: 14 },
+    { width: 1000, height: 900 },
+  );
+  assert.equal(rightEdge.left, 1000 - 320 - 12);
+});
+
+test("shouldToggleRowOnKeyDown ignores keyboard activation on nested links", () => {
+  const rowEl = { tagName: "TR" };
+  const linkEl = { tagName: "A" };
+  assert.equal(
+    shouldToggleRowOnKeyDown({ key: "Enter", target: rowEl, currentTarget: rowEl }),
+    true,
+  );
+  assert.equal(
+    shouldToggleRowOnKeyDown({ key: " ", target: rowEl, currentTarget: rowEl }),
+    true,
+  );
+  assert.equal(
+    shouldToggleRowOnKeyDown({ key: "Tab", target: rowEl, currentTarget: rowEl }),
+    false,
+  );
+  assert.equal(
+    shouldToggleRowOnKeyDown({ key: "Enter", target: linkEl, currentTarget: rowEl }),
+    false,
+  );
+  assert.equal(
+    shouldToggleRowOnKeyDown({ key: " ", target: linkEl, currentTarget: rowEl }),
+    false,
+  );
 });

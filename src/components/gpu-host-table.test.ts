@@ -513,3 +513,97 @@ test("HAMi shared host renders badge, clickable quota segments, unattributed VRA
   // Idle GPU 1 in drill-down
   assert.match(markup, /Idle — 0 \/ 180\.0 GB allocated/);
 });
+
+test("HAMi host with missing allocations and busy VRAM renders solid bar instead of Idle", () => {
+  const busyWithoutAllocations = hostRow({
+    hostname: "gpu-shared-no-alloc",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 80,
+        memUsedMb: 50000,
+        memTotalMb: 184320,
+        temperatureC: 62,
+        powerDrawW: 520,
+        powerLimitW: 1000,
+      },
+      {
+        index: 1,
+        gpuUtil: 0,
+        memUsedMb: 0,
+        memTotalMb: 184320,
+        temperatureC: 35,
+        powerDrawW: 100,
+        powerLimitW: 1000,
+      },
+    ],
+  });
+
+  const markup = render(
+    [busyWithoutAllocations],
+    [hostLatest({ hostname: "gpu-shared-no-alloc", allocatable_gpus: 20 })],
+    "gpu-shared-no-alloc",
+  );
+
+  // Keeps HAMi badge and explains allocation breakdown is unavailable, while
+  // showing actual VRAM (48.8 GB / 180.0 GB) and never labeling a busy card Idle.
+  assert.match(markup, />HAMi</);
+  assert.match(markup, /48\.8 GB \/ 180\.0 GB/);
+  assert.match(markup, /Allocation breakdown unavailable or no active jobs/);
+  assert.doesNotMatch(markup, /Idle —/);
+});
+
+test("sibling GPU without pods but with 50000 MiB VRAM renders Unattributed GPU memory instead of Idle", () => {
+  const mixedHost = hostRow({
+    hostname: "gpu-shared-mixed",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 50,
+        memUsedMb: 40000,
+        memTotalMb: 184320,
+        temperatureC: 58,
+        powerDrawW: 400,
+        powerLimitW: 1000,
+        allocations: [
+          {
+            allocation_key: "job-1",
+            kind: "public",
+            pipeline: "ci",
+            build_number: 110001,
+            job_uuid: "job-1",
+            job_label: "V1 Attention",
+            job_url: "https://buildkite.com/vllm/ci/builds/110001#job-1",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40960,
+            mem_used_mb: 40000,
+          },
+        ],
+      },
+      {
+        index: 1,
+        gpuUtil: 60,
+        memUsedMb: 50000,
+        memTotalMb: 184320,
+        temperatureC: 60,
+        powerDrawW: 450,
+        powerLimitW: 1000,
+        // No allocation rows for GPU 1 while host is actively reporting allocations
+      },
+    ],
+  });
+
+  const markup = render(
+    [mixedHost],
+    [hostLatest({ hostname: "gpu-shared-mixed", allocatable_gpus: 20 })],
+    "gpu-shared-mixed",
+  );
+
+  assert.match(markup, /Unattributed GPU memory/);
+  assert.match(markup, /48\.8 GB/);
+  assert.doesNotMatch(markup, /Idle —/);
+});
