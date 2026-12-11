@@ -104,6 +104,11 @@ The engine refuses `@channel` on anything below P0.
 - `SLACK_CI_ROCM_OWNER` (optional): a Slack user ID the monitor alert
   mentions; never the channel.
 - The bot (`SLACK_BOT_TOKEN`, `chat:write`) must be invited to the channel.
+- Live check: `ROCM_SLACK_LIVE_TEST=1 SLACK_BOT_TOKEN=... uv run --extra dev pytest
+  tests/test_rocm_slack_live.py` posts a P2 message and a thread reply (no
+  `@channel`), edits the first, reads both back from the channel history and
+  deletes them. Reading history needs `groups:history` for a private channel
+  (`channels:history` for a public one). Skipped unless both are set.
 - Every message starts with `ROCM P<n> · <title>`, in a header and in
   `text`. `@channel` (`<!channel>`) goes at the start of `text` and of the
   first section, never the header, and only on a P0. No payload sets
