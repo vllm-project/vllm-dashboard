@@ -131,8 +131,7 @@ missing object as `shadow` and enables both timers; write `live` to post.
 
 ROCm CI alerts (`alerting/docs/rocm.md`) have their own control,
 `s3://CHECKPOINT_BUCKET/control/rocm.mode`, applied to
-`alerting-rocm.timer`. They stay in shadow until that control is `live` and
-`SLACK_CI_ROCM_ALERT_CHANNEL` is set. Apply migration 0053 before deploying
+`alerting-rocm.timer`. They stay in shadow until that control is `live`. Apply migration 0053 before deploying
 them: the outbox lease of every path reads its new columns. Write `disabled`
 to the control first to keep even the reads off.
 

@@ -99,8 +99,8 @@ The engine refuses `@channel` on anything below P0.
 
 ## Slack
 
-- `SLACK_CI_ROCM_ALERT_CHANNEL`: the channel ID. Unset, every intent is
-  shadow with destination `unset`, whatever the control says.
+- `SLACK_CI_ROCM_ALERT_CHANNEL`: optional override of the channel ID; the
+  default is `C0CRPQ4L7FW` (`#rocm-ci-alerts`).
 - `SLACK_CI_ROCM_OWNER` (optional): a Slack user ID the monitor alert
   mentions; never the channel.
 - The bot (`SLACK_BOT_TOKEN`, `chat:write`) must be invited to the channel.
@@ -155,9 +155,8 @@ columns.
 
 ## Shadow and live
 
-A Slack post needs all of: `control/rocm.mode` set to `live` (a missing
-object is written as `shadow`), `SLACK_CI_ROCM_ALERT_CHANNEL` set, and
-migration 0053 applied. In shadow the timer still runs and makes its reads.
+A Slack post needs both: `control/rocm.mode` set to `live` (a missing
+object is written as `shadow`) and migration 0053 applied. In shadow the timer still runs and makes its reads.
 `disabled` stops the timer. Export shadow payloads for review with
 `vllm-alerting-cutover export-shadow --path rocm`.
 

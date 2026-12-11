@@ -195,9 +195,9 @@ runtime's own path, so a Fast CI cutover cannot release Full CI output and a
 later mode change cannot release historical shadow output.
 
 The ROCm path (`rocm`) is inert by default and has no cutover: it posts only
-when `control/rocm.mode` is `live` and the worker secret sets
-`SLACK_CI_ROCM_ALERT_CHANNEL` (the channel ID). Either one missing renders
-every intent in shadow, with destination `unset`. `SLACK_CI_ROCM_OWNER`
+when `control/rocm.mode` is `live`; until then every intent is rendered in
+shadow. It posts to `#rocm-ci-alerts` (`C0CRPQ4L7FW`);
+`SLACK_CI_ROCM_ALERT_CHANNEL` overrides the channel ID. `SLACK_CI_ROCM_OWNER`
 (optional) is the Slack user ID the monitor alert mentions. Review shadow
 output with `vllm-alerting-cutover export-shadow --path rocm`; see
 [`docs/rocm.md`](./docs/rocm.md#shadow-and-live).

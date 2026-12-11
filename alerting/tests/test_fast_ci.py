@@ -601,6 +601,15 @@ def test_alerts_share_one_channel_and_full_ci_keeps_its_own(
     assert fast_ci.full_ci_slack_channel() == "C0NOTIFY"
 
 
+def test_rocm_alerts_default_to_their_channel(monkeypatch: Any) -> None:
+    import alerting.fast_ci as fast_ci
+
+    monkeypatch.delenv("SLACK_CI_ROCM_ALERT_CHANNEL", raising=False)
+    assert fast_ci.rocm_slack_channel() == "C0CRPQ4L7FW"
+    monkeypatch.setenv("SLACK_CI_ROCM_ALERT_CHANNEL", "C0ROCM")
+    assert fast_ci.rocm_slack_channel() == "C0ROCM"
+
+
 def test_infra_alerts_post_where_the_daily_summary_does(monkeypatch: Any) -> None:
     import alerting.fast_ci as fast_ci
 

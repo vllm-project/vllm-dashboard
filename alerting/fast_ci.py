@@ -34,11 +34,12 @@ SLACK_BATCH_SIZE = 8
 # Fast CI and Main CI image builds post to one alert channel, told apart by
 # each post's header block; infra alerts and Full CI reports have their own.
 # All are overridable from secrets manager, so a channel move stays a secret
-# edit: SLACK_CI_ALERT_CHANNEL, SLACK_CI_INFRA_ALERT_CHANNEL and
+# edit: SLACK_CI_ALERT_CHANNEL, SLACK_CI_INFRA_ALERT_CHANNEL,
 # SLACK_CI_NOTIFICATIONS_CHANNEL (SLACK_CHANNEL_ID is Full CI's legacy
-# fallback).
+# fallback) and SLACK_CI_ROCM_ALERT_CHANNEL.
 ALERTS_SLACK_CHANNEL = "C0ANHBE642Y"
 CI_NOTIFICATIONS_SLACK_CHANNEL = "C0ABTNM9L5U"
+ROCM_ALERTS_SLACK_CHANNEL = "C0CRPQ4L7FW"  # #rocm-ci-alerts
 STALE_NOTIFICATION_AGE = timedelta(minutes=30)
 
 
@@ -50,6 +51,11 @@ def slack_channel() -> str:
 def infra_slack_channel() -> str:
     """The channel infra alerts post to: the daily summary's channel, else the alerts one."""
     return os.environ.get("SLACK_CI_INFRA_ALERT_CHANNEL") or slack_channel()
+
+
+def rocm_slack_channel() -> str:
+    """The channel ROCm alert intents post to (#rocm-ci-alerts)."""
+    return os.environ.get("SLACK_CI_ROCM_ALERT_CHANNEL") or ROCM_ALERTS_SLACK_CHANNEL
 
 
 def full_ci_slack_channel() -> str:

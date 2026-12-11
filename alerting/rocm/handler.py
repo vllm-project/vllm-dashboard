@@ -29,8 +29,9 @@ class Sources(Protocol):
 class RocmEvaluationHandler:
     """Load, read, evaluate, render, and commit in one transaction.
 
-    A record is live only when the path's mode is live and the ROCm channel
-    is set; otherwise every intent is shadow and nothing can post.
+    A record is live only when the path's mode is live and a ROCm channel
+    is given (the worker always gives one: #rocm-ci-alerts unless overridden);
+    otherwise every intent is shadow and nothing can post.
     """
 
     def __init__(

@@ -470,8 +470,8 @@ def test_rocm_timer_uses_its_evaluation_command(monkeypatch: pytest.MonkeyPatch)
 def test_rocm_runtime_reads_its_channel_owner_and_mode(
     monkeypatch: pytest.MonkeyPatch, mode: DeliveryMode, channel: str | None, live: bool
 ) -> None:
-    """The channel and owner are optional; the handler forces shadow when
-    the channel is unset (tests/test_rocm_handler.py)."""
+    """The channel defaults to #rocm-ci-alerts and the variable overrides it;
+    the owner is optional."""
     captured: dict[str, object] = {}
 
     def fake_build(**kwargs: object) -> RecordingRuntime:
@@ -491,7 +491,7 @@ def test_rocm_runtime_reads_its_channel_owner_and_mode(
 
     worker._runtime("rocm", worker.SystemClock(), mode)
 
-    assert captured["channel"] == channel
+    assert captured["channel"] == (channel or "C0CRPQ4L7FW")
     assert captured["owner"] is None
     assert captured["live"] is live
     assert captured["buildkite_token"] == "bk-token"

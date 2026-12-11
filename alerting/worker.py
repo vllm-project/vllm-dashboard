@@ -10,6 +10,7 @@ from pathlib import Path
 
 from alerting.commands import ScheduledCommand
 from alerting.daily_summary import CLUSTERS
+from alerting.fast_ci import rocm_slack_channel
 from alerting.ports import Clock, DeliveryMode
 from alerting.postgres import (
     build_daily_summary_runtime,
@@ -206,7 +207,7 @@ def _runtime(
             clickhouse_password=_required_environment("CLICKHOUSE_READ_PASSWORD"),
             slack=_slack(),
             clock=clock,
-            channel=os.environ.get("SLACK_CI_ROCM_ALERT_CHANNEL") or None,
+            channel=rocm_slack_channel(),
             owner=os.environ.get("SLACK_CI_ROCM_OWNER") or None,
             live=delivery_mode is DeliveryMode.LIVE,
         )
