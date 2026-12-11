@@ -47,6 +47,54 @@ export function buildGpuRollups(
   }));
 }
 
+/** Builds the replacement rows for GPUs that reported workload allocations. */
+export function buildGpuAllocationRows(
+  gpus: NormalizedGpuMetric[],
+  hostname: string,
+  reportedAt: Date,
+) {
+  const reportedGpuIndices: number[] = [];
+  const rows: Array<{
+    hostname: string;
+    gpu_index: number;
+    allocation_key: string;
+    kind: "public" | "other";
+    pod_name: string | null;
+    pipeline: string | null;
+    build_number: number | null;
+    job_uuid: string | null;
+    job_url: string | null;
+    queue: string | null;
+    mem_quota_mb: number;
+    mem_used_mb: number | null;
+    reported_at: Date;
+  }> = [];
+
+  for (const gpu of gpus) {
+    if (gpu.allocations === null) continue;
+    reportedGpuIndices.push(gpu.index);
+    for (const allocation of gpu.allocations) {
+      rows.push({
+        hostname,
+        gpu_index: gpu.index,
+        allocation_key: allocation.allocation_key,
+        kind: allocation.kind,
+        pod_name: allocation.pod_name,
+        pipeline: allocation.pipeline,
+        build_number: allocation.build_number,
+        job_uuid: allocation.job_uuid,
+        job_url: allocation.job_url,
+        queue: allocation.queue,
+        mem_quota_mb: allocation.mem_quota_mb,
+        mem_used_mb: allocation.mem_used_mb,
+        reported_at: reportedAt,
+      });
+    }
+  }
+
+  return { reportedGpuIndices, rows };
+}
+
 /** Stores the raw GPU/host observations and both rollups atomically. */
 export async function storeGpuReport(
   report: NormalizedGpuReport,
@@ -81,6 +129,11 @@ export async function storeGpuReport(
   }));
 
   const rollups = buildGpuRollups(report.gpus, report.hostname, bucket);
+  const allocationUpdate = buildGpuAllocationRows(
+    report.gpus,
+    report.hostname,
+    reportedAt,
+  );
 
   const host = report.host;
   const hostSnapshot = {
@@ -161,6 +214,32 @@ export async function storeGpuReport(
           "ecc_uncorrected",
         )}
       `;
+    }
+    if (allocationUpdate.reportedGpuIndices.length > 0) {
+      await tx`
+        DELETE FROM gpu_allocations
+        WHERE hostname = ${report.hostname}
+      `;
+      if (allocationUpdate.rows.length > 0) {
+        await tx`
+          INSERT INTO gpu_allocations ${tx(
+            allocationUpdate.rows,
+            "hostname",
+            "gpu_index",
+            "allocation_key",
+            "kind",
+            "pod_name",
+            "pipeline",
+            "build_number",
+            "job_uuid",
+            "job_url",
+            "queue",
+            "mem_quota_mb",
+            "mem_used_mb",
+            "reported_at",
+          )}
+        `;
+      }
     }
     if (xidEvents.length > 0) {
       await tx`

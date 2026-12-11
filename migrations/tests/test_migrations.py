@@ -72,6 +72,7 @@ def test_expected_tables_are_created() -> None:
         "alerting_selector_decisions",
         "alerting_selector_alerts",
         "force_merge_records",
+        "gpu_allocations",
     }
 
     for table in expected_tables:
@@ -561,3 +562,14 @@ def test_cli_reports_apply_lock_failure_without_traceback(
     assert runner.main(["--apply", "--confirm-target", target]) == 1
     error = capsys.readouterr().err
     assert "migration failed: another migration process" in error
+
+
+def test_gpu_allocations_schema_keys_by_host_gpu_and_locks_down_api_roles() -> None:
+    sql = (MIGRATIONS_DIR / "0053_gpu_allocations.sql").read_text()
+
+    assert "CREATE TABLE IF NOT EXISTS gpu_allocations" in sql
+    assert "PRIMARY KEY (hostname, gpu_index, allocation_key)" in sql
+    assert "CHECK (kind IN ('public', 'other'))" in sql
+    assert "idx_gpu_allocations_reported" in sql
+    assert "ALTER TABLE gpu_allocations ENABLE ROW LEVEL SECURITY;" in sql
+    assert "REVOKE ALL ON TABLE gpu_allocations FROM %I" in sql

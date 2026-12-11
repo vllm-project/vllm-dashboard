@@ -424,3 +424,92 @@ test("the drill-down hides container plumbing mounts and says how many", () => {
   assert.doesNotMatch(markup, /kube-api-access/);
   assert.match(markup, /3 container\/pod mounts hidden/);
 });
+
+test("HAMi shared host renders badge, clickable quota segments, unattributed VRAM, and dual-layer drill-down", () => {
+  const sharedRow = hostRow({
+    hostname: "gpu-shared-1",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 72,
+        memUsedMb: 60000,
+        memTotalMb: 184320,
+        temperatureC: 60,
+        powerDrawW: 500,
+        powerLimitW: 1000,
+        allocations: [
+          {
+            allocation_key: "job-1",
+            kind: "public",
+            pipeline: "ci",
+            build_number: 109990,
+            job_uuid: "job-1",
+            job_label: "(B200) V1 Attention Shard 1/8",
+            job_url: "https://buildkite.com/vllm/ci/builds/109990#job-1",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40960,
+            mem_used_mb: 38000,
+          },
+          {
+            allocation_key: "job-2",
+            kind: "public",
+            pipeline: "vllm-omni",
+            build_number: 22271,
+            job_uuid: "job-2",
+            job_label: null,
+            job_url: "https://buildkite.com/vllm/vllm-omni/builds/22271#job-2",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40960,
+            mem_used_mb: 10000,
+          },
+          {
+            allocation_key: "other:abc123",
+            kind: "other",
+            pipeline: null,
+            build_number: null,
+            job_uuid: null,
+            job_label: null,
+            job_url: null,
+            queue: null,
+            mem_quota_mb: 40960,
+            mem_used_mb: 10000,
+          },
+        ],
+      },
+      {
+        index: 1,
+        gpuUtil: 0,
+        memUsedMb: 0,
+        memTotalMb: 184320,
+        temperatureC: 35,
+        powerDrawW: 100,
+        powerLimitW: 1000,
+        allocations: [],
+      },
+    ],
+  });
+
+  const markup = render(
+    [sharedRow],
+    [hostLatest({ hostname: "gpu-shared-1", allocatable_gpus: 20 })],
+    "gpu-shared-1",
+  );
+
+  // HAMi badge + active jobs subline
+  assert.match(markup, />HAMi</);
+  assert.match(markup, /b200-k8s-hami · 3 active jobs/);
+  // Clickable Buildkite links on both compact bars and drill-down
+  assert.match(markup, /href="https:\/\/buildkite\.com\/vllm\/ci\/builds\/109990#job-1"/);
+  assert.match(markup, /href="https:\/\/buildkite\.com\/vllm\/vllm-omni\/builds\/22271#job-2"/);
+  // Step name + pending label fallback + anonymized other workload
+  assert.match(markup, /\(B200\) V1 Attention Shard 1\/8/);
+  assert.match(markup, /vllm-omni #22271/);
+  assert.match(markup, /pending label/);
+  assert.match(markup, /Other workload/);
+  // Unattributed VRAM (60000 - 58000 = 2000 MiB >= 512)
+  assert.match(markup, /Unattributed GPU memory/);
+  // Idle GPU 1 in drill-down
+  assert.match(markup, /Idle — 0 \/ 180\.0 GB allocated/);
+});

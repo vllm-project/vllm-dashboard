@@ -1,6 +1,10 @@
 import { unstable_cache } from "next/cache";
 import { getDb } from "@/lib/db";
 import { joinGpuHostsToAgents } from "@/lib/buildkite-agent-query";
+import {
+  attachAllocationsToLatest,
+  queryLatestEnrichedGpuAllocations,
+} from "@/lib/gpu-allocations";
 import { queryHostLatest, queryRetiredHosts } from "@/lib/gpu-host-data";
 import { withoutRetiredHosts } from "@/lib/gpu-host-view";
 import type {
@@ -243,48 +247,86 @@ export async function queryGpuLatest(): Promise<GpuLatest[]> {
 // fields so the mismatch is visible instead of silently dropped.
 export async function queryGpuHostAgents(): Promise<GpuHostAgent[]> {
   const db = getDb();
-  const [hostRows, agentRows] = await Promise.all([
-    db`
-      SELECT DISTINCT hostname
-      FROM gpu_snapshots
-      WHERE reported_at > NOW() - INTERVAL '1 hour' * ${LATEST_LOOKBACK_HOURS}
-      ORDER BY hostname
-    `,
-    db`
-      SELECT DISTINCT ON (agent_name)
-        agent_name, hostname, queues,
-        job_id, job_label, build_number, job_url, polled_at
-      FROM buildkite_agent_snapshots
-      WHERE polled_at > NOW() - INTERVAL '1 hour'
-      ORDER BY agent_name, polled_at DESC
-    `,
-  ]);
+  // Skip-scan distinct hostnames over gpu_snapshots (same pattern as
+  // queryHostLatest), then probe buildkite_agent_snapshots via
+  // idx_buildkite_agent_snapshots_short_host instead of scanning all 16M GPU
+  // rows and all org-wide agent snapshots. joinGpuHostsToAgents still applies
+  // exact normalizeHostname matching (including full IPv4 equality) afterward.
+  const rows = await db`
+    WITH RECURSIVE host_keys(hostname) AS (
+      (
+        SELECT hostname
+        FROM gpu_snapshots
+        WHERE reported_at > NOW() - INTERVAL '1 hour' * ${LATEST_LOOKBACK_HOURS}
+        ORDER BY hostname
+        LIMIT 1
+      )
+      UNION ALL
+      SELECT next_key.hostname
+      FROM host_keys current_key
+      CROSS JOIN LATERAL (
+        SELECT hostname
+        FROM gpu_snapshots
+        WHERE hostname > current_key.hostname
+          AND reported_at > NOW() - INTERVAL '1 hour' * ${LATEST_LOOKBACK_HOURS}
+        ORDER BY hostname
+        LIMIT 1
+      ) next_key
+    )
+    SELECT h.hostname AS gpu_hostname,
+           a.agent_name, a.hostname, a.queues,
+           a.job_id, a.job_label, a.build_number, a.job_url, a.polled_at
+    FROM host_keys h
+    LEFT JOIN LATERAL (
+      SELECT DISTINCT ON (s.agent_name)
+        s.agent_name, s.hostname, s.queues,
+        s.job_id, s.job_label, s.build_number, s.job_url, s.polled_at
+      FROM buildkite_agent_snapshots s
+      WHERE split_part(lower(s.hostname), '.', 1) = split_part(lower(h.hostname), '.', 1)
+        AND s.polled_at > NOW() - INTERVAL '1 hour'
+      ORDER BY s.agent_name, s.polled_at DESC
+    ) a ON true
+    ORDER BY h.hostname
+  `;
 
-  const agents = (agentRows as unknown as DbRow[]).map((row) => ({
-    agentName: String(row.agent_name),
-    hostname: row.hostname == null ? null : String(row.hostname),
-    queues: Array.isArray(row.queues) ? (row.queues as unknown[]).map(String) : [],
-    job:
-      row.job_id == null
-        ? null
-        : {
-            id: String(row.job_id),
-            label: row.job_label == null ? null : String(row.job_label),
-            buildNumber: row.build_number == null ? null : Number(row.build_number),
-            url: row.job_url == null ? null : String(row.job_url),
-          },
-  }));
-  const polledAtByAgent = new Map(
-    (agentRows as unknown as DbRow[]).map((row) => [
-      String(row.agent_name),
-      isoString(row.polled_at),
-    ]),
-  );
+  const hostnamesSet = new Set<string>();
+  const agentsByName = new Map<string, {
+    agentName: string;
+    hostname: string | null;
+    queues: string[];
+    job: {
+      id: string;
+      label: string | null;
+      buildNumber: number | null;
+      url: string | null;
+    } | null;
+  }>();
+  const polledAtByAgent = new Map<string, string>();
 
-  const hostnames = (hostRows as unknown as DbRow[]).map((row) =>
-    String(row.hostname),
-  );
-  const joined = joinGpuHostsToAgents(hostnames, agents);
+  for (const row of rows as unknown as DbRow[]) {
+    hostnamesSet.add(String(row.gpu_hostname));
+    if (row.agent_name == null) continue;
+    const agentName = String(row.agent_name);
+    if (agentsByName.has(agentName)) continue;
+    agentsByName.set(agentName, {
+      agentName,
+      hostname: row.hostname == null ? null : String(row.hostname),
+      queues: Array.isArray(row.queues) ? (row.queues as unknown[]).map(String) : [],
+      job:
+        row.job_id == null
+          ? null
+          : {
+              id: String(row.job_id),
+              label: row.job_label == null ? null : String(row.job_label),
+              buildNumber: row.build_number == null ? null : Number(row.build_number),
+              url: row.job_url == null ? null : String(row.job_url),
+            },
+    });
+    polledAtByAgent.set(agentName, isoString(row.polled_at));
+  }
+
+  const hostnames = [...hostnamesSet];
+  const joined = joinGpuHostsToAgents(hostnames, [...agentsByName.values()]);
 
   return hostnames.map((hostname) => {
     const agent = joined.get(hostname) ?? null;
@@ -306,20 +348,26 @@ const getCachedInitialHistory = unstable_cache(
 
 /** Current GPU and host rows, without hosts the alert worker retired. */
 export async function queryLatestGpuResponse(): Promise<GpuLatestResponse> {
-  const [latest, hosts, retiredAt] = await Promise.all([
+  const [latest, hosts, retiredAt, allocationData] = await Promise.all([
     queryGpuLatest(),
     queryHostLatest(),
     queryRetiredHosts(),
+    queryLatestEnrichedGpuAllocations(),
   ]);
+  const withAllocations = attachAllocationsToLatest(
+    latest,
+    allocationData.rows,
+    allocationData.labelsByPod,
+  );
   return {
-    ...withoutRetiredHosts(latest, hosts, retiredAt),
+    ...withoutRetiredHosts(withAllocations, hosts, retiredAt),
     checked_at: new Date().toISOString(),
   };
 }
 
 const getCachedInitialLatest = unstable_cache(
   queryLatestGpuResponse,
-  ["gpu-initial-latest-v5"],
+  ["gpu-initial-latest-v6"],
   { revalidate: 30, tags: ["gpu-latest"] },
 );
 

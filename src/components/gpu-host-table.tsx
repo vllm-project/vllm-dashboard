@@ -1,20 +1,27 @@
 "use client";
 
-import { Fragment, useMemo, useState } from "react";
-import type { GpuHostAgent, HostLatest } from "@/lib/gpu-types";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import type { GpuAllocation, GpuHostAgent, HostLatest } from "@/lib/gpu-types";
 import type {
   NormalizedDiskMetric,
   NormalizedNodeConditions,
 } from "@/lib/gpu-report";
 import {
   DESCENDING_FIRST_SORT_KEYS,
+  allocationDisplayName,
+  analyzeHostAllocations,
   hostHealthDotStatus,
   hostReportStatus,
   indexHostsByName,
+  isAllocationNearCap,
   isContainerPlumbingMount,
+  isHamiSharedHost,
   isRamBackedMount,
   sortHostRows,
+  unattributedGpuMemoryMb,
   worstAlertableDisk,
+  type HostAllocationSummary,
+  type HostGpuRow,
   type HostHealthDotStatus,
   type HostRow,
   type HostSortKey,
@@ -34,6 +41,46 @@ const SORTABLE_COLUMNS: { key: HostSortKey; label: string }[] = [
   { key: "disk", label: "Disk (worst)" },
   { key: "lastSeen", label: "Last Seen" },
 ];
+
+/** Distinct categorical palette for co-located and multi-GPU jobs on one host. */
+const JOB_PALETTE = [
+  { solid: "#2563eb", tint: "rgba(37, 99, 235, 0.28)" },
+  { solid: "#0d9488", tint: "rgba(13, 148, 136, 0.28)" },
+  { solid: "#d97706", tint: "rgba(217, 119, 6, 0.28)" },
+  { solid: "#9333ea", tint: "rgba(147, 51, 234, 0.28)" },
+  { solid: "#db2777", tint: "rgba(219, 39, 119, 0.28)" },
+  { solid: "#16a34a", tint: "rgba(22, 163, 74, 0.28)" },
+  { solid: "#0284c7", tint: "rgba(2, 132, 199, 0.28)" },
+  { solid: "#ea580c", tint: "rgba(234, 88, 12, 0.28)" },
+] as const;
+
+const OTHER_WORKLOAD_COLOR = {
+  solid: "#71717a",
+  tint: "rgba(113, 113, 122, 0.28)",
+};
+
+const UNATTRIBUTED_PATTERN =
+  "repeating-linear-gradient(-45deg, rgba(239,68,68,0.55), rgba(239,68,68,0.55) 2px, rgba(239,68,68,0.14) 2px, rgba(239,68,68,0.14) 5px)";
+
+interface HoveredJob {
+  hostname: string;
+  key: string;
+}
+
+interface PopoverState {
+  hostname: string;
+  gpuIndex: number;
+  activeKey: string | null;
+}
+
+function allocationColors(
+  alloc: Pick<GpuAllocation, "kind" | "allocation_key">,
+  meta: HostAllocationSummary,
+): { solid: string; tint: string } {
+  if (alloc.kind !== "public") return OTHER_WORKLOAD_COLOR;
+  const idx = meta.colorIndexByKey.get(alloc.allocation_key) ?? 0;
+  return JOB_PALETTE[idx % JOB_PALETTE.length];
+}
 
 function formatMemory(mb: number): string {
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
@@ -120,6 +167,18 @@ function MigBadge({ slices }: { slices: number }) {
       className="ml-1.5 rounded bg-sky-100 px-1 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-700 dark:bg-sky-900/40 dark:text-sky-400"
     >
       MIG
+    </span>
+  );
+}
+
+/** Marks Shared GPU Nodes managed by HAMi (allocatable virtual shares > physical GPUs). */
+function HamiBadge({ shares }: { shares: number }) {
+  return (
+    <span
+      title={`Shared GPU Node managed by HAMi (${shares} virtual GPU shares).`}
+      className="ml-1.5 rounded bg-violet-100 px-1 py-0.5 text-[10px] font-medium whitespace-nowrap text-violet-700 dark:bg-violet-900/40 dark:text-violet-300"
+    >
+      HAMi
     </span>
   );
 }
@@ -258,7 +317,197 @@ function DiskDetail({ disks }: { disks: NormalizedDiskMetric[] | null }) {
   );
 }
 
-function HostDrillDown({ row, host }: { row: HostRow; host: HostLatest | undefined }) {
+function AllocationPopover({
+  hostname,
+  gpu,
+  meta,
+  activeKey,
+  onEnter,
+  onLeave,
+  onHoverJob,
+}: {
+  hostname: string;
+  gpu: HostGpuRow;
+  meta: HostAllocationSummary;
+  activeKey: string | null;
+  onEnter: () => void;
+  onLeave: () => void;
+  onHoverJob: (job: HoveredJob | null) => void;
+}) {
+  const allocs = gpu.allocations ?? [];
+  const totalQuotaMb = allocs.reduce((sum, a) => sum + a.mem_quota_mb, 0);
+  const livePct =
+    gpu.memTotalMb > 0 ? Math.round((gpu.memUsedMb / gpu.memTotalMb) * 100) : 0;
+  const unattributedMb = unattributedGpuMemoryMb(gpu);
+
+  return (
+    <div
+      role="dialog"
+      aria-label={`GPU ${gpu.index} allocations on ${hostname}`}
+      onMouseEnter={onEnter}
+      onMouseLeave={onLeave}
+      onClick={(event) => event.stopPropagation()}
+      className="absolute bottom-full left-1/2 z-50 mb-2 w-80 -translate-x-1/2 rounded-lg border border-zinc-200 bg-white p-3 text-left text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+    >
+      <div className="flex items-baseline justify-between gap-2 border-b border-zinc-100 pb-1.5 dark:border-zinc-800">
+        <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+          {hostname} · GPU {gpu.index}
+        </span>
+        <span className="font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
+          {formatMemory(gpu.memUsedMb)} / {formatMemory(gpu.memTotalMb)} ({livePct}%)
+        </span>
+      </div>
+      <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
+        <span>
+          Quota:{" "}
+          <strong className="font-medium text-zinc-700 dark:text-zinc-200">
+            {formatMemory(totalQuotaMb)}
+          </strong>{" "}
+          / {formatMemory(gpu.memTotalMb)}
+        </span>
+        <span>
+          Util: {gpu.gpuUtil == null ? "—" : `${Math.round(gpu.gpuUtil)}%`}
+        </span>
+        <span>Temp: {formatTemperature(gpu.temperatureC)}</span>
+        <span>Power: {formatPower(gpu.powerDrawW, gpu.powerLimitW)}</span>
+      </div>
+      <div className="mt-2 space-y-1.5">
+        {allocs.length === 0 && unattributedMb === 0 && (
+          <div className="text-zinc-400">No active GPU allocations — card is idle.</div>
+        )}
+        {allocs.map((alloc) => {
+          const colors = allocationColors(alloc, meta);
+          const nearCap = isAllocationNearCap(alloc, gpu.memTotalMb);
+          const gpuCount = meta.gpuCountByKey.get(alloc.allocation_key) ?? 1;
+          const fillRatio =
+            alloc.mem_used_mb != null && alloc.mem_quota_mb > 0
+              ? Math.min(100, (alloc.mem_used_mb / alloc.mem_quota_mb) * 100)
+              : 0;
+          const isHighlighted = activeKey === alloc.allocation_key;
+          const label = allocationDisplayName(alloc);
+          const cardClass = `block rounded-md border px-2 py-1.5 transition-colors ${
+            isHighlighted
+              ? "border-zinc-400 bg-zinc-50 dark:border-zinc-500 dark:bg-zinc-800/80"
+              : "border-transparent bg-zinc-50 dark:bg-zinc-800/50"
+          } ${alloc.kind === "public" && alloc.job_url ? "hover:border-blue-500" : ""}`;
+
+          const inner = (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5 font-medium text-zinc-900 dark:text-zinc-100">
+                  <span
+                    className="inline-block h-2.5 w-2.5 shrink-0 rounded-xs"
+                    style={{ backgroundColor: colors.solid }}
+                  />
+                  <span className="truncate">{label}</span>
+                </span>
+                {alloc.kind === "public" && alloc.job_url ? (
+                  <span className="shrink-0 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                    Buildkite ↗
+                  </span>
+                ) : (
+                  <span className="shrink-0 text-[10px] text-zinc-400">unlinked</span>
+                )}
+              </div>
+              <div className="mt-0.5 flex items-center justify-between gap-2 pl-4 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <span className="truncate">
+                  {alloc.kind === "public"
+                    ? `${alloc.pipeline ?? "ci"}${alloc.build_number != null ? ` #${alloc.build_number}` : ""}`
+                    : "Non-public / system"}
+                  {gpuCount > 1 ? ` · ${gpuCount} GPUs` : ""}
+                  {alloc.kind === "public" && !alloc.job_label ? " · pending label" : ""}
+                </span>
+                <span
+                  className={`shrink-0 font-mono tabular-nums ${
+                    nearCap ? "font-semibold text-red-600 dark:text-red-400" : ""
+                  }`}
+                >
+                  {alloc.mem_used_mb == null ? "—" : formatMemory(alloc.mem_used_mb)} /{" "}
+                  {formatMemory(alloc.mem_quota_mb)}
+                </span>
+              </div>
+              <div className="mt-1 ml-4 h-1 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
+                <div
+                  className="h-full rounded-full"
+                  style={{
+                    width: `${fillRatio.toFixed(1)}%`,
+                    backgroundColor: nearCap ? "#ef4444" : colors.solid,
+                  }}
+                />
+              </div>
+            </>
+          );
+
+          if (alloc.kind === "public" && alloc.job_url) {
+            return (
+              <a
+                key={alloc.allocation_key}
+                href={alloc.job_url}
+                target="_blank"
+                rel="noreferrer"
+                className={cardClass}
+                onMouseEnter={() =>
+                  onHoverJob({ hostname, key: alloc.allocation_key })
+                }
+                onClick={(event) => event.stopPropagation()}
+              >
+                {inner}
+              </a>
+            );
+          }
+
+          return (
+            <div
+              key={alloc.allocation_key}
+              className={cardClass}
+              onMouseEnter={() =>
+                onHoverJob({ hostname, key: alloc.allocation_key })
+              }
+            >
+              {inner}
+            </div>
+          );
+        })}
+        {unattributedMb > 0 && (
+          <div className="rounded-md bg-zinc-50 px-2 py-1.5 dark:bg-zinc-800/50">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-200">
+                <span
+                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-xs border border-red-500"
+                  style={{ backgroundImage: UNATTRIBUTED_PATTERN }}
+                />
+                Unattributed GPU memory
+              </span>
+              <span className="font-mono font-semibold tabular-nums text-red-600 dark:text-red-400">
+                {formatMemory(unattributedMb)}
+              </span>
+            </div>
+            <div className="pl-4 text-[11px] text-zinc-500 dark:text-zinc-400">
+              Live VRAM with no matching pod
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function HostDrillDown({
+  row,
+  host,
+  meta,
+  hoveredJob,
+  onHoverJob,
+}: {
+  row: HostRow;
+  host: HostLatest | undefined;
+  meta: HostAllocationSummary;
+  hoveredJob: HoveredJob | null;
+  onHoverJob: (job: HoveredJob | null) => void;
+}) {
+  const showAllocationView = meta.hasAllocations || isHamiSharedHost(row, host);
+  const hostHoverActive = hoveredJob?.hostname === row.hostname;
+
   return (
     <tr className="border-b border-zinc-100 dark:border-zinc-800/50">
       <td
@@ -294,6 +543,11 @@ function HostDrillDown({ row, host }: { row: HostRow; host: HostLatest | undefin
               {host.node_conditions && (
                 <NodeConditionChips conditions={host.node_conditions} />
               )}
+              {isHamiSharedHost(row, host) && (
+                <span className="rounded-full bg-violet-100 px-2 py-0.5 font-medium text-violet-700 dark:bg-violet-900/40 dark:text-violet-300">
+                  HAMi{meta.primaryQueue ? ` · ${meta.primaryQueue}` : ""}
+                </span>
+              )}
             </>
           ) : (
             <span className="text-zinc-500 dark:text-zinc-400">
@@ -310,48 +564,351 @@ function HostDrillDown({ row, host }: { row: HostRow; host: HostLatest | undefin
             <DiskDetail disks={host?.disks ?? null} />
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[480px] text-sm">
-              <thead>
-                <tr className="border-b border-zinc-200 text-left text-xs text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
-                  <th className="py-1.5 pr-4 font-medium">GPU</th>
-                  <th className="py-1.5 pr-4 font-medium">Utilization</th>
-                  <th className="py-1.5 pr-4 font-medium">Memory</th>
-                  <th className="py-1.5 font-medium">Temp</th>
-                </tr>
-              </thead>
-              <tbody>
-                {row.gpus.map((gpu) => {
-                  const pct =
-                    gpu.memTotalMb > 0
-                      ? Math.round((gpu.memUsedMb / gpu.memTotalMb) * 100)
-                      : 0;
-                  return (
-                    <tr
-                      key={gpu.index}
-                      className="border-b border-zinc-100 last:border-0 dark:border-zinc-800/50"
-                    >
-                      <td className="py-1.5 pr-4 font-medium">GPU {gpu.index}</td>
-                      <td className="py-1.5 pr-4 tabular-nums">
-                        {gpu.gpuUtil == null ? <EmptyMetric /> : `${Math.round(gpu.gpuUtil)}%`}
-                      </td>
-                      <td className="py-1.5 pr-4 tabular-nums">
-                        {formatMemory(gpu.memUsedMb)} /{" "}
-                        {formatMemory(gpu.memTotalMb)} ({pct}%)
-                      </td>
-                      <td
-                        className={`py-1.5 tabular-nums ${
-                          gpu.temperatureC != null && gpu.temperatureC >= 85
-                            ? "font-medium text-red-600 dark:text-red-400"
-                            : ""
-                        }`}
+            {showAllocationView ? (
+              <table className="w-full min-w-[560px] text-sm">
+                <thead>
+                  <tr className="border-b border-zinc-200 text-left text-xs text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
+                    <th className="py-1.5 pr-3 font-medium">GPU</th>
+                    <th className="py-1.5 pr-3 font-medium">
+                      GPU Allocations (solid = live VRAM · tinted = quota)
+                    </th>
+                    <th className="py-1.5 pr-3 font-medium">Card Memory</th>
+                    <th className="py-1.5 pr-3 font-medium">Util</th>
+                    <th className="py-1.5 font-medium">Temp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {row.gpus.map((gpu) => {
+                    const allocs = gpu.allocations ?? [];
+                    const totalQuotaMb = allocs.reduce(
+                      (sum, a) => sum + a.mem_quota_mb,
+                      0,
+                    );
+                    const unattributedMb = unattributedGpuMemoryMb(gpu);
+                    return (
+                      <tr
+                        key={gpu.index}
+                        className="border-b border-zinc-100 align-top last:border-0 dark:border-zinc-800/50"
                       >
-                        {formatTemperature(gpu.temperatureC)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        <td className="py-2 pr-3 font-medium whitespace-nowrap">
+                          GPU {gpu.index}
+                        </td>
+                        <td className="py-2 pr-3">
+                          <div className="min-w-[300px] space-y-1.5">
+                            <div className="flex h-4.5 w-full overflow-hidden rounded border border-zinc-200 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800">
+                              {allocs.map((alloc) => {
+                                const colors = allocationColors(alloc, meta);
+                                const widthPct =
+                                  gpu.memTotalMb > 0
+                                    ? Math.min(
+                                        100,
+                                        (alloc.mem_quota_mb / gpu.memTotalMb) *
+                                          100,
+                                      )
+                                    : 0;
+                                const liveRatio =
+                                  alloc.mem_used_mb != null &&
+                                  alloc.mem_quota_mb > 0
+                                    ? Math.min(
+                                        100,
+                                        (alloc.mem_used_mb /
+                                          alloc.mem_quota_mb) *
+                                          100,
+                                      )
+                                    : 0;
+                                const highlighted =
+                                  hostHoverActive &&
+                                  hoveredJob?.key === alloc.allocation_key;
+                                const dimmed = hostHoverActive && !highlighted;
+                                const shortTag = allocationDisplayName(
+                                  alloc,
+                                ).replace(/^\([^)]+\)\s*/, "");
+                                const segClass = `relative flex h-full items-center overflow-hidden border-r border-white transition-opacity dark:border-zinc-900 ${
+                                  dimmed ? "opacity-30" : "opacity-100"
+                                }`;
+                                const segContent = (
+                                  <>
+                                    <div
+                                      className="pointer-events-none absolute inset-y-0 left-0"
+                                      style={{
+                                        width: `${liveRatio.toFixed(1)}%`,
+                                        backgroundColor: colors.solid,
+                                      }}
+                                    />
+                                    {widthPct >= 18 && (
+                                      <span
+                                        className={`relative z-10 truncate px-1.5 text-[10px] font-semibold ${
+                                          liveRatio < 55
+                                            ? "text-zinc-900 dark:text-white"
+                                            : "text-white"
+                                        }`}
+                                      >
+                                        {shortTag}
+                                      </span>
+                                    )}
+                                  </>
+                                );
+                                if (alloc.kind === "public" && alloc.job_url) {
+                                  return (
+                                    <a
+                                      key={alloc.allocation_key}
+                                      href={alloc.job_url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className={segClass}
+                                      style={{
+                                        width: `${widthPct.toFixed(2)}%`,
+                                        backgroundColor: colors.tint,
+                                      }}
+                                      onMouseEnter={() =>
+                                        onHoverJob({
+                                          hostname: row.hostname,
+                                          key: alloc.allocation_key,
+                                        })
+                                      }
+                                      onMouseLeave={() => onHoverJob(null)}
+                                    >
+                                      {segContent}
+                                    </a>
+                                  );
+                                }
+                                return (
+                                  <div
+                                    key={alloc.allocation_key}
+                                    className={segClass}
+                                    style={{
+                                      width: `${widthPct.toFixed(2)}%`,
+                                      backgroundColor: colors.tint,
+                                    }}
+                                    onMouseEnter={() =>
+                                      onHoverJob({
+                                        hostname: row.hostname,
+                                        key: alloc.allocation_key,
+                                      })
+                                    }
+                                    onMouseLeave={() => onHoverJob(null)}
+                                  >
+                                    {segContent}
+                                  </div>
+                                );
+                              })}
+                              {unattributedMb > 0 && gpu.memTotalMb > 0 && (
+                                <div
+                                  className="h-full border-r border-white dark:border-zinc-900"
+                                  title={`Unattributed GPU memory: ${formatMemory(unattributedMb)}`}
+                                  style={{
+                                    width: `${Math.max(
+                                      (unattributedMb / gpu.memTotalMb) * 100,
+                                      4,
+                                    ).toFixed(2)}%`,
+                                    backgroundImage: UNATTRIBUTED_PATTERN,
+                                  }}
+                                />
+                              )}
+                            </div>
+                            <div className="space-y-0.5 text-xs">
+                              {allocs.length === 0 && unattributedMb === 0 && (
+                                <div className="text-zinc-400">
+                                  Idle — 0 / {formatMemory(gpu.memTotalMb)}{" "}
+                                  allocated
+                                </div>
+                              )}
+                              {allocs.map((alloc) => {
+                                const colors = allocationColors(alloc, meta);
+                                const nearCap = isAllocationNearCap(
+                                  alloc,
+                                  gpu.memTotalMb,
+                                );
+                                const gpuCount =
+                                  meta.gpuCountByKey.get(alloc.allocation_key) ??
+                                  1;
+                                const highlighted =
+                                  hostHoverActive &&
+                                  hoveredJob?.key === alloc.allocation_key;
+                                const label = allocationDisplayName(alloc);
+                                return (
+                                  <div
+                                    key={alloc.allocation_key}
+                                    onMouseEnter={() =>
+                                      onHoverJob({
+                                        hostname: row.hostname,
+                                        key: alloc.allocation_key,
+                                      })
+                                    }
+                                    onMouseLeave={() => onHoverJob(null)}
+                                    className={`-mx-1 flex items-center justify-between gap-2 rounded px-1 py-0.5 ${
+                                      highlighted
+                                        ? "bg-blue-500/10"
+                                        : ""
+                                    }`}
+                                  >
+                                    <div className="flex min-w-0 items-center gap-1.5">
+                                      <span
+                                        className="inline-block h-2.5 w-2.5 shrink-0 rounded-xs"
+                                        style={{
+                                          backgroundColor: colors.solid,
+                                        }}
+                                      />
+                                      {alloc.kind === "public" &&
+                                        alloc.pipeline && (
+                                          <span
+                                            className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-medium ${
+                                              alloc.pipeline === "vllm-omni" ||
+                                              alloc.pipeline ===
+                                                "vllm-omni-rebase"
+                                                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300"
+                                                : "bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300"
+                                            }`}
+                                          >
+                                            {alloc.pipeline}
+                                          </span>
+                                        )}
+                                      {gpuCount > 1 && (
+                                        <span className="shrink-0 rounded border border-zinc-200 px-1 text-[10px] text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
+                                          {gpuCount}×GPU
+                                        </span>
+                                      )}
+                                      {alloc.kind === "public" &&
+                                      alloc.job_url ? (
+                                        <a
+                                          href={alloc.job_url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="truncate font-medium text-zinc-900 hover:text-blue-600 hover:underline dark:text-zinc-100 dark:hover:text-blue-400"
+                                        >
+                                          {label} ↗
+                                        </a>
+                                      ) : (
+                                        <span className="truncate italic text-zinc-500 dark:text-zinc-400">
+                                          {label}
+                                        </span>
+                                      )}
+                                      {alloc.kind === "public" &&
+                                        !alloc.job_label && (
+                                          <span
+                                            title="Step name populates on the next Buildkite agent poll"
+                                            className="shrink-0 rounded bg-amber-100 px-1 text-[10px] text-amber-800 dark:bg-amber-900/40 dark:text-amber-300"
+                                          >
+                                            pending label
+                                          </span>
+                                        )}
+                                    </div>
+                                    <span className="shrink-0 font-mono text-[11px] whitespace-nowrap tabular-nums text-zinc-500 dark:text-zinc-400">
+                                      <span
+                                        className={
+                                          nearCap
+                                            ? "font-semibold text-red-600 dark:text-red-400"
+                                            : ""
+                                        }
+                                      >
+                                        {alloc.mem_used_mb == null
+                                          ? "—"
+                                          : formatMemory(alloc.mem_used_mb)}
+                                      </span>{" "}
+                                      / {formatMemory(alloc.mem_quota_mb)} quota
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                              {unattributedMb > 0 && (
+                                <div className="flex items-center justify-between gap-2 py-0.5 text-zinc-500 dark:text-zinc-400">
+                                  <span className="flex items-center gap-1.5 italic">
+                                    <span
+                                      className="inline-block h-2.5 w-2.5 shrink-0 rounded-xs border border-red-500"
+                                      style={{
+                                        backgroundImage: UNATTRIBUTED_PATTERN,
+                                      }}
+                                    />
+                                    Unattributed GPU memory (no matching pod)
+                                  </span>
+                                  <span className="font-mono text-[11px] font-semibold tabular-nums text-red-600 dark:text-red-400">
+                                    {formatMemory(unattributedMb)}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap tabular-nums">
+                          <div>
+                            {formatMemory(gpu.memUsedMb)} /{" "}
+                            {formatMemory(gpu.memTotalMb)}
+                          </div>
+                          <div className="text-[11px] text-zinc-400">
+                            {formatMemory(totalQuotaMb)} quota
+                          </div>
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap tabular-nums">
+                          {gpu.gpuUtil == null ? (
+                            <EmptyMetric />
+                          ) : (
+                            `${Math.round(gpu.gpuUtil)}%`
+                          )}
+                        </td>
+                        <td
+                          className={`py-2 whitespace-nowrap tabular-nums ${
+                            gpu.temperatureC != null && gpu.temperatureC >= 85
+                              ? "font-medium text-red-600 dark:text-red-400"
+                              : ""
+                          }`}
+                        >
+                          {formatTemperature(gpu.temperatureC)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full min-w-[480px] text-sm">
+                <thead>
+                  <tr className="border-b border-zinc-200 text-left text-xs text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
+                    <th className="py-1.5 pr-4 font-medium">GPU</th>
+                    <th className="py-1.5 pr-4 font-medium">Utilization</th>
+                    <th className="py-1.5 pr-4 font-medium">Memory</th>
+                    <th className="py-1.5 font-medium">Temp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {row.gpus.map((gpu) => {
+                    const pct =
+                      gpu.memTotalMb > 0
+                        ? Math.round((gpu.memUsedMb / gpu.memTotalMb) * 100)
+                        : 0;
+                    return (
+                      <tr
+                        key={gpu.index}
+                        className="border-b border-zinc-100 last:border-0 dark:border-zinc-800/50"
+                      >
+                        <td className="py-1.5 pr-4 font-medium">
+                          GPU {gpu.index}
+                        </td>
+                        <td className="py-1.5 pr-4 tabular-nums">
+                          {gpu.gpuUtil == null ? (
+                            <EmptyMetric />
+                          ) : (
+                            `${Math.round(gpu.gpuUtil)}%`
+                          )}
+                        </td>
+                        <td className="py-1.5 pr-4 tabular-nums">
+                          {formatMemory(gpu.memUsedMb)} /{" "}
+                          {formatMemory(gpu.memTotalMb)} ({pct}%)
+                        </td>
+                        <td
+                          className={`py-1.5 tabular-nums ${
+                            gpu.temperatureC != null && gpu.temperatureC >= 85
+                              ? "font-medium text-red-600 dark:text-red-400"
+                              : ""
+                          }`}
+                        >
+                          {formatTemperature(gpu.temperatureC)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
           </div>
         </div>
       </td>
@@ -381,11 +938,56 @@ export function GpuHostTable({
     key: "host",
     direction: "asc",
   });
+  const [hoveredJob, setHoveredJob] = useState<HoveredJob | null>(null);
+  const [popover, setPopover] = useState<PopoverState | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
   const hostsByName = useMemo(() => indexHostsByName(hosts), [hosts]);
   const sortedRows = useMemo(
     () => sortHostRows(hostRows, hostsByName, sort.key, sort.direction),
     [hostRows, hostsByName, sort],
   );
+  const allocationMetaByHost = useMemo(() => {
+    const map = new Map<string, HostAllocationSummary>();
+    for (const row of hostRows) {
+      map.set(row.hostname, analyzeHostAllocations(row));
+    }
+    return map;
+  }, [hostRows]);
+
+  function cancelPopoverClose() {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }
+
+  function openPopover(
+    hostname: string,
+    gpuIndex: number,
+    activeKey: string | null,
+  ) {
+    cancelPopoverClose();
+    setPopover({ hostname, gpuIndex, activeKey });
+    if (activeKey) setHoveredJob({ hostname, key: activeKey });
+  }
+
+  function schedulePopoverClose() {
+    cancelPopoverClose();
+    closeTimerRef.current = window.setTimeout(() => {
+      setPopover(null);
+      setHoveredJob(null);
+      closeTimerRef.current = null;
+    }, 180);
+  }
 
   function toggleSort(key: HostSortKey) {
     setSort((current) =>
@@ -444,6 +1046,10 @@ export function GpuHostTable({
             {sortedRows.map((h) => {
               const host = hostsByName.get(h.hostname);
               const agent = agents?.get(h.hostname);
+              const meta = allocationMetaByHost.get(h.hostname)!;
+              const isHami = isHamiSharedHost(h, host);
+              const useSegmentedBars = meta.hasAllocations || isHami;
+              const hostHoverActive = hoveredJob?.hostname === h.hostname;
               const ago =
                 now > 0
                   ? Math.round((now - new Date(h.lastSeen).getTime()) / 60_000)
@@ -493,7 +1099,7 @@ export function GpuHostTable({
                       <span className="ml-2 inline-block w-4 text-center text-base leading-none text-zinc-500 dark:text-zinc-400">
                         {isOpen ? "▾" : "▸"}
                       </span>
-                      {(agent?.queues[0] || agent?.currentJob) && (
+                      {agent?.queues[0] || agent?.currentJob ? (
                         <div className="mt-0.5 whitespace-normal text-xs font-normal text-zinc-500 dark:text-zinc-400">
                           {agent.queues[0] ?? ""}
                           {agent.queues[0] && agent.currentJob ? " · " : ""}
@@ -515,11 +1121,20 @@ export function GpuHostTable({
                               (agent.currentJob.label ?? "running job")
                             ))}
                         </div>
-                      )}
+                      ) : meta.distinctJobs > 0 ? (
+                        <div className="mt-0.5 whitespace-normal text-xs font-normal text-zinc-500 dark:text-zinc-400">
+                          {meta.primaryQueue ? `${meta.primaryQueue} · ` : ""}
+                          {meta.distinctJobs} active{" "}
+                          {meta.distinctJobs === 1 ? "job" : "jobs"}
+                        </div>
+                      ) : null}
                     </td>
-                    <td className="px-5 py-3.5 sm:px-6">
+                    <td className="whitespace-nowrap px-5 py-3.5 sm:px-6">
                       {h.gpuType}
                       {host?.mig_slices ? <MigBadge slices={host.mig_slices} /> : null}
+                      {isHami && host?.allocatable_gpus ? (
+                        <HamiBadge shares={host.allocatable_gpus} />
+                      ) : null}
                     </td>
                     <td className="px-5 py-3.5 sm:px-6">
                       {h.gpuUtil == null ? <EmptyMetric /> : <Meter value={h.gpuUtil} />}
@@ -541,43 +1156,170 @@ export function GpuHostTable({
                       )}
                     </td>
                     <td className="px-5 py-3.5 sm:px-6">
-                      <div className="flex items-end gap-1.5" style={{ height: 40 }}>
+                      <div className="flex items-end gap-1.5" style={{ height: 42 }}>
                         {h.gpus.map((gpu) => {
-                          const pct = gpu.memTotalMb > 0 ? Math.round((gpu.memUsedMb / gpu.memTotalMb) * 100) : 0;
-                          const barColor = pct > 90
-                            ? "bg-red-500 dark:bg-red-400"
-                            : pct > 60
-                            ? "bg-blue-500 dark:bg-blue-400"
-                            : "bg-blue-400 dark:bg-blue-500";
+                          if (!useSegmentedBars) {
+                            const pct =
+                              gpu.memTotalMb > 0
+                                ? Math.round((gpu.memUsedMb / gpu.memTotalMb) * 100)
+                                : 0;
+                            const barColor =
+                              pct > 90
+                                ? "bg-red-500 dark:bg-red-400"
+                                : pct > 60
+                                  ? "bg-blue-500 dark:bg-blue-400"
+                                  : "bg-blue-400 dark:bg-blue-500";
+                            return (
+                              <div
+                                key={gpu.index}
+                                className="group relative flex flex-col items-center"
+                              >
+                                <div
+                                  className="relative w-3 rounded-sm bg-zinc-100 dark:bg-zinc-800"
+                                  style={{ height: 40 }}
+                                >
+                                  <div
+                                    className={`absolute bottom-0 w-full rounded-sm ${barColor}`}
+                                    style={{ height: `${Math.max(pct, 2)}%` }}
+                                  />
+                                </div>
+                                <div className="pointer-events-none absolute -top-14 left-1/2 z-50 hidden -translate-x-1/2 whitespace-nowrap rounded border border-zinc-200 bg-white px-2 py-1 text-xs shadow-lg group-hover:block dark:border-zinc-700 dark:bg-zinc-900">
+                                  <span className="font-medium">GPU {gpu.index}</span>
+                                  <span className="ml-1 text-zinc-400">
+                                    {formatMemory(gpu.memUsedMb)} / {formatMemory(gpu.memTotalMb)} ({pct}%)
+                                  </span>
+                                  <span className="block text-zinc-400">
+                                    GPU utilization:{" "}
+                                    {gpu.gpuUtil == null ? "not reported" : `${Math.round(gpu.gpuUtil)}%`}
+                                  </span>
+                                  <span className="block text-zinc-400">
+                                    Temp: {formatTemperature(gpu.temperatureC)}
+                                    {" · "}
+                                    Power: {formatPower(gpu.powerDrawW, gpu.powerLimitW)}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          }
+
+                          const allocs = gpu.allocations ?? [];
+                          const unattributedMb = unattributedGpuMemoryMb(gpu);
+                          const isPopoverOpen =
+                            popover?.hostname === h.hostname &&
+                            popover.gpuIndex === gpu.index;
+
                           return (
                             <div
                               key={gpu.index}
-                              className="group relative flex flex-col items-center"
+                              className="relative flex flex-col items-center"
+                              onMouseEnter={() =>
+                                openPopover(h.hostname, gpu.index, null)
+                              }
+                              onMouseLeave={schedulePopoverClose}
                             >
                               <div
-                                className="relative w-3 rounded-sm bg-zinc-100 dark:bg-zinc-800"
-                                style={{ height: 40 }}
+                                className="flex w-3.5 flex-col-reverse overflow-hidden rounded-sm border border-zinc-200 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
+                                style={{ height: 42 }}
                               >
-                                <div
-                                  className={`absolute bottom-0 w-full rounded-sm ${barColor}`}
-                                  style={{ height: `${Math.max(pct, 2)}%` }}
+                                {allocs.map((alloc) => {
+                                  const colors = allocationColors(alloc, meta);
+                                  const heightPct =
+                                    gpu.memTotalMb > 0
+                                      ? Math.max(
+                                          (alloc.mem_quota_mb / gpu.memTotalMb) *
+                                            100,
+                                          6,
+                                        )
+                                      : 6;
+                                  const nearCap = isAllocationNearCap(
+                                    alloc,
+                                    gpu.memTotalMb,
+                                  );
+                                  const highlighted =
+                                    hostHoverActive &&
+                                    hoveredJob?.key === alloc.allocation_key;
+                                  const dimmed = hostHoverActive && !highlighted;
+                                  const segClass = `relative block w-full shrink-0 border-t border-white transition-opacity dark:border-zinc-950 ${
+                                    dimmed ? "opacity-30" : "opacity-100"
+                                  } ${highlighted ? "ring-1 ring-inset ring-white" : ""}`;
+                                  const style = {
+                                    height: `${Math.min(100, heightPct).toFixed(2)}%`,
+                                    backgroundColor: colors.solid,
+                                  };
+                                  const label = allocationDisplayName(alloc);
+                                  const warnPip = nearCap ? (
+                                    <span
+                                      aria-hidden="true"
+                                      className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-red-500"
+                                    />
+                                  ) : null;
+
+                                  if (alloc.kind === "public" && alloc.job_url) {
+                                    return (
+                                      <a
+                                        key={alloc.allocation_key}
+                                        href={alloc.job_url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        aria-label={`${label} on GPU ${gpu.index}`}
+                                        className={segClass}
+                                        style={style}
+                                        onMouseEnter={() =>
+                                          openPopover(
+                                            h.hostname,
+                                            gpu.index,
+                                            alloc.allocation_key,
+                                          )
+                                        }
+                                        onClick={(event) => event.stopPropagation()}
+                                      >
+                                        {warnPip}
+                                      </a>
+                                    );
+                                  }
+                                  return (
+                                    <div
+                                      key={alloc.allocation_key}
+                                      aria-label={`${label} on GPU ${gpu.index}`}
+                                      className={segClass}
+                                      style={style}
+                                      onMouseEnter={() =>
+                                        openPopover(
+                                          h.hostname,
+                                          gpu.index,
+                                          alloc.allocation_key,
+                                        )
+                                      }
+                                    >
+                                      {warnPip}
+                                    </div>
+                                  );
+                                })}
+                                {unattributedMb > 0 && gpu.memTotalMb > 0 && (
+                                  <div
+                                    aria-label={`Unattributed GPU memory on GPU ${gpu.index}`}
+                                    className="w-full shrink-0 border-t border-white dark:border-zinc-950"
+                                    style={{
+                                      height: `${Math.max(
+                                        (unattributedMb / gpu.memTotalMb) * 100,
+                                        6,
+                                      ).toFixed(2)}%`,
+                                      backgroundImage: UNATTRIBUTED_PATTERN,
+                                    }}
+                                  />
+                                )}
+                              </div>
+                              {isPopoverOpen && (
+                                <AllocationPopover
+                                  hostname={h.hostname}
+                                  gpu={gpu}
+                                  meta={meta}
+                                  activeKey={popover.activeKey}
+                                  onEnter={cancelPopoverClose}
+                                  onLeave={schedulePopoverClose}
+                                  onHoverJob={setHoveredJob}
                                 />
-                              </div>
-                              <div className="pointer-events-none absolute -top-14 left-1/2 z-50 hidden -translate-x-1/2 whitespace-nowrap rounded border border-zinc-200 bg-white px-2 py-1 text-xs shadow-lg group-hover:block dark:border-zinc-700 dark:bg-zinc-900">
-                                <span className="font-medium">GPU {gpu.index}</span>
-                                <span className="ml-1 text-zinc-400">
-                                  {formatMemory(gpu.memUsedMb)} / {formatMemory(gpu.memTotalMb)} ({pct}%)
-                                </span>
-                                <span className="block text-zinc-400">
-                                  GPU utilization:{" "}
-                                  {gpu.gpuUtil == null ? "not reported" : `${Math.round(gpu.gpuUtil)}%`}
-                                </span>
-                                <span className="block text-zinc-400">
-                                  Temp: {formatTemperature(gpu.temperatureC)}
-                                  {" · "}
-                                  Power: {formatPower(gpu.powerDrawW, gpu.powerLimitW)}
-                                </span>
-                              </div>
+                              )}
                             </div>
                           );
                         })}
@@ -626,7 +1368,15 @@ export function GpuHostTable({
                       {stale ? formatAgo(ago) : "just now"}
                     </td>
                   </tr>
-                  {isOpen && <HostDrillDown row={h} host={host} />}
+                  {isOpen && (
+                    <HostDrillDown
+                      row={h}
+                      host={host}
+                      meta={meta}
+                      hoveredJob={hoveredJob}
+                      onHoverJob={setHoveredJob}
+                    />
+                  )}
                 </Fragment>
               );
             })}

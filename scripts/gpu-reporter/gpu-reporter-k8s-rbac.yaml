@@ -49,8 +49,10 @@ rules:
     resources: ["pods/exec"]
     verbs: ["get", "create"]
 ---
-# Read node inventories and kubelet endpoints:
+# Read node inventories, running pods, and kubelet endpoints:
 #   nodes         - enumerate nodes (expected-host set, exporter-pod mapping)
+#   pods          - map running GPU pods and HAMi allocations to physical GPUs
+#                   (read-only; pods/exec stays scoped to gpu-operator above)
 #   nodes/stats   - kubelet stats/summary (CPU/RAM, root filesystem)
 #   nodes/proxy   - kubelet cAdvisor metrics (per-device filesystem usage)
 apiVersion: rbac.authorization.k8s.io/v1
@@ -59,7 +61,7 @@ metadata:
   name: gpu-reporter
 rules:
   - apiGroups: [""]
-    resources: ["nodes"]
+    resources: ["nodes", "pods"]
     verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["nodes/stats", "nodes/proxy"]

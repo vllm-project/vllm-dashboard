@@ -3,15 +3,20 @@ import test from "node:test";
 import {
   HOST_STALE_MINUTES,
   HOST_UNREPORTING_MINUTES,
+  allocationDisplayName,
+  analyzeHostAllocations,
   buildHostRows,
   withoutRetiredHosts,
   diskUsedPct,
   hostHealthDotStatus,
   hostReportStatus,
   indexHostsByName,
+  isAllocationNearCap,
   isContainerPlumbingMount,
+  isHamiSharedHost,
   isRamBackedMount,
   sortHostRows,
+  unattributedGpuMemoryMb,
   worstAlertableDisk,
 } from "./gpu-host-view";
 import type { GpuLatest, HostLatest } from "./gpu-types";
@@ -405,4 +410,174 @@ test("withoutRetiredHosts matches mixed case, whole names only, and the exact re
   // A mixed-case host that reported after its retirement is back.
   const back = visibleNames([gpu({ hostname: "Node-A", reported_at: AFTER })], [], retiredAt);
   assert.deepEqual(back.latest, ["Node-A"]);
+});
+
+test("isHamiSharedHost detects HAMi nodes by allocatable_gpus > physical gpuCount", () => {
+  assert.equal(isHamiSharedHost({ gpuCount: 8 }, { allocatable_gpus: 80 }), true);
+  assert.equal(isHamiSharedHost({ gpuCount: 8 }, { allocatable_gpus: 8 }), false);
+  assert.equal(isHamiSharedHost({ gpuCount: 0 }, { allocatable_gpus: 8 }), false);
+  assert.equal(isHamiSharedHost({ gpuCount: 8 }, { allocatable_gpus: null }), false);
+  assert.equal(isHamiSharedHost({ gpuCount: 8 }, undefined), false);
+});
+
+test("unattributedGpuMemoryMb flags excess VRAM >= 512 MiB only when every allocation has live memory", () => {
+  const pubAlloc = (memUsedMb: number | null) => ({
+    allocation_key: "j1",
+    kind: "public" as const,
+    pipeline: "ci",
+    build_number: 10,
+    job_uuid: "j1",
+    job_label: "Step 1",
+    job_url: "https://buildkite.com/vllm/ci/builds/10#j1",
+    queue: "b200-k8s-hami",
+    mem_quota_mb: 40000,
+    mem_used_mb: memUsedMb,
+  });
+
+  assert.equal(
+    unattributedGpuMemoryMb({ memUsedMb: 20511, allocations: [pubAlloc(20000)] }),
+    0,
+  );
+  assert.equal(
+    unattributedGpuMemoryMb({ memUsedMb: 20512, allocations: [pubAlloc(20000)] }),
+    512,
+  );
+  assert.equal(
+    unattributedGpuMemoryMb({ memUsedMb: 50000, allocations: [pubAlloc(null)] }),
+    0,
+  );
+  assert.equal(
+    unattributedGpuMemoryMb({ memUsedMb: 50000, allocations: undefined }),
+    0,
+  );
+});
+
+test("isAllocationNearCap checks 90% of quota or 90% of card capacity", () => {
+  assert.equal(isAllocationNearCap({ mem_quota_mb: 40000, mem_used_mb: 36000 }, 180000), true);
+  assert.equal(isAllocationNearCap({ mem_quota_mb: 40000, mem_used_mb: 35999 }, 180000), false);
+  assert.equal(isAllocationNearCap({ mem_quota_mb: 0, mem_used_mb: 162000 }, 180000), true);
+  assert.equal(isAllocationNearCap({ mem_quota_mb: 0, mem_used_mb: 100 }, 180000), false);
+  assert.equal(isAllocationNearCap({ mem_quota_mb: 0, mem_used_mb: 100 }, 0), false);
+  assert.equal(isAllocationNearCap({ mem_quota_mb: 40000, mem_used_mb: null }, 180000), false);
+});
+
+test("allocationDisplayName falls back from job_label to pipeline #build and anonymizes 'other'", () => {
+  assert.equal(
+    allocationDisplayName({
+      kind: "other",
+      job_label: "should-never-show",
+      pipeline: "private-pipeline",
+      build_number: 5,
+    }),
+    "Other workload",
+  );
+  assert.equal(
+    allocationDisplayName({
+      kind: "public",
+      job_label: "(B200) V1 Attention",
+      pipeline: "ci",
+      build_number: 100,
+    }),
+    "(B200) V1 Attention",
+  );
+  assert.equal(
+    allocationDisplayName({
+      kind: "public",
+      job_label: null,
+      pipeline: "vllm-omni",
+      build_number: 22271,
+    }),
+    "vllm-omni #22271",
+  );
+  assert.equal(
+    allocationDisplayName({
+      kind: "public",
+      job_label: null,
+      pipeline: "ci",
+      build_number: null,
+    }),
+    "ci",
+  );
+  assert.equal(
+    allocationDisplayName({
+      kind: "public",
+      job_label: null,
+      pipeline: null,
+      build_number: 42,
+    }),
+    "Buildkite job",
+  );
+});
+
+test("analyzeHostAllocations assigns consistent colors across multi-GPU jobs and picks primary queue", () => {
+  const mk = (key: string, queue: string | null, kind: "public" | "other" = "public") => ({
+    allocation_key: key,
+    kind,
+    pipeline: kind === "public" ? "ci" : null,
+    build_number: kind === "public" ? 1 : null,
+    job_uuid: kind === "public" ? key : null,
+    job_label: null,
+    job_url: null,
+    queue,
+    mem_quota_mb: 40000,
+    mem_used_mb: 10000,
+  });
+
+  // Idle / bare-metal host reports hasAllocations = false
+  const empty = analyzeHostAllocations({
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 0,
+        memUsedMb: 0,
+        memTotalMb: 180000,
+        temperatureC: 35,
+        powerDrawW: 100,
+        powerLimitW: 1000,
+        allocations: [],
+      },
+    ],
+  });
+  assert.equal(empty.hasAllocations, false);
+  assert.equal(empty.distinctJobs, 0);
+  assert.equal(empty.primaryQueue, null);
+
+  const summary = analyzeHostAllocations({
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 50,
+        memUsedMb: 10000,
+        memTotalMb: 180000,
+        temperatureC: 50,
+        powerDrawW: 200,
+        powerLimitW: 1000,
+        allocations: [
+          mk("job-a", "b200-k8s-hami"),
+          mk("other:1", "private-queue", "other"),
+          mk("other:2", "private-queue", "other"),
+        ],
+      },
+      {
+        index: 1,
+        gpuUtil: 50,
+        memUsedMb: 10000,
+        memTotalMb: 180000,
+        temperatureC: 50,
+        powerDrawW: 200,
+        powerLimitW: 1000,
+        allocations: [mk("job-a", "b200-k8s-hami"), mk("job-b", "b200-k8s"), mk("job-c", "b200-k8s")],
+      },
+    ],
+  });
+
+  assert.equal(summary.hasAllocations, true);
+  assert.equal(summary.distinctJobs, 5);
+  // Tie between b200-k8s-hami (2) and b200-k8s (2) keeps first encountered; private-queue ignored
+  assert.equal(summary.primaryQueue, "b200-k8s-hami");
+  assert.equal(summary.gpuCountByKey.get("job-a"), 2);
+  assert.equal(summary.gpuCountByKey.get("job-b"), 1);
+  assert.equal(summary.colorIndexByKey.get("job-a"), 0);
+  assert.equal(summary.colorIndexByKey.get("job-b"), 1);
+  assert.equal(summary.colorIndexByKey.has("other:1"), false);
 });

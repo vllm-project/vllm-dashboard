@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildGpuRollups } from "./gpu-report-storage";
+import { buildGpuAllocationRows, buildGpuRollups } from "./gpu-report-storage";
 import type { NormalizedGpuMetric } from "./gpu-report";
 
 function gpu(overrides: Partial<NormalizedGpuMetric> = {}): NormalizedGpuMetric {
@@ -17,6 +17,7 @@ function gpu(overrides: Partial<NormalizedGpuMetric> = {}): NormalizedGpuMetric 
     recovery_action: null,
     remapped_rows_failure: null,
     ecc_uncorrected: null,
+    allocations: null,
     ...overrides,
   };
 }
@@ -57,4 +58,39 @@ test("rollups count utilization samples apart from memory samples", () => {
 test("rollups give zero-memory GPUs a 0% memory sample", () => {
   const [rollup] = buildGpuRollups([gpu({ mem_total_mb: 0 })], "h", new Date(0));
   assert.equal(rollup.mem_pct_sum, 0);
+});
+
+test("buildGpuAllocationRows tracks idle K8s GPUs separately from unreporting GPUs", () => {
+  const reportedAt = new Date("2026-12-10T00:00:00Z");
+  const update = buildGpuAllocationRows(
+    [
+      gpu({ index: 0, allocations: null }),
+      gpu({ index: 1, allocations: [] }),
+      gpu({
+        index: 2,
+        allocations: [
+          {
+            allocation_key: "job-1",
+            kind: "public",
+            pod_name: "buildkite-job-1-abc",
+            pipeline: "ci",
+            build_number: 100,
+            job_uuid: "job-1",
+            job_url: "https://buildkite.com/vllm/ci/builds/100#job-1",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40000,
+            mem_used_mb: 12000,
+          },
+        ],
+      }),
+    ],
+    "gpu-node-1",
+    reportedAt,
+  );
+  assert.deepEqual(update.reportedGpuIndices, [1, 2]);
+  assert.equal(update.rows.length, 1);
+  assert.equal(update.rows[0].hostname, "gpu-node-1");
+  assert.equal(update.rows[0].gpu_index, 2);
+  assert.equal(update.rows[0].allocation_key, "job-1");
+  assert.equal(update.rows[0].reported_at, reportedAt);
 });

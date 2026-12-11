@@ -1,10 +1,15 @@
-import type { GpuLatest, HostLatest } from "./gpu-types";
+import type { GpuAllocation, GpuLatest, HostLatest } from "./gpu-types";
 import type { NormalizedDiskMetric } from "./gpu-report";
 
 /** A host is dimmed as Stale once its newest report is this old. */
 export const HOST_STALE_MINUTES = 5;
 /** A host is badged Unreporting once its newest report is this old. */
 export const HOST_UNREPORTING_MINUTES = 10;
+/**
+ * Minimum excess live VRAM (MiB) above summed pod live memory before showing
+ * an "Unattributed GPU memory" sliver (absorbs driver context & scrape skew).
+ */
+export const UNATTRIBUTED_VRAM_THRESHOLD_MB = 512;
 
 export type HostReportStatus = "fresh" | "stale" | "unreporting";
 export type HostHealthDotStatus = HostReportStatus | "cordoned";
@@ -42,6 +47,7 @@ export interface HostGpuRow {
   temperatureC: number | null;
   powerDrawW: number | null;
   powerLimitW: number | null;
+  allocations?: GpuAllocation[];
 }
 
 export interface HostRow {
@@ -121,6 +127,7 @@ export function buildHostRows(
       temperatureC: g.temperature_c,
       powerDrawW: g.power_draw_w,
       powerLimitW: g.power_limit_w,
+      ...(g.allocations ? { allocations: g.allocations } : {}),
     };
     const existing = map.get(g.hostname);
     if (!existing) {
@@ -305,4 +312,123 @@ export function sortHostRows(
     if (compared !== 0) return compared * sign;
     return a.hostname.localeCompare(b.hostname);
   });
+}
+
+/** True for Kubernetes GPU nodes managed by HAMi (virtual shares > physical GPUs). */
+export function isHamiSharedHost(
+  row: Pick<HostRow, "gpuCount">,
+  host: Pick<HostLatest, "allocatable_gpus"> | undefined,
+): boolean {
+  return (
+    host?.allocatable_gpus != null &&
+    row.gpuCount > 0 &&
+    host.allocatable_gpus > row.gpuCount
+  );
+}
+
+/**
+ * Live card VRAM (MiB) not accounted for by active pod allocations on this GPU.
+ * Returns 0 when allocations are absent, any allocation's live memory is unread
+ * (null), or the difference is below UNATTRIBUTED_VRAM_THRESHOLD_MB.
+ */
+export function unattributedGpuMemoryMb(
+  gpu: Pick<HostGpuRow, "memUsedMb" | "allocations">,
+): number {
+  const allocs = gpu.allocations;
+  if (!allocs) return 0;
+  let attributed = 0;
+  for (const alloc of allocs) {
+    if (alloc.mem_used_mb == null) return 0;
+    attributed += alloc.mem_used_mb;
+  }
+  const diff = gpu.memUsedMb - attributed;
+  return diff >= UNATTRIBUTED_VRAM_THRESHOLD_MB ? diff : 0;
+}
+
+/** True when an allocation's live VRAM reaches >= 90% of its quota or the card. */
+export function isAllocationNearCap(
+  alloc: Pick<GpuAllocation, "mem_quota_mb" | "mem_used_mb">,
+  gpuTotalMb: number,
+): boolean {
+  if (alloc.mem_used_mb == null) return false;
+  if (alloc.mem_quota_mb > 0 && alloc.mem_used_mb / alloc.mem_quota_mb >= 0.9) {
+    return true;
+  }
+  if (gpuTotalMb > 0 && alloc.mem_used_mb / gpuTotalMb >= 0.9) {
+    return true;
+  }
+  return false;
+}
+
+/** Human-readable display label for one GPU Allocation on public /gpu. */
+export function allocationDisplayName(
+  alloc: Pick<GpuAllocation, "kind" | "job_label" | "pipeline" | "build_number">,
+): string {
+  if (alloc.kind === "other") return "Other workload";
+  if (alloc.job_label) return alloc.job_label;
+  if (alloc.pipeline && alloc.build_number != null) {
+    return `${alloc.pipeline} #${alloc.build_number}`;
+  }
+  return alloc.pipeline ?? "Buildkite job";
+}
+
+export interface HostAllocationSummary {
+  hasAllocations: boolean;
+  distinctJobs: number;
+  primaryQueue: string | null;
+  /** Palette index (0..N) assigned deterministically per public allocation_key. */
+  colorIndexByKey: Map<string, number>;
+  /** Number of GPUs occupied by each allocation_key on this host. */
+  gpuCountByKey: Map<string, number>;
+}
+
+/** Precomputes per-host color indices, multi-GPU spans, and active job counts. */
+export function analyzeHostAllocations(row: Pick<HostRow, "gpus">): HostAllocationSummary {
+  const colorIndexByKey = new Map<string, number>();
+  const gpuSetByKey = new Map<string, Set<number>>();
+  const queueCounts = new Map<string, number>();
+  let nextColor = 0;
+  let hasAllocations = false;
+
+  for (const gpu of row.gpus) {
+    if (!gpu.allocations || gpu.allocations.length === 0) continue;
+    hasAllocations = true;
+    for (const alloc of gpu.allocations) {
+      let gpus = gpuSetByKey.get(alloc.allocation_key);
+      if (!gpus) {
+        gpus = new Set<number>();
+        gpuSetByKey.set(alloc.allocation_key, gpus);
+      }
+      gpus.add(gpu.index);
+      if (alloc.kind === "public" && !colorIndexByKey.has(alloc.allocation_key)) {
+        colorIndexByKey.set(alloc.allocation_key, nextColor);
+        nextColor += 1;
+      }
+      if (alloc.kind === "public" && alloc.queue) {
+        queueCounts.set(alloc.queue, (queueCounts.get(alloc.queue) ?? 0) + 1);
+      }
+    }
+  }
+
+  let primaryQueue: string | null = null;
+  let primaryQueueCount = 0;
+  for (const [queue, count] of queueCounts) {
+    if (count > primaryQueueCount) {
+      primaryQueue = queue;
+      primaryQueueCount = count;
+    }
+  }
+
+  const gpuCountByKey = new Map<string, number>();
+  for (const [key, gpus] of gpuSetByKey) {
+    gpuCountByKey.set(key, gpus.size);
+  }
+
+  return {
+    hasAllocations,
+    distinctJobs: gpuSetByKey.size,
+    primaryQueue,
+    colorIndexByKey,
+    gpuCountByKey,
+  };
 }
