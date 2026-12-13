@@ -109,7 +109,7 @@ def test_a_shadow_born_thread_gets_a_live_root_on_its_next_change() -> None:
     roots = [a.delivery_id.rsplit(":", 1)[1] for _, a in w.actions if isinstance(a, Post) and ":day:" not in a.delivery_id]
     assert roots == ["root", "root1"]
     reply = [a for _, a in w.actions if isinstance(a, Reply)][-1]
-    assert reply.parent.endswith(":root1") and reply.message.mention is Mention.CHANNEL
+    assert reply.parent.endswith(":root1") and reply.message.mention is Mention.GROUP
 
 
 def test_bootstrap_opens_no_thread_for_evidence_older_than_30_minutes() -> None:
@@ -132,7 +132,7 @@ def test_rule_m_posts_after_20_minutes_without_a_good_evaluation_and_mentions_th
     assert len(posts) == 1 and posts[0].message.mention is Mention.OWNER and posts[0].message.tier is Tier.P1
     payload = render.render(posts[0].message, owner="U0123ABC")
     assert payload["text"].startswith("<@U0123ABC> ROCM P1 · look at the ROCm alert worker")
-    assert "<!channel>" not in payload["text"]
+    assert "<!subteam" not in payload["text"]
     w.bad = False
     w.run(T + m(26))
     assert [x[1] for x in w.slack(edits=True) if x[2].startswith("monitor")][-2:] == ["update", "reply"]
@@ -143,19 +143,19 @@ def test_the_first_line_names_the_tier_and_where_to_look() -> None:
     w.wait(scan_job("amd-cpu", T - m(125)), T + m(300))
     w.run(T + m(1))
     post = [a for _, a in w.actions if isinstance(a, Post) and ":day:" not in a.delivery_id][0]
-    payload = render.render(post.message)
-    assert payload["text"].startswith("<!channel> ROCM P0 · look at the gate agents: ci jobs wait on the gate queue (amd-cpu)")
-    assert "<!channel>" not in payload["blocks"][0]["text"]["text"]
+    payload = render.render(post.message, group="S0ROCMCI")
+    assert payload["text"].startswith("<!subteam^S0ROCMCI> ROCM P0 · look at the gate agents: ci jobs wait on the gate queue (amd-cpu)")
+    assert "subteam" not in payload["blocks"][0]["text"]["text"]
 
 
 def test_hostile_labels_and_log_lines_cannot_mention_or_link() -> None:
     w = World(T)
-    hostile = "<!channel> <@U999> <https://evil.example|click>"
+    hostile = "<!channel> <!subteam^S0EVIL> <@U999> <https://evil.example|click>"
     for i in range(5):
         w.add(job(T + m(3 + i), group=f":amd: (MI300) {hostile}", branch=pr_branch(i), pr=i), log=["~~~ Running commands", "--- Test log", f"FAILED tests/x.py::t - {hostile}", END.format(1)])
     w.run(T + m(12))
     texts = [render.render(a.message)["text"] for _, a in w.actions]
-    assert texts and all("<!channel>" not in t and "<@U999>" not in t and "<https://evil" not in t for t in texts)
+    assert texts and all("<!channel>" not in t and "<!subteam" not in t and "<@U999>" not in t and "<https://evil" not in t for t in texts)
 
 
 def test_rule_m_posts_when_logs_waiting_to_be_read_fail_for_20_minutes() -> None:

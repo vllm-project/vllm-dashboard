@@ -45,6 +45,7 @@ class RocmEvaluationHandler:
         channel: str | None,
         owner: str | None,
         mode: DeliveryMode,
+        group: str | None = None,
     ) -> None:
         self._store = store
         self._sources = sources
@@ -53,6 +54,7 @@ class RocmEvaluationHandler:
         self._cfg = cfg
         self._channel = channel or None
         self._owner = owner or None
+        self._group = group or None
         self._mode = (
             DeliveryMode.LIVE
             if mode is DeliveryMode.LIVE and self._channel
@@ -74,7 +76,11 @@ class RocmEvaluationHandler:
             command=command,
             delta=result.delta,
             intents=render.intents(
-                result.actions, channel=self._channel, mode=self._mode, owner=self._owner
+                result.actions,
+                channel=self._channel,
+                mode=self._mode,
+                owner=self._owner,
+                group=self._group,
             ),
             expected_version=state.state.version,
             now=now,

@@ -136,7 +136,7 @@ _Avoid_: Build, author
 
 **ROCm Alert Thread**:
 One problem's Slack thread in the ROCm channel: a top-level message, then
-replies and in-place edits. It pages `@channel` once when it first reaches
+replies and in-place edits. It mentions `@rocm-ci-maintainers` once when it first reaches
 P0, and again only after it resolves and reopens at P0.
 _Avoid_: Alert, message
 

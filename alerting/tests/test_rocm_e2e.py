@@ -200,7 +200,7 @@ def run_case(case: str) -> list[tuple[str, str, str, str, str]]:
     slack = OrderedSlack(clock)
     handler = RocmEvaluationHandler(
         store=store, sources=sources, rules=RocmRules(), clock=clock, cfg=Config(), channel="C0ROCM",
-        owner="U0OWNER", mode=DeliveryMode.LIVE,
+        owner="U0OWNER", mode=DeliveryMode.LIVE, group="S0ROCMCI",
     )
     runtime = AlertingRuntime(
         executions=executions, outbox=outbox, slack=slack, clock=clock,
@@ -219,7 +219,7 @@ def run_case(case: str) -> list[tuple[str, str, str, str, str]]:
             thread = roots[ts or ""]
         else:
             thread = roots.get(payload.get("thread_ts") or ts or "", "?")
-        flags = ("B" if payload.get("reply_broadcast") else "") + ("@" if "<!channel>" in payload["text"] else "")
+        flags = ("B" if payload.get("reply_broadcast") else "") + ("@" if "<!subteam^S0ROCMCI>" in payload["text"] else "")
         out.append((at.strftime("%m-%d %H:%M"), method, thread, flags, first[:110]))
     return out
 
@@ -240,7 +240,7 @@ def test_the_12_08_gate_outage() -> None:
       P1 on the next tick (21:31), thread `pipeline/credentials`.
     - 21:36:55 the gate step's count reaches 3 and joins that thread as a
       plain reply (21:37); count 5 changes no tier.
-    - 22:40:52 the count reaches 10: the thread's first P0, `@channel` in a
+    - 22:40:52 the count reaches 10: the thread's first P0, the group mention in a
       reply also sent to the channel (22:41).
     - 23:41:49 rule S (no ROCm GPU job of ci started for 2 hours, the last
       main gate job failed at 23:11 and its 30 minutes are over) opens its
@@ -254,8 +254,8 @@ def test_the_12_08_gate_outage() -> None:
         ("12-08 21:01", "post", "T1", "", "ROCM · daily message 2026-12-08: 0 P2 lines"),
         ("12-08 21:31", "post", "T2", "", CREDENTIALS),
         ("12-08 21:37", "reply", "T2", "", ("ROCM P2 · " + GATE_COUNT + "3 pull reque")[:110]),
-        ("12-08 22:41", "reply", "T2", "B@", ("<!channel> ROCM P0 · " + GATE_COUNT + "1")[:110]),
-        ("12-08 23:43", "post", "T3", "@", "<!channel> ROCM P0 · look at agents, queues and the gate: no ROCm GPU job of ci has started"),
+        ("12-08 22:41", "reply", "T2", "B@", ("<!subteam^S0ROCMCI> ROCM P0 · " + GATE_COUNT + "1")[:110]),
+        ("12-08 23:43", "post", "T3", "@", "<!subteam^S0ROCMCI> ROCM P0 · look at agents, queues and the gate: no ROCm GPU job of ci has started"),
         ("12-09 00:05", "post", "T4", "", "ROCM · daily message 2026-12-09: 0 P2 lines"),
         ("12-09 00:31", "reply", "T3", "", "ROCM · Resolved after 0 h 48 min; peak P0; ended: a ROCm GPU job started"),
         ("12-09 00:31", "reply", "T2", "", "ROCM · Resolved after 3 h 0 min; peak P0; ended: 30 minutes without a matching job"),
@@ -290,7 +290,7 @@ def test_the_12_04_gate_queue_stall() -> None:
       `pipeline` thread (tick 00:53).
     - 01:51:10 H joins it as a plain reply ("Nothing is running: the gate
       job of build 107942 has waited ... for an amd-cpu agent"), and at
-      01:52:18 Q passes 120 minutes: P0, `@channel` (both on tick 01:53).
+      01:52:18 Q passes 120 minutes: P0, the group mention (both on tick 01:53).
     - Later incidents are their own messages: never-scheduled gate pods
       (04:35, P2; it stays open while retries of its jobs wait for the
       stalled queue, so the 06:10 pods incident joins it, also sent to the
@@ -308,7 +308,7 @@ def test_the_12_04_gate_queue_stall() -> None:
         ("12-04 00:41", "reply", "T1", "", "ROCM · Resolved after 1 h 10 min; peak P1; ended: no ci job waits 30+ minutes at two scans in a row"),
         ("12-04 00:53", "post", "T4", "", "ROCM P1 · look at the gate agents: ci jobs wait on the gate queue (amd-cpu)"),
         ("12-04 01:53", "reply", "T4", "", "ROCM P1 · look at the gate: main held behind its gate job (1 build)"),
-        ("12-04 01:53", "reply", "T4", "B@", "<!channel> ROCM P0 · look at the gate agents: ci jobs wait on the gate queue (amd-cpu)"),
+        ("12-04 01:53", "reply", "T4", "B@", "<!subteam^S0ROCMCI> ROCM P0 · look at the gate agents: ci jobs wait on the gate queue (amd-cpu)"),
         ("12-04 04:37", "post", "T5", "", "ROCM P2 · " + pods),
         ("12-04 04:59", "post", "T6", "", "ROCM P2 · " + docker),
         ("12-04 05:01", "reply", "T6", "B", "ROCM P1 · " + docker),

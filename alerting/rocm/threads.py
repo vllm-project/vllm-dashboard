@@ -8,7 +8,7 @@ sections 9 and 10:
   the channel on a rise, on a P0 in a thread already at P0, on a reopen at
   P1 or higher, on a new rule-I incident in a still-open thread of its
   class, and on a test group the tests thread does not hold yet;
-- a thread mentions `@channel` when it first reaches P0, and again only
+- a thread mentions @rocm-ci-maintainers when it first reaches P0, and again only
   after it resolves and reopens at P0; every thread decides this alone;
 - a thread resolves 30 quiet minutes after its last episode ended, and
   reopens (same key; for tests, the same group) within 6 hours, except
@@ -519,7 +519,7 @@ class Board:
             title=f.title,
             tier=tier,
             lines=tuple(lines),
-            mention=Mention.CHANNEL if tier is Tier.P0 else Mention.NONE,
+            mention=Mention.GROUP if tier is Tier.P0 else Mention.NONE,
         )
         thread = replace(thread, details={**thread.details, "hash": _hash(replace(message, mention=Mention.NONE))})
         self._put_thread(thread)
@@ -560,7 +560,7 @@ class Board:
             title=f.title,
             tier=tier,
             lines=tuple(f.lines[:_REPLY_LINES]),
-            mention=Mention.CHANNEL if mention else Mention.NONE,
+            mention=Mention.GROUP if mention else Mention.NONE,
         )
 
     def _ensure_live_root(self, thread: ThreadRow) -> ThreadRow:

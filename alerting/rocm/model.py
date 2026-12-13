@@ -572,9 +572,9 @@ Line = tuple[Segment, ...]
 
 class Mention(Enum):
     NONE = "none"
-    # The whole channel: the first P0 of a thread.
-    CHANNEL = "channel"
-    # The configured owner (rule M), never the channel.
+    # The ROCm CI maintainers user group: the first P0 of a thread.
+    GROUP = "group"
+    # The configured owner (rule M), never the group.
     OWNER = "owner"
 
 

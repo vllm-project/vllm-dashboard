@@ -2,7 +2,7 @@
 
 Opt-in: it runs only with `ROCM_SLACK_LIVE_TEST=1` and `SLACK_BOT_TOKEN` set,
 so CI and ordinary runs skip it. It posts through the worker's real delivery
-code to `rocm_slack_channel()`: a P2 root (no `@channel`), a reply also sent
+code to `rocm_slack_channel()`: a P2 root (no group mention), a reply also sent
 to the channel, and an edit in place of the root. It then reads both messages
 back from the channel's history and deletes them.
 

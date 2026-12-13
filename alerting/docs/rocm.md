@@ -95,23 +95,27 @@ threads, episodes, daily messages) and actions:
 | `Reply` | a reply in the root's thread; `broadcast` also sends it to the channel (`reply_broadcast`) | `rocm:<thread>:r<seq>`, `thread_parent` = the root |
 | `Edit` | `chat.update` of the root | `rocm:<thread>:e<seq>`, `edit_of` = the root |
 
-The engine refuses `@channel` on anything below P0.
+The engine refuses the group mention on anything below P0.
 
 ## Slack
 
 - `SLACK_CI_ROCM_ALERT_CHANNEL`: optional override of the channel ID; the
   default is `C0CRPQ4L7FW` (`#rocm-ci-alerts`).
+- `SLACK_CI_ROCM_PAGE_GROUP`: the user group ID (`S…`) of `@rocm-ci-maintainers`,
+  which P0 alerts mention as `<!subteam^ID>`. Unset, P0 alerts show the handle
+  `@rocm-ci-maintainers` as plain text, which notifies nobody. Group members
+  must also be in the channel to see the alerts (it is private).
 - `SLACK_CI_ROCM_OWNER` (optional): a Slack user ID the monitor alert
-  mentions; never the channel.
+  mentions; never the group.
 - The bot (`SLACK_BOT_TOKEN`, `chat:write`) must be invited to the channel.
 - Live check: `ROCM_SLACK_LIVE_TEST=1 SLACK_BOT_TOKEN=... uv run --extra dev pytest
   tests/test_rocm_slack_live.py` posts a P2 message and a thread reply (no
-  `@channel`), edits the first, reads both back from the channel history and
+  group mention), edits the first, reads both back from the channel history and
   deletes them. Reading history needs `groups:history` for a private channel
   (`channels:history` for a public one). Skipped unless both are set.
 - Every message starts with `ROCM P<n> · <title>`, in a header and in
-  `text`. `@channel` (`<!channel>`) goes at the start of `text` and of the
-  first section, never the header, and only on a P0. No payload sets
+  `text`. The group mention (`<!subteam^ID>`) goes at the start of `text` and
+  of the first section, never the header, and only on a P0. No payload sets
   `link_names`.
 - Every Buildkite or pull-request string (job labels, branches, log lines,
   event texts) is escaped, so it cannot mention or link. Links are built
@@ -121,9 +125,8 @@ The engine refuses `@channel` on anything below P0.
   posts top-level without `reply_broadcast`, and an edit is dead-lettered.
   A newer edit of the same message supersedes a pending older one.
 
-Not verified: that `<!channel>` in a `reply_broadcast` reply notifies the
-whole channel, and that the workspace lets the bot use `@channel`. Test both
-in the new channel before going live.
+Not verified: that a group mention in a `reply_broadcast` reply notifies the
+group's members. Test it in the channel before going live.
 
 ## Budgets
 
@@ -187,8 +190,8 @@ store, outbox and dispatcher over four sanitised windows of real history
 
 ## What it does not do yet
 
-- The repeat of an unanswered `@channel` after 60 minutes, which needs a
-  Slack read scope (`channels:history`) the bot does not have.
+- The repeat of an unanswered P0 mention after 60 minutes, which needs a
+  Slack read scope (`groups:history`) the bot may not have.
 - The dashboard-side check of the monitor's last good evaluation.
 - Commit messages in alerts: main's last green and first red commits are
   given as build numbers and links.

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from alerting.commands import ScheduledCommand
 from alerting.daily_summary import CLUSTERS
-from alerting.fast_ci import rocm_slack_channel
+from alerting.fast_ci import rocm_page_group, rocm_slack_channel
 from alerting.ports import Clock, DeliveryMode
 from alerting.postgres import (
     build_daily_summary_runtime,
@@ -209,6 +209,7 @@ def _runtime(
             clock=clock,
             channel=rocm_slack_channel(),
             owner=os.environ.get("SLACK_CI_ROCM_OWNER") or None,
+            group=rocm_page_group(),
             live=delivery_mode is DeliveryMode.LIVE,
         )
     if consumer == "main-ci-analyze":

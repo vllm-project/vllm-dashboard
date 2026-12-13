@@ -7,10 +7,10 @@ Every number below was replayed on nine weeks of `ci` history
 
 ## Tiers
 
-- **P0** posts `@channel`: act now. A thread pages once, when it first
+- **P0** mentions `@rocm-ci-maintainers`: act now. A thread pages once, when it first
   reaches P0, and again only if it resolves and later reopens at P0. Every
   thread decides this alone, even when two threads are about one outage.
-- **P1** is a message without `@channel`: someone should look today.
+- **P1** is a message without a mention: someone should look today.
 - **P2** is a line in the daily message, or, for an infrastructure line, a
   message of its own; nothing is needed now.
 
@@ -33,7 +33,7 @@ Every number below was replayed on nine weeks of `ci` history
 
 1. **Gate step failing:** "Ensure ROCm stack + runtime" or "Build ROCm test
    image" failing on 3, 5 or 10 pull requests or main builds with no pass on
-   any branch in between gives a P2 line, P1, then `@channel`; look at the
+   any branch in between gives a P2 line, P1, then `@rocm-ci-maintainers`; look at the
    pipeline or the image build.
 2. **Zen CPU image failing:** "Build Zen CPU image" has the same counts and
    blocks only the Zen CPU tests (today it is soft-fail, so it cannot fire).
@@ -47,30 +47,30 @@ Every number below was replayed on nine weeks of `ci` history
 5. **Test group red on main:** a GPU test group failing its tests on 3 main
    builds in a row, with no main pass in between, gives P1.
 6. **Many test groups broken:** 10 or more GPU test groups failing on one
-   main build gives `@channel`; look at that main commit.
+   main build gives `@rocm-ci-maintainers`; look at that main commit.
 7. **Infrastructure line:** a job whose log shows a line only
    infrastructure causes (the agent's 403, Docker Hub, DNS, GitHub
    credentials, DPX devices, GPU or driver checks, Hugging Face limits), or
    jobs that keep stopping before their tests with no known line, give a P2
    message at once and P1 when such a job stays failed; 10 such failed jobs
    from 2 or more pull requests or main builds and 2 or more groups give
-   `@channel` (a job not read yet counts only once 3 jobs from 2 groups,
+   `@rocm-ci-maintainers` (a job not read yet counts only once 3 jobs from 2 groups,
    and a job of its own group, show the line; Hugging Face stops at P1).
 8. **Pods that never start:** a day line, a P2 message when a second build
-   is hit, P1 when such a job stays failed, and `@channel` on the same
+   is hit, P1 when such a job stays failed, and `@rocm-ci-maintainers` on the same
    ladder as item 7; look at the pool's Kubernetes nodes or the image.
 9. **Pool not starting jobs:** 10 attempts on one GPU pool, from 2 or more
    builds, each within 30 minutes of the one before, that never start or
    never connect their containers give P1.
 10. **Pool stopped:** a `ci` job on a GPU pool that has waited 2 hours, with
     no job of any pipeline starting on that pool since it became runnable,
-    gives `@channel`.
+    gives `@rocm-ci-maintainers`.
 11. **Agents lost:** jobs on one GPU pool that lose their agent with no
     known cause and stay failed, from 3 different authors or main within 30
     minutes, give P1; 10 such jobs from 2 or more units and 2 or more groups
-    give `@channel`.
+    give `@rocm-ci-maintainers`.
 12. **Gate queue waiting:** a `ci` job on `amd-cpu` waiting more than 60
-    minutes gives P1, more than 120 minutes `@channel`.
+    minutes gives P1, more than 120 minutes `@rocm-ci-maintainers`.
 13. **Main held:** main's "Ensure ROCm stack + runtime" job created 60 or
     more minutes ago and not finished gives P1, never more, with a line
     saying what is probably going on (a later main build passed; the job
@@ -78,12 +78,12 @@ Every number below was replayed on nine weeks of `ci` history
     is doing; it waits for an agent; the step failed).
 14. **Nothing starts:** no ROCm GPU job of `ci` starting for 2 hours, while
     3 builds created in that time have each waited an hour, gives
-    `@channel`; quiet while a gate job of main runs or ended under 30
+    `@rocm-ci-maintainers`; quiet while a gate job of main runs or ended under 30
     minutes ago.
 15. **No agents:** a GPU pool with no agents while a `ci` job has waited 30
-    minutes gives `@channel`.
+    minutes gives `@rocm-ci-maintainers`.
 16. **Under half the agents:** a GPU queue under half its capacity while 3
-    `ci` jobs have waited 30 minutes gives P1, under a quarter `@channel`
+    `ci` jobs have waited 30 minutes gives P1, under a quarter `@rocm-ci-maintainers`
     (queues that mix GPU sizes are skipped).
 17. **Long wait:** a `ci` job on a GPU pool waiting 90 minutes gives P1.
 18. **Monitor down:** no good evaluation for 20 minutes, or logs that wait

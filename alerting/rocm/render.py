@@ -1,10 +1,10 @@
 """Slack rendering of ROCm actions (pure).
 
 The only place ROCm text becomes mrkdwn. Every Buildkite or pull-request
-string is escaped, so `<!channel>`, `<@U…>` or `<https://…|…>` inside a job
+string is escaped, so `<!channel>`, `<!subteam^…>`, `<@U…>` or `<https://…|…>` inside a job
 label, branch or log line shows as text; links are built only from build
-numbers, job uuids and pull-request numbers. `@channel` and the owner
-mention are added here and nowhere else, at the start of `text` (what Slack
+numbers, job uuids and pull-request numbers. The group mention
+(@rocm-ci-maintainers) and the owner mention are added here and nowhere else, at the start of `text` (what Slack
 notifies with) and of the first section; a header cannot mention.
 """
 
@@ -14,7 +14,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from alerting.fast_ci import _slack_escape, _slack_label
+from alerting.fast_ci import ROCM_PAGE_GROUP_HANDLE, _slack_escape, _slack_label
 from alerting.ports import AlertPath, DeliveryMode, DestinationMode, NotificationIntent
 from alerting.rocm import config
 from alerting.rocm.model import (
@@ -42,6 +42,7 @@ TITLE_LIMIT = 300
 _ICONS = {Tier.P0: "🚨", Tier.P1: "⚠️", Tier.P2: "🔹"}
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SLACK_USER = re.compile(r"^[UW][A-Z0-9]{2,}$")
+_SLACK_GROUP = re.compile(r"^S[A-Z0-9]{2,}$")
 
 
 def _one_line(value: str, limit: int) -> str:
@@ -77,15 +78,20 @@ def line(parts: Line) -> str:
     return "".join(segment(part) for part in parts)
 
 
-def _mention(message: Message, owner: str | None) -> str | None:
-    if message.mention is Mention.CHANNEL:
-        return "<!channel>"
+def _mention(message: Message, owner: str | None, group: str | None) -> str | None:
+    if message.mention is Mention.GROUP:
+        if group and _SLACK_GROUP.match(group):
+            return f"<!subteam^{group}>"
+        # Without the group ID the handle is plain text and notifies nobody.
+        return f"@{ROCM_PAGE_GROUP_HANDLE}"
     if message.mention is Mention.OWNER and owner and _SLACK_USER.match(owner):
         return f"<@{owner}>"
     return None
 
 
-def render(message: Message, *, owner: str | None = None) -> dict[str, Any]:
+def render(
+    message: Message, *, owner: str | None = None, group: str | None = None
+) -> dict[str, Any]:
     """A `text` plus Block Kit payload: header, then the body sections."""
     source = f"{SOURCE} {message.tier.value}" if message.tier is not None else SOURCE
     if message.resolved:
@@ -102,7 +108,7 @@ def render(message: Message, *, owner: str | None = None) -> dict[str, Any]:
         section_text = f"{first}\n{body}" if body else first
     text = f"{first}\n{body}" if body else first
     sections = section_blocks(section_text) if section_text.strip() else []
-    mention = _mention(message, owner)
+    mention = _mention(message, owner, group)
     if mention is not None:
         text = f"{mention} {text}"
         if sections:
@@ -118,13 +124,14 @@ def intents(
     channel: str | None,
     mode: DeliveryMode,
     owner: str | None = None,
+    group: str | None = None,
 ) -> list[NotificationIntent]:
     """Outbox intents for actions; without a channel everything is shadow."""
     live = mode is DeliveryMode.LIVE and bool(channel)
     destination = channel if channel else UNSET_DESTINATION
     out: list[NotificationIntent] = []
     for action in actions:
-        payload = render(action.message, owner=owner)
+        payload = render(action.message, owner=owner, group=group)
         thread_parent = edit_of = None
         if isinstance(action, Post):
             payload.update(unfurl_links=False, unfurl_media=False)

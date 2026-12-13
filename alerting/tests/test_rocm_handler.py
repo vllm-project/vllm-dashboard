@@ -155,7 +155,7 @@ class GateCountRules(NoRules):
                     reply_delivery_id(uid, seq),
                     uid,
                     thread.root_delivery_id,
-                    replace(message, mention=Mention.CHANNEL),
+                    replace(message, mention=Mention.GROUP),
                     broadcast=True,
                 ),
                 Edit(edit_delivery_id(uid, edit), uid, thread.root_delivery_id, message),
@@ -188,6 +188,7 @@ class Harness:
             channel=channel,
             owner=None,
             mode=mode,
+            group="S0ROCMCI",
         )
         self.runtime = AlertingRuntime(
             executions=self.executions,
@@ -225,7 +226,7 @@ def test_a_thread_opens_then_pages_in_its_thread_and_edits_its_root() -> None:
     assert "thread_ts" not in root.payload
     assert page.payload["thread_ts"] == "1.000001"
     assert page.payload["reply_broadcast"] is True
-    assert page.payload["text"].startswith("<!channel> ROCM P0 · ")
+    assert page.payload["text"].startswith("<!subteam^S0ROCMCI> ROCM P0 · ")
     assert [(u["ts"], u["payload"]["text"].split("\n")[0]) for u in h.slack.updates] == [
         ("1.000001", "ROCM P0 · look at the pipeline: gate failed 3 times")
     ]

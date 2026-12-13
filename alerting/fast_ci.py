@@ -40,6 +40,10 @@ SLACK_BATCH_SIZE = 8
 ALERTS_SLACK_CHANNEL = "C0ANHBE642Y"
 CI_NOTIFICATIONS_SLACK_CHANNEL = "C0ABTNM9L5U"
 ROCM_ALERTS_SLACK_CHANNEL = "C0CRPQ4L7FW"  # #rocm-ci-alerts
+# The Slack user group ROCm P0 alerts mention. A mention needs the group ID
+# (S...), set by SLACK_CI_ROCM_PAGE_GROUP; until then the handle is shown as
+# plain text and notifies nobody.
+ROCM_PAGE_GROUP_HANDLE = "rocm-ci-maintainers"
 STALE_NOTIFICATION_AGE = timedelta(minutes=30)
 
 
@@ -56,6 +60,11 @@ def infra_slack_channel() -> str:
 def rocm_slack_channel() -> str:
     """The channel ROCm alert intents post to (#rocm-ci-alerts)."""
     return os.environ.get("SLACK_CI_ROCM_ALERT_CHANNEL") or ROCM_ALERTS_SLACK_CHANNEL
+
+
+def rocm_page_group() -> str | None:
+    """The user group ID ROCm P0 alerts mention (@rocm-ci-maintainers), if set."""
+    return os.environ.get("SLACK_CI_ROCM_PAGE_GROUP") or None
 
 
 def full_ci_slack_channel() -> str:

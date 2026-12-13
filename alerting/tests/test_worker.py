@@ -487,12 +487,14 @@ def test_rocm_runtime_reads_its_channel_owner_and_mode(
     else:
         monkeypatch.setenv("SLACK_CI_ROCM_ALERT_CHANNEL", channel)
     monkeypatch.delenv("SLACK_CI_ROCM_OWNER", raising=False)
+    monkeypatch.setenv("SLACK_CI_ROCM_PAGE_GROUP", "S0ROCMCI")
     monkeypatch.setattr(worker, "build_rocm_runtime", fake_build)
 
     worker._runtime("rocm", worker.SystemClock(), mode)
 
     assert captured["channel"] == (channel or "C0CRPQ4L7FW")
     assert captured["owner"] is None
+    assert captured["group"] == "S0ROCMCI"
     assert captured["live"] is live
     assert captured["buildkite_token"] == "bk-token"
 

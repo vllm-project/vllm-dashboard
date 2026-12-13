@@ -499,11 +499,11 @@ def _last_by(items: Iterable[_V], key: Any) -> tuple[_V, ...]:
 
 
 def _check_actions(actions: Sequence[Action]) -> None:
-    """`@channel` only on a P0, and delivery ids never reused in one step."""
+    """The group mention only on a P0, and delivery ids never reused in one step."""
     seen: set[str] = set()
     for action in actions:
-        if action.message.mention is Mention.CHANNEL and action.message.tier is not Tier.P0:
-            raise ValueError(f"{action.delivery_id}: @channel on a message below P0")
+        if action.message.mention is Mention.GROUP and action.message.tier is not Tier.P0:
+            raise ValueError(f"{action.delivery_id}: group mention on a message below P0")
         if action.delivery_id in seen:
             raise ValueError(f"{action.delivery_id}: delivery id used twice")
         seen.add(action.delivery_id)

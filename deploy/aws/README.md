@@ -19,7 +19,7 @@ must be JSON objects whose keys are environment-variable names.
   `DATABRICKS_*` keys are no longer read and can be removed. ROCm CI alerts
   (`alerting/docs/rocm.md`) read the same `BUILDKITE_TOKEN` (which needs
   GraphQL API access for them) and ClickHouse keys, plus the optional
-  `SLACK_CI_ROCM_ALERT_CHANNEL` and `SLACK_CI_ROCM_OWNER`.
+  `SLACK_CI_ROCM_ALERT_CHANNEL`, `SLACK_CI_ROCM_PAGE_GROUP` and `SLACK_CI_ROCM_OWNER`.
 - `GitHubReadOnlySecretArn` supplies `GITHUB_TOKEN`. Use a fine-grained token
   limited to read-only metadata and contents for required repositories. The
   worker must have no repository write permission.

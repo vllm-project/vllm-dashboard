@@ -77,21 +77,31 @@ def test_hostile_strings_cannot_mention_or_link() -> None:
     assert "link_names" not in payload
 
 
-def test_channel_mention_leads_text_and_first_section_never_the_header() -> None:
+def test_group_mention_leads_text_and_first_section_never_the_header() -> None:
     payload = render.render(
-        Message(title="look at the gate", tier=Tier.P0, lines=((Text("x"),),), mention=Mention.CHANNEL)
+        Message(title="look at the gate", tier=Tier.P0, lines=((Text("x"),),), mention=Mention.GROUP),
+        group="S0ROCMCI",
     )
 
-    assert payload["text"].startswith("<!channel> ROCM P0 · look at the gate")
-    assert payload["blocks"][1]["text"]["text"].startswith("<!channel> ")
-    assert "<!channel>" not in payload["blocks"][0]["text"]["text"]
+    assert payload["text"].startswith("<!subteam^S0ROCMCI> ROCM P0 · look at the gate")
+    assert payload["blocks"][1]["text"]["text"].startswith("<!subteam^S0ROCMCI> ")
+    assert "subteam" not in payload["blocks"][0]["text"]["text"]
+    assert "<!channel>" not in str(payload)
     assert payload["blocks"][0]["text"]["text"].startswith("🚨 ")
 
 
 def test_a_mention_without_a_body_gets_its_own_section() -> None:
-    payload = render.render(Message(title="t", tier=Tier.P0, mention=Mention.CHANNEL))
+    payload = render.render(Message(title="t", tier=Tier.P0, mention=Mention.GROUP), group="S0ROCMCI")
 
-    assert payload["blocks"][1]["text"]["text"] == "<!channel>"
+    assert payload["blocks"][1]["text"]["text"] == "<!subteam^S0ROCMCI>"
+
+
+@pytest.mark.parametrize("group", [None, "", "<!channel>", "U0NOTAGROUP"])
+def test_without_a_group_id_the_handle_is_plain_text(group: str | None) -> None:
+    payload = render.render(Message(title="t", tier=Tier.P0, mention=Mention.GROUP), group=group)
+
+    assert payload["text"] == "@rocm-ci-maintainers ROCM P0 · t"
+    assert "<!" not in _all_text(payload)
 
 
 @pytest.mark.parametrize(

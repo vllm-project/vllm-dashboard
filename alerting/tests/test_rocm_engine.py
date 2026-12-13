@@ -422,7 +422,7 @@ def test_stale_spans_are_bad_only_when_buildkite_shows_newer_finishes() -> None:
 
 
 def test_at_channel_below_p0_is_refused() -> None:
-    bad = Post("rocm:x:root", "x", Message(title="t", tier=Tier.P1, mention=Mention.CHANNEL))
+    bad = Post("rocm:x:root", "x", Message(title="t", tier=Tier.P1, mention=Mention.GROUP))
 
     with pytest.raises(ValueError, match="below P0"):
         step(EngineState(), obs(), CFG, RecordingRules(RuleOutcome(actions=(bad,))), live=False)

@@ -576,6 +576,7 @@ def build_rocm_runtime(
     channel: str | None,
     owner: str | None,
     live: bool,
+    group: str | None = None,
 ) -> AlertingRuntime:
     """Wire one ROCm evaluation: Postgres, ClickHouse, Buildkite, the outbox."""
     import psycopg
@@ -620,6 +621,7 @@ def build_rocm_runtime(
         cfg=cfg,
         channel=channel,
         owner=owner,
+        group=group,
         mode=DeliveryMode.LIVE if live else DeliveryMode.SHADOW,
     )
     return AlertingRuntime(

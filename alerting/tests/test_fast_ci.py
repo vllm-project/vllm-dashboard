@@ -610,6 +610,15 @@ def test_rocm_alerts_default_to_their_channel(monkeypatch: Any) -> None:
     assert fast_ci.rocm_slack_channel() == "C0ROCM"
 
 
+def test_rocm_pages_mention_a_group_only_when_its_id_is_set(monkeypatch: Any) -> None:
+    import alerting.fast_ci as fast_ci
+
+    monkeypatch.delenv("SLACK_CI_ROCM_PAGE_GROUP", raising=False)
+    assert fast_ci.rocm_page_group() is None
+    monkeypatch.setenv("SLACK_CI_ROCM_PAGE_GROUP", "S0ROCMCI")
+    assert fast_ci.rocm_page_group() == "S0ROCMCI"
+
+
 def test_infra_alerts_post_where_the_daily_summary_does(monkeypatch: Any) -> None:
     import alerting.fast_ci as fast_ci
 

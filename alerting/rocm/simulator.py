@@ -323,7 +323,7 @@ class World:
             if isinstance(a, Edit) and not edits:
                 continue
             kind = "post" if isinstance(a, Post) else "reply" if isinstance(a, Reply) else "update"
-            flags = ("B" if isinstance(a, Reply) and a.broadcast else "") + ("@" if a.message.mention is Mention.CHANNEL else "")
+            flags = ("B" if isinstance(a, Reply) and a.broadcast else "") + ("@" if a.message.mention is Mention.GROUP else "")
             key = a.delivery_id.split(":", 1)[1].rsplit("#", 2)[0] if ":day:" not in a.delivery_id else "day"
             out.append((t.strftime("%m-%d %H:%M"), kind, key, flags, a.message.tier.value if a.message.tier else None, a.message.title))
         return out
