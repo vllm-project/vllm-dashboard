@@ -101,9 +101,10 @@ The engine refuses the group mention on anything below P0.
 
 - `SLACK_CI_ROCM_ALERT_CHANNEL`: optional override of the channel ID; the
   default is `C0CRPQ4L7FW` (`#rocm-ci-alerts`).
-- `SLACK_CI_ROCM_PAGE_GROUP`: the user group ID (`S…`) of `@rocm-ci-maintainers`,
-  which P0 alerts mention as `<!subteam^ID>`. Unset, P0 alerts show the handle
-  `@rocm-ci-maintainers` as plain text, which notifies nobody. Group members
+- `SLACK_CI_ROCM_PAGE_GROUP`: optional override of the user group ID that P0
+  alerts mention as `<!subteam^ID>`; the default is `S0CRR5R452R`
+  (`@rocm-ci-maintainers`). An ID that is not a Slack group ID leaves the handle
+  as plain text, which notifies nobody. Group members
   must also be in the channel to see the alerts (it is private).
 - `SLACK_CI_ROCM_OWNER` (optional): a Slack user ID the monitor alert
   mentions; never the group.

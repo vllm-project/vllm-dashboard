@@ -40,9 +40,10 @@ SLACK_BATCH_SIZE = 8
 ALERTS_SLACK_CHANNEL = "C0ANHBE642Y"
 CI_NOTIFICATIONS_SLACK_CHANNEL = "C0ABTNM9L5U"
 ROCM_ALERTS_SLACK_CHANNEL = "C0CRPQ4L7FW"  # #rocm-ci-alerts
-# The Slack user group ROCm P0 alerts mention. A mention needs the group ID
-# (S...), set by SLACK_CI_ROCM_PAGE_GROUP; until then the handle is shown as
-# plain text and notifies nobody.
+# The Slack user group ROCm P0 alerts mention; SLACK_CI_ROCM_PAGE_GROUP
+# overrides its ID. Without a valid ID the handle is plain text and notifies
+# nobody.
+ROCM_PAGE_GROUP = "S0CRR5R452R"  # @rocm-ci-maintainers
 ROCM_PAGE_GROUP_HANDLE = "rocm-ci-maintainers"
 STALE_NOTIFICATION_AGE = timedelta(minutes=30)
 
@@ -62,9 +63,9 @@ def rocm_slack_channel() -> str:
     return os.environ.get("SLACK_CI_ROCM_ALERT_CHANNEL") or ROCM_ALERTS_SLACK_CHANNEL
 
 
-def rocm_page_group() -> str | None:
-    """The user group ID ROCm P0 alerts mention (@rocm-ci-maintainers), if set."""
-    return os.environ.get("SLACK_CI_ROCM_PAGE_GROUP") or None
+def rocm_page_group() -> str:
+    """The user group ID ROCm P0 alerts mention (@rocm-ci-maintainers)."""
+    return os.environ.get("SLACK_CI_ROCM_PAGE_GROUP") or ROCM_PAGE_GROUP
 
 
 def full_ci_slack_channel() -> str:
