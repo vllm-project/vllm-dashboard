@@ -24,7 +24,7 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["alerting"]
+packages = ["alerting", "alerting.rocm"]
 package-dir = {alerting = "."}
 
 [tool.setuptools.package-data]

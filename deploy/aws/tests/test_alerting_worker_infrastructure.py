@@ -353,6 +353,7 @@ def test_retention_timer_prunes_daily_without_sensitive_data() -> None:
         ("infra", "infra_scan"),
         ("selector-health", "selector_health_scan"),
         ("selector-health-pr", "selector_health_pr_scan"),
+        ("rocm", "rocm_evaluate"),
     ],
 )
 def test_timer_wake_up_creates_a_minute_stable_reconciliation_command(
@@ -688,3 +689,33 @@ def test_triage_consumers_run_the_triage_module_under_their_own_control() -> Non
     # Hourly: each maintainer's digest goes out at their own local morning
     # (triage.pipeline.DigestHandler picks who is due), the team digest once a day.
     assert "OnCalendar=*-*-* *:00:00 UTC" in read("systemd/alerting-triage-digest.timer")
+
+
+def test_rocm_timer_runs_every_two_minutes_on_odd_minutes_without_sensitive_data() -> None:
+    timer = read("systemd/alerting-rocm.timer")
+    service = read("systemd/alerting-rocm.service")
+
+    # Off Main CI's even minutes; both read Buildkite.
+    assert "OnCalendar=*-*-* *:01/2:00 UTC" in timer
+    assert "OnBootSec=" in timer
+    assert "Persistent=true" in timer
+    assert "Unit=alerting-rocm.service" in timer
+    assert "ExecStart=/opt/alerting/bin/run-worker rocm\n" in service
+    assert "StandardOutput=null" in service
+    assert "StandardError=null" in service
+    assert "TimeoutStartSec=10min" in service
+    for sensitive_name in ("DATABASE_URL", "TOKEN", "PASSWORD", "SLACK"):
+        assert sensitive_name not in service + timer
+
+
+def test_run_worker_maps_rocm_to_its_own_control_path_and_holds_db_timeouts() -> None:
+    assert "  rocm) alert_path=rocm ;;" in read("bin/run-worker")
+    assert '"alerting-rocm.service": (600, DB_TIMEOUTS)' in read("bin/hold-failure")
+
+
+def test_rocm_timer_is_not_enabled_by_the_installer() -> None:
+    """The control reconciler enables it in shadow; install.sh only ships it."""
+    installer = read("install.sh")
+
+    assert "systemd/*.timer /etc/systemd/system/" in installer
+    assert "alerting-rocm" not in installer
