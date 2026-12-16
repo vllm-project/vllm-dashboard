@@ -21,6 +21,7 @@ from alerting.main_ci_analysis import (
     JOB_LOG_BYTE_LIMIT,
     SUMMARY_CHAR_LIMIT,
     BuildkiteJobLogClient,
+    BuildkiteStackErrorClient,
     MainCIAnalysisHandler,
     MainCIAnalysisTarget,
     MainCIJobAnalysis,
@@ -85,6 +86,19 @@ class FixtureLogs:
     def job_log_text(self, *, build_number: int, job_id: str) -> str:
         self.calls.append((build_number, job_id))
         return self.text
+
+
+class FixtureStackErrors:
+    def __init__(self, detail: str | None = "pod stayed Pending") -> None:
+        self.detail = detail
+        self.fail = False
+        self.calls: list[tuple[int, str]] = []
+
+    def stack_error_detail(self, *, build_number: int, job_id: str) -> str | None:
+        self.calls.append((build_number, job_id))
+        if self.fail:
+            raise AnalyzerError("scripted job list failure")
+        return self.detail
 
 
 class FixtureGitHub:
@@ -225,6 +239,71 @@ def test_open_alert_is_analyzed_and_the_sidecar_row_is_stored() -> None:
     assert analysis.analyzed_failure_job_id == "job-101-failed"
     assert analysis.classification == "infra"
     assert analysis.model_version == "moonshotai/Kimi-K3"
+
+
+def stack_error_fixture(
+    log_text: str,
+) -> tuple[
+    AlertingRuntime,
+    InMemoryMainCIAnalysisStore,
+    FixtureStackErrors,
+    FixtureRunner,
+]:
+    clock = FixedClock(START)
+    executions = InMemoryAutomationExecutionStore()
+    main_ci = InMemoryMainCIStore(executions=executions, outbox=InMemoryOutboxStore())
+    store = InMemoryMainCIAnalysisStore(main_ci=main_ci)
+    stack_errors = FixtureStackErrors()
+    runner = FixtureRunner()
+    runtime = AlertingRuntime(
+        executions=executions,
+        outbox=InMemoryOutboxStore(),
+        slack=RecordingSlackPort(),
+        clock=clock,
+        handlers={
+            "main_ci_analyze": MainCIAnalysisHandler(
+                store=store,
+                logs=FixtureLogs(log_text),
+                stack_errors=stack_errors,
+                github=FixtureGitHub(),
+                runner=runner,
+                clock=clock,
+                model_version="moonshotai/Kimi-K3",
+            )
+        },
+    )
+    seed_alert(main_ci, executions)
+    return runtime, store, stack_errors, runner
+
+
+def test_job_with_no_log_gets_the_stack_error_detail_in_its_context() -> None:
+    runtime, store, stack_errors, runner = stack_error_fixture("\n")
+
+    analyze(runtime)
+
+    assert stack_errors.calls == [(101, "job-101-failed")]
+    failure = runner.runs[0]["context"]["failure"]
+    assert failure["stack_error_detail"] == "pod stayed Pending"
+    assert len(store.analyses()) == 1
+
+
+def test_job_with_a_log_is_not_looked_up_for_a_stack_error() -> None:
+    runtime, _, stack_errors, runner = stack_error_fixture("log tail with the error")
+
+    analyze(runtime)
+
+    assert stack_errors.calls == []
+    assert "stack_error_detail" not in runner.runs[0]["context"]["failure"]
+
+
+def test_failed_stack_error_lookup_still_analyzes_the_alert() -> None:
+    runtime, store, stack_errors, runner = stack_error_fixture("")
+    stack_errors.fail = True
+
+    analyze(runtime)
+
+    assert "stack_error_detail" not in runner.runs[0]["context"]["failure"]
+    assert len(store.analyses()) == 1
 
 
 def test_current_analysis_is_not_recomputed() -> None:
@@ -575,3 +654,63 @@ def test_job_log_client_rejects_a_chunked_log_cut_short_by_the_connection(
             b"64\r\nshort",
             headers=b"Transfer-Encoding: chunked",
         )
+
+
+def _fetch_stack_error(
+    monkeypatch: pytest.MonkeyPatch, payload: Any, *, job_id: str = "job-1"
+) -> str | None:
+    requests: list[urllib.request.Request] = []
+
+    def urlopen(request: urllib.request.Request, **_: Any) -> io.BytesIO:
+        requests.append(request)
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    detail = BuildkiteStackErrorClient().stack_error_detail(
+        build_number=101, job_id=job_id
+    )
+    (request,) = requests
+    assert request.full_url == "https://buildkite.com/vllm/ci/builds/101/data/jobs.json"
+    assert request.get_header("Authorization") is None
+    return detail
+
+
+def test_stack_error_client_returns_the_detail_of_the_named_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "records": [
+            {"id": "job-0", "stack_error_detail": "another job's reason"},
+            {
+                "id": "job-1",
+                "stack_error_detail": "The pod has been in Pending state for "
+                "3h0m0s without starting.\n",
+            },
+        ]
+    }
+
+    assert _fetch_stack_error(monkeypatch, payload) == (
+        "The pod has been in Pending state for 3h0m0s without starting."
+    )
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [{"id": "job-1", "stack_error_detail": None}],
+        [{"id": "job-1"}],
+        [{"id": "job-0", "stack_error_detail": "another job's reason"}],
+        [],
+    ],
+)
+def test_stack_error_client_returns_none_without_a_detail_for_the_job(
+    monkeypatch: pytest.MonkeyPatch, records: list[dict[str, Any]]
+) -> None:
+    assert _fetch_stack_error(monkeypatch, {"records": records}) is None
+
+
+def test_stack_error_client_rejects_a_job_list_without_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(AnalyzerError, match="has no records"):
+        _fetch_stack_error(monkeypatch, {"error": "not found"})

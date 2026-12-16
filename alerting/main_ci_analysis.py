@@ -49,6 +49,10 @@ JOB_LOG_CHAR_LIMIT = 200_000
 # run to hundreds of MB, so the whole body must never be held in memory.
 JOB_LOG_BYTE_LIMIT = 4 * JOB_LOG_CHAR_LIMIT
 _JOB_LOG_CHUNK_BYTES = 1 << 20
+# A stack reports why it failed a job in at most 4 KB of text.
+STACK_ERROR_DETAIL_CHAR_LIMIT = 4096
+# The build's job list is about 8 MB for a nightly; refuse anything far larger.
+_BUILD_JOBS_BYTE_LIMIT = 64 << 20
 SUMMARY_CHAR_LIMIT = 1000
 ACTION_CHAR_LIMIT = 300
 
@@ -109,6 +113,12 @@ class BuildkiteJobLogPort(Protocol):
     def job_log_text(self, *, build_number: int, job_id: str) -> str: ...
 
 
+class BuildkiteStackErrorPort(Protocol):
+    def stack_error_detail(self, *, build_number: int, job_id: str) -> str | None:
+        """Why the agent stack failed a job that never ran, when it said."""
+        ...
+
+
 class MainCIAnalysisStore(Protocol):
     def pending_main_ci_analyses(self, *, limit: int) -> list[MainCIAnalysisTarget]:
         """Open alerts with no analysis for their latest failure, newest first."""
@@ -166,6 +176,64 @@ class BuildkiteJobLogClient:
         return _ANSI_ESCAPE.sub("", tail.decode("utf-8", errors="replace"))
 
 
+class BuildkiteStackErrorClient:
+    """Read-only fetch of the reason an agent stack gave for failing a job.
+
+    A job the stack fails before an agent starts (`signal_reason` of
+    `stack_error`) has an empty log. The stack's own explanation, such as the
+    Kubernetes scheduler message for a pod that stayed Pending, is shown on the
+    build page but is not in the REST or GraphQL job object. It is in the job
+    list the public build page loads, read here without credentials.
+    """
+
+    def __init__(self, *, org: str = "vllm", pipeline: str = "ci") -> None:
+        self._org = org
+        self._pipeline = pipeline
+
+    def stack_error_detail(self, *, build_number: int, job_id: str) -> str | None:
+        url = (
+            f"https://buildkite.com/{self._org}/{self._pipeline}"
+            f"/builds/{build_number}/data/jobs.json"
+        )
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "vllm-ci-alerting/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                body = response.read(_BUILD_JOBS_BYTE_LIMIT + 1)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            raise AnalyzerError(
+                f"Buildkite job list fetch failed for build {build_number}: {exc}"
+            ) from exc
+        if len(body) > _BUILD_JOBS_BYTE_LIMIT:
+            raise AnalyzerError(
+                f"Buildkite job list for build {build_number} is too large"
+            )
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            raise AnalyzerError(
+                f"Buildkite job list for build {build_number} is not JSON: {exc}"
+            ) from exc
+        records = payload.get("records") if isinstance(payload, dict) else None
+        if not isinstance(records, list):
+            raise AnalyzerError(
+                f"Buildkite job list for build {build_number} has no records"
+            )
+        for record in records:
+            if isinstance(record, dict) and record.get("id") == job_id:
+                detail = record.get("stack_error_detail")
+                if isinstance(detail, str) and detail.strip():
+                    detail = _ANSI_ESCAPE.sub("", detail).strip()
+                    return detail[:STACK_ERROR_DETAIL_CHAR_LIMIT]
+                return None
+        return None
+
+
 def _task_prompt(target: MainCIAnalysisTarget) -> str:
     return (
         "Analyze this Main CI failure alert. Read context.json for the alert "
@@ -179,8 +247,19 @@ def _task_prompt(target: MainCIAnalysisTarget) -> str:
 
 
 def _context_payload(
-    target: MainCIAnalysisTarget, pr: PullRequestRef | None
+    target: MainCIAnalysisTarget,
+    pr: PullRequestRef | None,
+    stack_error_detail: str | None = None,
 ) -> dict[str, Any]:
+    failure: dict[str, Any] = {
+        "buildkite_job_id": target.failure_job_id,
+        "build_number": target.failure_build_number,
+        "build_url": target.failure_build_url,
+        "job_url": target.failure_job_url,
+        "commit_sha": target.failure_commit_sha,
+    }
+    if stack_error_detail is not None:
+        failure["stack_error_detail"] = stack_error_detail
     return {
         "alert_id": target.alert_id,
         "job_key": target.job_key,
@@ -188,13 +267,7 @@ def _context_payload(
         "opened_at": target.opened_at.isoformat(),
         "last_failed_at": target.last_failed_at.isoformat(),
         "failure_count": target.failure_count,
-        "failure": {
-            "buildkite_job_id": target.failure_job_id,
-            "build_number": target.failure_build_number,
-            "build_url": target.failure_build_url,
-            "job_url": target.failure_job_url,
-            "commit_sha": target.failure_commit_sha,
-        },
+        "failure": failure,
         "pull_request": (
             {"number": pr.number, "url": pr.url, "title": pr.title}
             if pr is not None
@@ -320,9 +393,11 @@ class MainCIAnalysisHandler:
         clock: Clock,
         model_version: str,
         analyses_per_tick: int = ANALYSES_PER_TICK,
+        stack_errors: BuildkiteStackErrorPort | None = None,
     ) -> None:
         self._store = store
         self._logs = logs
+        self._stack_errors = stack_errors
         self._github = github
         self._runner = runner
         self._clock = clock
@@ -355,10 +430,15 @@ class MainCIAnalysisHandler:
         except Exception:  # noqa: BLE001 — PR context is supplementary
             pull_request = None
 
+        stack_error_detail = self._stack_error_detail(target, log_text)
+
         with tempfile.TemporaryDirectory(prefix="main-ci-analysis-") as tmp:
             workdir = Path(tmp)
             (workdir / CONTEXT_FILE).write_text(
-                json.dumps(_context_payload(target, pull_request), indent=2)
+                json.dumps(
+                    _context_payload(target, pull_request, stack_error_detail),
+                    indent=2,
+                )
             )
             (workdir / JOB_LOG_FILE).write_text(log_text)
             self._runner.run(
@@ -371,3 +451,18 @@ class MainCIAnalysisHandler:
                 log_text=log_text,
             )
         self._store.commit_main_ci_analysis(analysis=analysis, now=self._clock.now())
+
+    def _stack_error_detail(
+        self, target: MainCIAnalysisTarget, log_text: str
+    ) -> str | None:
+        # Only a job that never ran has an empty log, and only then is the
+        # stack's reason the evidence; a job with output is read from its log.
+        if self._stack_errors is None or log_text.strip():
+            return None
+        try:
+            return self._stack_errors.stack_error_detail(
+                build_number=target.failure_build_number,
+                job_id=target.failure_job_id,
+            )
+        except Exception:  # noqa: BLE001 — the detail is supplementary
+            return None
