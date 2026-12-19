@@ -196,6 +196,24 @@ def test_run_worker_maps_selector_consumers_to_their_own_control_path() -> None:
     assert "selector-health|selector-health-pr) alert_path=selector ;;" in runner
 
 
+def test_pr_security_timer_and_service_run_every_two_minutes() -> None:
+    timer = read("systemd/alerting-pr-security.timer")
+    service = read("systemd/alerting-pr-security.service")
+    runner = read("bin/run-worker")
+
+    assert "OnCalendar=*-*-* *:00/2:00 UTC" in timer
+    assert "Persistent=true" in timer
+    assert "Unit=alerting-pr-security.service" in timer
+    assert "run-worker pr-security\n" in service
+    assert "ReadWritePaths=/run/alerting" in service
+    assert "StandardOutput=null" in service
+    assert "StandardError=null" in service
+    assert "OnFailure=alerting-failure-notify@%n.service" in service
+    assert "pr-security) alert_path=pr-security ;;" in runner
+    for sensitive_name in ("DATABASE_URL", "TOKEN", "PASSWORD", "ANTHROPIC_API_KEY"):
+        assert sensitive_name not in service + timer
+
+
 def test_main_ci_analysis_timer_runs_every_ten_minutes() -> None:
     timer = read("systemd/alerting-main-ci-analysis.timer")
 

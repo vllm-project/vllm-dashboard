@@ -20,6 +20,7 @@ from alerting.postgres import (
     build_main_ci_analysis_runtime,
     build_main_ci_backstop_runtime,
     build_main_ci_runtime,
+    build_pr_security_runtime,
     build_selector_health_runtime,
 )
 from alerting.runtime import AlertingRuntime, ProcessStatus
@@ -218,6 +219,42 @@ def _runtime(
             slack=_slack(),
             clock=clock,
         )
+    if consumer == "pr-security":
+        alert_channel = (
+            os.environ.get("SLACK_PR_SECURITY_ALERT_CHANNEL")
+            or os.environ.get("SLACK_CI_ALERT_CHANNEL")
+            or _required_environment("ALERTING_FAILURE_SLACK_DESTINATION")
+        )
+        review_channel = (
+            os.environ.get("SLACK_PR_SECURITY_REVIEW_CHANNEL")
+            or _required_environment("ALERTING_FAILURE_SLACK_DESTINATION")
+        )
+        return build_pr_security_runtime(
+            database_url=database_url,
+            github_token=(
+                os.environ.get("GITHUB_PR_SECURITY_TOKEN")
+                or _required_environment("GITHUB_TOKEN")
+            ),
+            buildkite_token=_required_environment("BUILDKITE_TOKEN"),
+            buildkite_write_token=os.environ.get("BUILDKITE_PR_SECURITY_WRITE_TOKEN"),
+            anthropic_api_key=_required_environment("ANTHROPIC_API_KEY"),
+            anthropic_model=os.environ.get(
+                "ANTHROPIC_PR_SECURITY_MODEL", "claude-opus-5-5"
+            ),
+            anthropic_effort=os.environ.get(
+                "ANTHROPIC_PR_SECURITY_EFFORT", "medium"
+            ),
+            anthropic_base_url=os.environ.get(
+                "ANTHROPIC_BASE_URL", "https://api.anthropic.com"
+            ),
+            alert_channel=alert_channel,
+            review_channel=review_channel,
+            slack=_slack(),
+            clock=clock,
+            delivery_mode=delivery_mode,
+            watched_repos_raw=os.environ.get("PR_SECURITY_WATCHED_REPOS"),
+            watched_pipelines_raw=os.environ.get("PR_SECURITY_WATCHED_PIPELINES"),
+        )
     raise ValueError(f"unknown consumer: {consumer}")
 
 
@@ -236,6 +273,7 @@ def scheduled_command(consumer: str, target_time: datetime) -> ScheduledCommand:
         "daily-summary": "daily_summary",
         "selector-health": "selector_health_scan",
         "selector-health-pr": "selector_health_pr_scan",
+        "pr-security": "pr_security_scan",
     }
     try:
         command_type = command_types[consumer]
@@ -258,6 +296,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         "daily-summary",
         "selector-health",
         "selector-health-pr",
+        "pr-security",
     }:
         return 2
 

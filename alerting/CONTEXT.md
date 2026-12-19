@@ -115,3 +115,28 @@ recorder, or the selector itself. It opens on the first breaching
 observation and resolves on the first healthy one, so it is one Slack
 message edited in place.
 _Avoid_: Coverage alert
+
+**Risk Gate**:
+The deterministic pre-filter over author trust, touched CI or execution paths,
+and hard malicious signatures that decides whether a pull request head is
+skipped or sent for security verification.
+_Avoid_: Filter, allowlist, path check
+
+**PR Security Verdict**:
+The classification of one pull request head: `Benign`, `Needs Review`
+(uncertain or oversized diff routed quietly), or `Confirmed Attack` (eligible
+for automated enforcement and high-priority alerting). Each new head receives
+its own verdict rather than inheriting a permanent mark.
+_Avoid_: Flag, threat mark, score
+
+**Buildkite Abuse Signal**:
+An observation on an active Buildkite build classified as either hard evidence
+(eligible for automatic cancellation) or a soft anomaly (routed for quiet
+review without cancelling the build).
+_Avoid_: Build alert, pipeline flag
+
+**Maintainer Allowlist**:
+A durable override recorded when a repository maintainer or organization member
+reopens an auto-closed pull request, preventing further automated enforcement
+on that pull request.
+_Avoid_: Clear threat, ignore list

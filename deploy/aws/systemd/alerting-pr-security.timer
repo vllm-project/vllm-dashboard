@@ -1,0 +1,13 @@
+[Unit]
+Description=Schedule PR and Buildkite security scans every two minutes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* *:00/2:00 UTC
+Persistent=true
+AccuracySec=30s
+RandomizedDelaySec=0
+Unit=alerting-pr-security.service
+
+[Install]
+WantedBy=timers.target
