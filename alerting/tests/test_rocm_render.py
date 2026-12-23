@@ -105,9 +105,15 @@ def test_without_a_group_id_the_handle_is_plain_text(group: str | None) -> None:
 
 
 @pytest.mark.parametrize(
-    ("owner", "expected"), [("U0OWNER1", "<@U0OWNER1> "), ("<!channel>", ""), (None, "")]
+    ("owner", "expected"),
+    [
+        ("U0OWNER1", "<@U0OWNER1> "),
+        ("S0CRR5R452R", "<!subteam^S0CRR5R452R> "),
+        ("<!channel>", ""),
+        (None, ""),
+    ],
 )
-def test_the_owner_mention_needs_a_slack_user_id(owner: str | None, expected: str) -> None:
+def test_the_owner_mention_needs_a_slack_user_or_group_id(owner: str | None, expected: str) -> None:
     payload = render.render(
         Message(title="monitor down", tier=Tier.P1, mention=Mention.OWNER), owner=owner
     )

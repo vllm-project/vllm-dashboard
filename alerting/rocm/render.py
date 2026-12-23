@@ -84,8 +84,11 @@ def _mention(message: Message, owner: str | None, group: str | None) -> str | No
             return f"<!subteam^{group}>"
         # Without the group ID the handle is plain text and notifies nobody.
         return f"@{ROCM_PAGE_GROUP_HANDLE}"
-    if message.mention is Mention.OWNER and owner and _SLACK_USER.match(owner):
-        return f"<@{owner}>"
+    if message.mention is Mention.OWNER and owner:
+        if _SLACK_USER.match(owner):
+            return f"<@{owner}>"
+        if _SLACK_GROUP.match(owner):
+            return f"<!subteam^{owner}>"
     return None
 
 

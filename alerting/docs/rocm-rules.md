@@ -87,8 +87,8 @@ Every number below was replayed on nine weeks of `ci` history
     (queues that mix GPU sizes are skipped).
 17. **Long wait:** a `ci` job on a GPU pool waiting 90 minutes gives P1.
 18. **Monitor down:** no good evaluation for 20 minutes, or logs that wait
-    to be read failing to load for 20 minutes, gives a P1 that mentions the
-    owner (`SLACK_CI_ROCM_OWNER`), never the channel.
+    to be read failing to load for 20 minutes, gives a P1 that mentions
+    `@rocm-ci-maintainers` (`SLACK_CI_ROCM_OWNER` can name a user or another group).
 19. **Out of the ordinary:** unusual signs that need nothing now each get a
     P2 line in the daily message: a group's first count of 3, bursts of lost
     agents, GPU faults from several authors, a node that keeps losing jobs,

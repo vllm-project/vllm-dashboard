@@ -106,8 +106,9 @@ The engine refuses the group mention on anything below P0.
   (`@rocm-ci-maintainers`). An ID that is not a Slack group ID leaves the handle
   as plain text, which notifies nobody. Group members
   must also be in the channel to see the alerts (it is private).
-- `SLACK_CI_ROCM_OWNER` (optional): a Slack user ID the monitor alert
-  mentions; never the group.
+- `SLACK_CI_ROCM_OWNER` (optional): who the monitor alert mentions, a Slack
+  user ID (`U…`) or user group ID (`S…`); the default is the
+  `@rocm-ci-maintainers` group.
 - The bot (`SLACK_BOT_TOKEN`, `chat:write`) must be invited to the channel.
 - Live check: `ROCM_SLACK_LIVE_TEST=1 SLACK_BOT_TOKEN=... uv run --extra dev pytest
   tests/test_rocm_slack_live.py` posts a P2 message and a thread reply (no
