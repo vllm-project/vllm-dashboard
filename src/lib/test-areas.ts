@@ -1,4 +1,5 @@
 import yaml from "js-yaml";
+import snapshot from "./test-areas.snapshot.json";
 
 import { githubHeaders } from "./github";
 
@@ -334,15 +335,11 @@ export function isSoftFailJob(
   return matchesJobName(jobName, matcher);
 }
 
-// Build static mapping immediately — no async, no network
-const STATIC_MAPPING = buildTestAreaMapping([]);
-const STATIC_OPTIONAL_MATCHER = buildOptionalJobMatcher([]);
-const STATIC_SOFT_FAIL_MATCHER = buildSoftFailJobMatcher([]);
-
-let cachedMapping: TestAreaMapping = STATIC_MAPPING;
-let cachedOptionalMatcher: OptionalJobMatcher = STATIC_OPTIONAL_MATCHER;
-let cachedSoftFailMatcher: SoftFailJobMatcher = STATIC_SOFT_FAIL_MATCHER;
-let cachedAreas: TestArea[] = [];
+// Keep the build-time roster available until a live refresh succeeds.
+let cachedAreas: TestArea[] = snapshot;
+let cachedMapping = buildTestAreaMapping(cachedAreas);
+let cachedOptionalMatcher = buildOptionalJobMatcher(cachedAreas);
+let cachedSoftFailMatcher = buildSoftFailJobMatcher(cachedAreas);
 let cacheExpiry = 0;
 let refreshPromise: Promise<void> | null = null;
 const commitMappings = new Map<
@@ -480,7 +477,7 @@ export function discoverGroupYamlPaths(
     .sort();
 }
 
-async function fetchTestAreas(): Promise<TestArea[]> {
+export async function fetchTestAreas(): Promise<TestArea[]> {
   const treeResponse = await fetch(
     `${GITHUB_API_BASE}/git/trees/${MAIN_REF}?recursive=1`,
     { headers: githubHeaders() },
@@ -524,7 +521,9 @@ async function fetchTestAreas(): Promise<TestArea[]> {
   if (groupPaths.length === 0) {
     throw new Error("No configured Buildkite group YAML files found");
   }
-  return fetchAreas(MAIN_REF, groupPaths);
+  const areas = await fetchAreas(MAIN_REF, groupPaths);
+  if (!areas.length) throw new Error("No valid Buildkite test areas found");
+  return areas;
 }
 
 async function fetchChangedTestAreas(commit: string): Promise<TestArea[]> {

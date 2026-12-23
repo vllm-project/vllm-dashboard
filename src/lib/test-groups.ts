@@ -48,7 +48,7 @@ export function getTestGroup(jobName: string, mapping: TestAreaMapping): string 
   // Filter out infrastructure steps (docker builds, bootstrap, etc.)
   if (jobName.startsWith(":docker:") || jobName === "bootstrap") return null;
 
-  return null;
+  return "Uncategorized";
 }
 
 // --- Parametrized test grouping and search (Tests page) ---
