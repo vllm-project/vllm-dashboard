@@ -71,6 +71,12 @@ def test_expected_tables_are_created() -> None:
         "alerting_selector_run_components",
         "alerting_selector_decisions",
         "alerting_selector_alerts",
+        "alerting_rocm_attempts",
+        "alerting_rocm_group_results",
+        "alerting_rocm_threads",
+        "alerting_rocm_episodes",
+        "alerting_rocm_day_messages",
+        "alerting_rocm_state",
         "force_merge_records",
         "gpu_allocations",
     }
@@ -562,6 +568,28 @@ def test_cli_reports_apply_lock_failure_without_traceback(
     assert runner.main(["--apply", "--confirm-target", target]) == 1
     error = capsys.readouterr().err
     assert "migration failed: another migration process" in error
+
+
+def test_rocm_schema_threads_the_outbox_and_locks_down_its_tables() -> None:
+    sql = (MIGRATIONS_DIR / "0054_rocm_alerts.sql").read_text()
+
+    assert "'fast_ci', 'full_ci', 'main_ci', 'infra', 'selector', 'triage', 'rocm'" in sql
+    assert "ADD COLUMN IF NOT EXISTS thread_parent text" in sql
+    assert "ADD COLUMN IF NOT EXISTS edit_of text" in sql
+    # One open episode per rule and subject; logs are never stored whole.
+    assert "ON alerting_rocm_episodes (rule, subject)\n    WHERE status = 'open'" in sql
+    assert "CHECK (length(line) <= 300)" in sql
+    assert "CHECK (id = 1)" in sql
+    for table in (
+        "alerting_rocm_attempts",
+        "alerting_rocm_group_results",
+        "alerting_rocm_threads",
+        "alerting_rocm_episodes",
+        "alerting_rocm_day_messages",
+        "alerting_rocm_state",
+    ):
+        assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY" in sql
+        assert f"public.{table}" in sql.split("protected_tables constant text :=")[1]
 
 
 def test_gpu_allocations_schema_keys_by_host_gpu_and_locks_down_api_roles() -> None:
