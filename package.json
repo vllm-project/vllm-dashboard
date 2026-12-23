@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "dev:triage": "TRIAGE_ENABLED=1 TRIAGE_DEV_LOGIN=khluu TRIAGE_DEV_FIXTURES=1 next dev",
+    "prebuild": "tsx scripts/snapshot-test-areas.ts",
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
