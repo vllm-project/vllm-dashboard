@@ -639,8 +639,8 @@ def edit_delivery_id(thread_uid: str, seq: int) -> str:
     return f"rocm:{thread_uid}:e{seq:05d}"
 
 
-def day_root_delivery_id(day: date) -> str:
-    return f"rocm:day:{day.isoformat()}:root"
+def day_root_delivery_id(day: date, generation: int = 0) -> str:
+    return root_delivery_id(f"day:{day.isoformat()}", generation)
 
 
 def day_edit_delivery_id(day: date, seq: int) -> str:

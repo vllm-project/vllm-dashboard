@@ -711,16 +711,21 @@ class Board:
                         self.days[day] = replace(row, lines=tuple(lines))
                         self._day_edited = True
                     else:
-                        self._edit_day(replace(row, lines=tuple(lines)), dict(row.summary or {}))
+                        self._write_day(replace(row, lines=tuple(lines)), dict(row.summary or {}))
                 break
 
-    def _edit_day(self, row: DayMessageRow, summary: dict[str, Any]) -> None:
-        seq = row.edit_seq + 1
-        self.days[row.day] = replace(row, summary=summary, edit_seq=seq)
+    def _write_day(self, row: DayMessageRow, summary: dict[str, Any], *, new: bool = False) -> None:
         message = self._day_message(row.day, list(row.lines), summary)
-        self.actions.append(
-            Edit(day_edit_delivery_id(row.day, seq), f"rocm:day:{row.day.isoformat()}", row.root_delivery_id, message)
-        )
+        ref = f"rocm:day:{row.day.isoformat()}"
+        promote = self.live and row.root_mode == "shadow"
+        if promote:
+            row = replace(row, root_mode="live", root_delivery_id=day_root_delivery_id(row.day, 1))
+        if new or promote:
+            self.actions.append(Post(row.root_delivery_id, ref, message))
+        else:
+            row = replace(row, edit_seq=row.edit_seq + 1)
+            self.actions.append(Edit(day_edit_delivery_id(row.day, row.edit_seq), ref, row.root_delivery_id, message))
+        self.days[row.day] = replace(row, summary=summary)
         self._days_changed.add(row.day)
 
     def _flush_day(self) -> None:
@@ -745,28 +750,20 @@ class Board:
         need_summary = due and "yesterday" not in summary
         if need_summary:
             summary["yesterday"] = self._yesterday(today)
-        if not added and not need_summary:
+        promote = self.live and row is not None and row.root_mode == "shadow"
+        if not added and not need_summary and not promote:
             return
         summary["ids"] = ids[-500:]
         summary["at"] = {k: v for k, v in at.items() if k in set(summary["ids"])}
-        message = self._day_message(today, lines, summary)
         if row is None:
-            root = day_root_delivery_id(today)
-            self.days[today] = DayMessageRow(
+            row = DayMessageRow(
                 day=today,
-                root_delivery_id=root,
+                root_delivery_id=day_root_delivery_id(today),
                 root_mode="live" if self.live else "shadow",
-                lines=tuple(lines),
-                summary=summary,
             )
-            self.actions.append(Post(root, f"rocm:day:{today.isoformat()}", message))
+            self._write_day(replace(row, lines=tuple(lines)), summary, new=True)
         else:
-            seq = row.edit_seq + 1
-            self.days[today] = replace(row, lines=tuple(lines), summary=summary, edit_seq=seq)
-            self.actions.append(
-                Edit(day_edit_delivery_id(today, seq), f"rocm:day:{today.isoformat()}", row.root_delivery_id, message)
-            )
-        self._days_changed.add(today)
+            self._write_day(replace(row, lines=tuple(lines)), summary)
 
     def _yesterday(self, today: date) -> dict[str, Any]:
         day = today - timedelta(days=1)

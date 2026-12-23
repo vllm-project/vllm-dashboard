@@ -431,25 +431,29 @@ class RocmRules:
         )
         actions: list[Action] = []
         threads: list[ThreadRow] = []
-        if reasons and thread is None:
-            uid = f"monitor#{now:%Y%m%dT%H%M}"
+        if reasons and (thread is None or (ev.live and thread.root_mode == "shadow")):
+            uid = thread.thread_uid if thread else f"monitor#{now:%Y%m%dT%H%M}"
             message = Message(
                 title="look at the ROCm alert worker: nothing is being checked",
                 tier=Tier.P1,
                 lines=tuple(text(r) for r in reasons),
                 mention=Mention.OWNER,
             )
-            thread = ThreadRow(
-                thread_uid=uid,
-                thread_key="monitor",
-                subject="monitor",
-                status=ThreadStatus.OPEN,
-                tier=Tier.P1,
-                peak_tier=Tier.P1,
-                opened_at=now,
-                root_delivery_id=root_delivery_id(uid),
-                root_mode="live" if ev.live else "shadow",
-            )
+            if thread is None:
+                thread = ThreadRow(
+                    thread_uid=uid,
+                    thread_key="monitor",
+                    subject="monitor",
+                    status=ThreadStatus.OPEN,
+                    tier=Tier.P1,
+                    peak_tier=Tier.P1,
+                    opened_at=now,
+                    root_delivery_id=root_delivery_id(uid),
+                    root_mode="live" if ev.live else "shadow",
+                )
+            else:
+                # Keep the original outage start but use a fresh outbox id.
+                thread = replace(thread, root_mode="live", root_delivery_id=root_delivery_id(uid, 1))
             threads.append(thread)
             actions.append(Post(thread.root_delivery_id, f"rocm:{uid}", message))
             d["thread"] = uid
@@ -462,19 +466,21 @@ class RocmRules:
                 reply_seq=thread.reply_seq + 1,
             )
             threads.append(resolved)
-            took = minutes(now - thread.opened_at)
-            actions.append(
-                _edit(
-                    resolved,
-                    Message(
-                        title="resolved: the ROCm alert worker evaluates again",
-                        tier=Tier.P1,
-                        lines=(text(f"Resolved after {took} min."),),
-                        resolved=True,
-                    ),
+            # A shadow-only outage has no Slack root to resolve.
+            if not ev.live or thread.root_mode == "live":
+                took = minutes(now - thread.opened_at)
+                actions.append(
+                    _edit(
+                        resolved,
+                        Message(
+                            title="resolved: the ROCm alert worker evaluates again",
+                            tier=Tier.P1,
+                            lines=(text(f"Resolved after {took} min."),),
+                            resolved=True,
+                        ),
+                    )
                 )
-            )
-            actions.append(_reply(resolved, Message(title=f"Resolved after {took} min.", tier=None, resolved=True)))
+                actions.append(_reply(resolved, Message(title=f"Resolved after {took} min.", tier=None, resolved=True)))
             d.pop("thread", None)
         tracker = replace(tracker, details=d, last_evidence_at=now)
         return tuple(threads), (tracker,), tuple(actions)

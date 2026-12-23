@@ -9,7 +9,7 @@ from datetime import timedelta
 from alerting.rocm.simulator import END, World, at, gate, job, passed, pr_branch, scan_job
 
 from alerting.rocm import render
-from alerting.rocm.model import JobStart, JobState, Mention, Post, Reply, Tier
+from alerting.rocm.model import Edit, JobStart, JobState, Mention, Post, Reply, Tier
 
 T = at("2026-12-08T21:01:00")
 PERMISSION = (
@@ -104,7 +104,7 @@ def test_a_shadow_born_thread_gets_a_live_root_on_its_next_change() -> None:
     assert w.state.threads[0].root_mode == "shadow"
     w.live = True
     w.run(T + m(30))
-    assert not any(":root1" in a.delivery_id for _, a in w.actions)
+    assert not any(":root1" in a.delivery_id for _, a in w.actions if ":day:" not in a.delivery_id)
     w.run(T + m(60))
     roots = [a.delivery_id.rsplit(":", 1)[1] for _, a in w.actions if isinstance(a, Post) and ":day:" not in a.delivery_id]
     assert roots == ["root", "root1"]
@@ -345,3 +345,48 @@ def test_a_tests_thread_with_main_in_its_count_stays_open_until_main_passes() ->
     w.passes.append(passed(job(T + h(4), group=LORA, build=80000), T + h(4)))
     w.run(T + h(6))
     assert _tests(w) == [("12-08 21:47", "post", "", "P1"), ("12-09 01:31", "reply", "", None)]
+
+
+def test_monitor_promotes_an_ongoing_shadow_outage_once() -> None:
+    w = World(T, live=False)
+    w.run(T)
+    w.bad = True
+    w.run(T + m(22))
+    shadow = next(a for _, a in w.actions if "monitor" in a.delivery_id)
+    w.actions.clear()
+    w.live = True
+    w.run(T + m(52))
+    w.bad = False
+    w.run(T + m(56))
+    root, edit, reply = [a for _, a in w.actions if "monitor" in a.delivery_id]
+    assert isinstance(root, Post) and root.delivery_id != shadow.delivery_id
+    assert root.message.mention is Mention.OWNER
+    assert isinstance(edit, Edit) and edit.target == root.delivery_id
+    assert isinstance(reply, Reply) and reply.parent == root.delivery_id
+
+
+def test_monitor_recovery_on_cutover_does_not_announce_an_unposted_outage() -> None:
+    w = World(T, live=False)
+    w.run(T)
+    w.bad = True
+    w.run(T + m(22))
+    w.actions.clear()
+    w.live = True
+    w.bad = False
+    w.run(T + m(26))
+    assert not _monitor(w)
+    assert not any(t.thread_key == "monitor" and t.resolved_at is None for t in w.state.threads)
+
+
+def test_daily_summary_gets_one_live_root_and_subsequent_edits_target_it() -> None:
+    w = World(T, live=False)
+    w.run(T)
+    shadow = w.state.days[0]
+    w.actions.clear()
+    w.live = True
+    w.add(job(T + m(10)), *(job(T + m(i * 10), branch=pr_branch(i), pr=i) for i in (2, 3)))
+    w.run(T + m(50))
+    root, edit = [a for _, a in w.actions if ":day:" in a.delivery_id]
+    assert isinstance(root, Post) and root.delivery_id != shadow.root_delivery_id
+    assert isinstance(edit, Edit) and edit.target == root.delivery_id
+    assert w.state.days[0].root_mode == "live"
