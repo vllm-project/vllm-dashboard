@@ -207,7 +207,7 @@ class Params:
     reopen: timedelta = timedelta(hours=6)
     join: timedelta = timedelta(hours=2)
     # Rule M.
-    monitor_after: timedelta = timedelta(minutes=20)
+    monitor_after: timedelta = timedelta(minutes=60)
     # The daily message is posted at this time of the UTC day at the latest.
     day_post: timedelta = timedelta(minutes=5)
     # Bootstrap: no thread for evidence older than this.

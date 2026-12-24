@@ -89,6 +89,10 @@ def _hash(message: Message) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _p2_lines(n: int) -> str:
+    return f"{n} P2 line" + ("" if n == 1 else "s")
+
+
 class Board:
     """Mutable working copy of one evaluation's threads, episodes and day
     message; `outcome()` returns the rows to upsert and the actions."""
@@ -786,13 +790,13 @@ class Board:
                 text(
                     f"Yesterday ({y.get('day')}): {y.get('threads', 0)} new threads"
                     f" ({y.get('p0', 0)} P0, {y.get('p1', 0)} P1), {y.get('pages', 0)} pages,"
-                    f" {y.get('lines', 0)} P2 lines. Monitor ok."
+                    f" {_p2_lines(y.get('lines', 0))}. Monitor ok."
                 )
             )
         body += [text(line) for line in lines[-60:]]
         if not lines:
             body.append(text("No P2 lines yet."))
-        return Message(title=f"daily message {today.isoformat()}: {len(lines)} P2 lines", tier=None, lines=tuple(body))
+        return Message(title=f"daily message {today.isoformat()}: {_p2_lines(len(lines))}", tier=None, lines=tuple(body))
 
     # ------------------------------------------------------------------
 

@@ -86,9 +86,10 @@ Every number below was replayed on nine weeks of `ci` history
     `ci` jobs have waited 30 minutes gives P1, under a quarter `@rocm-ci-maintainers`
     (queues that mix GPU sizes are skipped).
 17. **Long wait:** a `ci` job on a GPU pool waiting 90 minutes gives P1.
-18. **Monitor down:** no good evaluation for 20 minutes, or logs that wait
-    to be read failing to load for 20 minutes, gives a P1 that mentions
+18. **Monitor down:** no good evaluation for 60 minutes, or logs that wait
+    to be read failing to load for 60 minutes, gives a P1 that mentions
     `@rocm-ci-maintainers` (`SLACK_CI_ROCM_OWNER` can name a user or another group).
+    When it resolves, the message keeps what was wrong.
 19. **Out of the ordinary:** unusual signs that need nothing now each get a
     P2 line in the daily message: a group's first count of 3, bursts of lost
     agents, GPU faults from several authors, a node that keeps losing jobs,
@@ -174,14 +175,14 @@ Where the rule text left a choice, the code reads it as follows.
   main's 4 newest builds, else from its 20 newest; with none, the read fails
   and the evaluation is not good, so H and S keep their state rather than
   end on an incomplete read.
-- **Rule M for failing reads:** besides 20 minutes with logs waiting and no
+- **Rule M for failing reads:** besides 60 minutes with logs waiting and no
   read succeeding, M fires when, since the first failed read after the last
   successful one, reads of 2+ jobs (job events: 2+ evaluations) have failed,
-  none succeeded, and the failures themselves span 20 minutes (section 10:
-  "have failed for 20 minutes"). A short burst of failures that stops never
+  none succeeded, and the failures themselves span 60 minutes (section 10:
+  "have failed for 60 minutes"). A short burst of failures that stops never
   fires. Each job stops waiting after three failed tries, so sparse
   failures no longer reset the clock; a successful read does. One job whose
-  log cannot be read is not enough; failures that stop for 20 minutes end
+  log cannot be read is not enough; failures that stop for 60 minutes end
   it.
 - **Sources** (rule N, P2 lines): main, a fork owner (the `owner:` prefix of
   the branch), or a branch.

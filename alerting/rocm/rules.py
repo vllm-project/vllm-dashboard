@@ -204,10 +204,10 @@ def _read_failures(
 ) -> str | None:
     """Rule M for reads that fail now and then: 2+ reads failed (different
     jobs, or for events different evaluations), none succeeded, and the
-    failures themselves span 20 minutes, so a short burst that stops never
-    fires. One job whose log cannot be read is not the monitor failing.
-    A successful read resets the clock; failures that stop for 20 minutes
-    end it (nothing was due)."""
+    failures themselves span `monitor_after` (60 minutes), so a short burst
+    that stops never fires. One job whose log cannot be read is not the
+    monitor failing. A successful read resets the clock; failures that stop
+    for `monitor_after` end it (nothing was due)."""
     key = f"{kind.replace(' ', '_')}_failing"
     if ok:
         d.pop(key, None)
@@ -457,6 +457,7 @@ class RocmRules:
             threads.append(thread)
             actions.append(Post(thread.root_delivery_id, f"rocm:{uid}", message))
             d["thread"] = uid
+            d["reasons"] = reasons[:3]
         elif not reasons and thread is not None and ev.good:
             resolved = replace(
                 thread,
@@ -475,13 +476,17 @@ class RocmRules:
                         Message(
                             title="resolved: the ROCm alert worker evaluates again",
                             tier=Tier.P1,
-                            lines=(text(f"Resolved after {took} min."),),
+                            lines=(
+                                text(f"Resolved after {took} min."),
+                                *(text(f"It was: {r}") for r in d.get("reasons", [])),
+                            ),
                             resolved=True,
                         ),
                     )
                 )
                 actions.append(_reply(resolved, Message(title=f"Resolved after {took} min.", tier=None, resolved=True)))
             d.pop("thread", None)
+            d.pop("reasons", None)
         tracker = replace(tracker, details=d, last_evidence_at=now)
         return tuple(threads), (tracker,), tuple(actions)
 

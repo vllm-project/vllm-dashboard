@@ -9,6 +9,7 @@ from datetime import timedelta
 from alerting.rocm.simulator import END, World, at, gate, job, passed, pr_branch, scan_job
 
 from alerting.rocm import render
+from alerting.rocm.config import Params
 from alerting.rocm.model import Edit, JobStart, JobState, Mention, Post, Reply, Tier
 
 T = at("2026-12-08T21:01:00")
@@ -16,6 +17,10 @@ PERMISSION = (
     "buildkite-agent: fatal: failed to set meta-data: PUT https://agent.buildkite.com/v3/jobs/x/data/set:"
     " 403 Forbidden: missing required permissions write_build_metadata"
 )
+
+# The monitor tests below use the 20 minutes they were written for; the
+# default is 60 (test_rule_m_waits_60_minutes_by_default).
+M20 = Params(monitor_after=timedelta(minutes=20))
 
 
 def m(n: float) -> timedelta:
@@ -92,7 +97,7 @@ def test_the_daily_message_is_posted_at_00_05_and_edited_as_lines_arrive() -> No
     w.add(job(at("2026-12-09T00:10:00")), job(at("2026-12-09T00:11:00"), branch=pr_branch(1), pr=1), job(at("2026-12-09T00:12:00"), branch=pr_branch(2), pr=2))
     w.run(at("2026-12-09T00:14:00"))
     day = w.slack(days=True, edits=True)
-    assert [d[1] for d in day] == ["post", "update"] and day[1][5] == "daily message 2026-12-09: 1 P2 lines"
+    assert [d[1] for d in day] == ["post", "update"] and day[1][5] == "daily message 2026-12-09: 1 P2 line"
     post = [a for _, a in w.actions if isinstance(a, Post) and ":day:" in a.delivery_id][0]
     assert "Monitor ok." in str(post.message.lines[0])
 
@@ -122,7 +127,7 @@ def test_bootstrap_opens_no_thread_for_evidence_older_than_30_minutes() -> None:
 
 
 def test_rule_m_posts_after_20_minutes_without_a_good_evaluation_and_mentions_the_owner_only() -> None:
-    w = World(T)
+    w = World(T, params=M20)
     w.run(T)
     w.bad = True
     w.run(T + m(18))
@@ -159,7 +164,7 @@ def test_hostile_labels_and_log_lines_cannot_mention_or_link() -> None:
 
 
 def test_rule_m_posts_when_logs_waiting_to_be_read_fail_for_20_minutes() -> None:
-    w = World(T)
+    w = World(T, params=M20)
     stuck = job(T + m(3))
     w.add(stuck)
     w.unreadable.add(stuck.job_uuid)
@@ -190,7 +195,7 @@ class _ReReads(World):
 def test_rule_m_posts_when_every_log_read_fails_also_with_failures_8_minutes_apart() -> None:
     """Between failures no log waits (each job stops after 3 tries), yet no
     read has succeeded for 20 minutes."""
-    w = _ReReads(T, followups=True)
+    w = _ReReads(T, followups=True, params=M20)
     for i in range(8):
         stuck = job(T + m(3 + 8 * i), branch=pr_branch(i), pr=95000 + i)
         w.add(stuck)
@@ -203,7 +208,7 @@ def test_rule_m_posts_when_every_log_read_fails_also_with_failures_8_minutes_apa
 
 
 def test_rule_m_ignores_one_failed_log_read_that_a_later_read_follows() -> None:
-    w = _ReReads(T, followups=True)
+    w = _ReReads(T, followups=True, params=M20)
     stuck = job(T + m(3), branch=pr_branch(1), pr=95001)
     w.add(stuck)
     w.unreadable.add(stuck.job_uuid)
@@ -223,7 +228,7 @@ def test_rule_m_posts_when_job_event_reads_keep_failing() -> None:
                 return replace(obs, health=(*obs.health, failed))
             return obs
 
-    w = EventsDown(T, followups=True)
+    w = EventsDown(T, followups=True, params=M20)
     w.run(T + m(26))
     posts = [a for _, a in w.actions if isinstance(a, Post) and "monitor" in a.delivery_id]
     assert len(posts) == 1 and "job event reads have failed since 12-08 21:01" in str(posts[0].message.lines)
@@ -243,7 +248,7 @@ def _unreadable_every_8_minutes(w: World, jobs: int) -> None:
 def test_rule_m_stays_quiet_after_a_short_burst_of_failed_log_reads() -> None:
     """Two jobs whose logs fail from 21:05 to 21:09, then nothing to read:
     the failures never span 20 minutes."""
-    w = _ReReads(T, followups=True)
+    w = _ReReads(T, followups=True, params=M20)
     for i in range(2):
         stuck = job(T + m(3), branch=pr_branch(i), pr=95000 + i)
         w.add(stuck)
@@ -263,13 +268,13 @@ def test_rule_m_stays_quiet_after_a_short_burst_of_failed_job_event_reads() -> N
                 return replace(obs, health=(*obs.health, failed))
             return obs
 
-    w = EventsBlip(T, followups=True)
+    w = EventsBlip(T, followups=True, params=M20)
     w.run(T + m(60))
     assert _monitor(w) == []
 
 
 def test_rule_m_counts_from_the_first_failed_log_read_after_a_successful_one() -> None:
-    w = _ReReads(T, followups=True)
+    w = _ReReads(T, followups=True, params=M20)
     _unreadable_every_8_minutes(w, 6)
     w.add(job(T + m(12), branch=pr_branch(50), pr=95050))
     w.run(T + m(35))
@@ -280,7 +285,7 @@ def test_rule_m_counts_from_the_first_failed_log_read_after_a_successful_one() -
 
 
 def test_rule_m_ends_20_minutes_after_failed_log_reads_stop() -> None:
-    w = _ReReads(T, followups=True)
+    w = _ReReads(T, followups=True, params=M20)
     _unreadable_every_8_minutes(w, 4)
     w.run(T + m(60))
     assert _monitor(w) == [("12-08 21:25", "post", "P1"), ("12-08 21:53", "update", "P1"), ("12-08 21:53", "reply", None)]
@@ -348,7 +353,7 @@ def test_a_tests_thread_with_main_in_its_count_stays_open_until_main_passes() ->
 
 
 def test_monitor_promotes_an_ongoing_shadow_outage_once() -> None:
-    w = World(T, live=False)
+    w = World(T, live=False, params=M20)
     w.run(T)
     w.bad = True
     w.run(T + m(22))
@@ -366,7 +371,7 @@ def test_monitor_promotes_an_ongoing_shadow_outage_once() -> None:
 
 
 def test_monitor_recovery_on_cutover_does_not_announce_an_unposted_outage() -> None:
-    w = World(T, live=False)
+    w = World(T, live=False, params=M20)
     w.run(T)
     w.bad = True
     w.run(T + m(22))
@@ -390,3 +395,25 @@ def test_daily_summary_gets_one_live_root_and_subsequent_edits_target_it() -> No
     assert isinstance(root, Post) and root.delivery_id != shadow.root_delivery_id
     assert isinstance(edit, Edit) and edit.target == root.delivery_id
     assert w.state.days[0].root_mode == "live"
+
+
+def test_rule_m_waits_60_minutes_by_default() -> None:
+    w = World(T)
+    w.run(T)
+    w.bad = True
+    w.run(T + m(58))
+    assert not any("monitor" in a.delivery_id for _, a in w.actions)
+    w.run(T + m(62))
+    assert [a for _, a in w.actions if isinstance(a, Post) and "monitor" in a.delivery_id]
+
+
+def test_rule_m_keeps_its_reasons_when_it_resolves() -> None:
+    w = World(T, params=M20)
+    w.run(T)
+    w.bad = True
+    w.run(T + m(22))
+    w.bad = False
+    w.run(T + m(26))
+    edit = [a for _, a in w.actions if isinstance(a, Edit) and "monitor" in a.delivery_id][-1]
+    lines = [str(line) for line in edit.message.lines]
+    assert "Resolved after" in lines[0] and any("It was: no good evaluation since" in line for line in lines[1:])
