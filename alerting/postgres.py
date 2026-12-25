@@ -34,6 +34,9 @@ from alerting.full_ci import (
     ordered_unique_runs,
 )
 from alerting.infra import (
+    DCGM_LIVE_WINDOW,
+    HANG_UNBROKEN,
+    READING_MAX_AGE,
     DiskMountObservation,
     GpuCountObservation,
     GpuDeadMemoryObservation,
@@ -79,8 +82,18 @@ from alerting.ports import (
     SlackPort,
 )
 from alerting.runtime import AlertingRuntime
+from alerting.selector_health import (
+    FullRunRecord,
+    RunComponent,
+    SelectorAlertEpisode,
+    SelectorDecision,
+    SelectorHealthPlan,
+    SelectorHealthState,
+    SelectorNotificationFactory,
+)
 
 if TYPE_CHECKING:
+    from alerting.daily_summary import ScrapeBuckets
     from alerting.migration import ImportedFastCIJob
 
 
@@ -230,13 +243,38 @@ class PostgresAlertStore:
         *,
         next_attempt_at: datetime,
     ) -> None:
-        connection.execute(
+        if message.thread_parent is None and message.edit_of is None:
+            connection.execute(
+                """
+                INSERT INTO alerting_notification_outbox (
+                    delivery_id, alert_ref, alert_path, delivery_mode,
+                    destination_mode, destination, payload, next_attempt_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (delivery_id) DO NOTHING
+                """,
+                (
+                    message.delivery_id,
+                    message.alert_ref,
+                    message.alert_path.value,
+                    message.delivery_mode.value,
+                    message.destination_mode.value,
+                    message.destination,
+                    json.dumps(message.payload),
+                    next_attempt_at,
+                ),
+            )
+            return
+        # Thread replies and edits (migration 0054). A new edit supersedes
+        # the target's still-pending edits, so only the latest one posts.
+        inserted = connection.execute(
             """
             INSERT INTO alerting_notification_outbox (
                 delivery_id, alert_ref, alert_path, delivery_mode,
-                destination_mode, destination, payload, next_attempt_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                destination_mode, destination, payload, next_attempt_at,
+                thread_parent, edit_of
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)
             ON CONFLICT (delivery_id) DO NOTHING
+            RETURNING delivery_id
             """,
             (
                 message.delivery_id,
@@ -247,8 +285,22 @@ class PostgresAlertStore:
                 message.destination,
                 json.dumps(message.payload),
                 next_attempt_at,
+                message.thread_parent,
+                message.edit_of,
             ),
-        )
+        ).fetchone()
+        if inserted is not None and message.edit_of is not None:
+            connection.execute(
+                """
+                UPDATE alerting_notification_outbox
+                SET superseded_by = %s
+                WHERE edit_of = %s
+                  AND delivery_id <> %s
+                  AND status IN ('pending', 'retrying')
+                  AND superseded_by IS NULL
+                """,
+                (message.delivery_id, message.edit_of, message.delivery_id),
+            )
 
     def lease_due(
         self,
@@ -263,16 +315,28 @@ class PostgresAlertStore:
                 rows = connection.execute(
                     """
                     WITH due AS (
-                        SELECT delivery_id
-                        FROM alerting_notification_outbox
-                        WHERE status IN ('pending', 'retrying')
-                          AND delivery_mode = 'live'
-                          AND (%s::text IS NULL OR alert_path = %s)
-                          AND superseded_by IS NULL
-                          AND next_attempt_at <= %s
-                          AND (lease_expires_at IS NULL OR lease_expires_at <= %s)
-                        ORDER BY next_attempt_at
-                        FOR UPDATE SKIP LOCKED
+                        SELECT o.delivery_id
+                        FROM alerting_notification_outbox AS o
+                        WHERE o.status IN ('pending', 'retrying')
+                          AND o.delivery_mode = 'live'
+                          AND (%s::text IS NULL OR o.alert_path = %s)
+                          AND o.superseded_by IS NULL
+                          AND o.next_attempt_at <= %s
+                          AND (o.lease_expires_at IS NULL OR o.lease_expires_at <= %s)
+                          -- A thread reply or edit waits for its target.
+                          AND (
+                              COALESCE(o.thread_parent, o.edit_of) IS NULL
+                              OR NOT EXISTS (
+                                  SELECT 1
+                                  FROM alerting_notification_outbox AS target
+                                  WHERE target.delivery_id
+                                        = COALESCE(o.thread_parent, o.edit_of)
+                                    AND target.status IN ('pending', 'retrying')
+                                    AND target.delivery_mode = 'live'
+                              )
+                          )
+                        ORDER BY o.next_attempt_at, o.created_at, o.delivery_id
+                        FOR UPDATE OF o SKIP LOCKED
                         LIMIT %s
                     )
                     UPDATE alerting_notification_outbox AS outbox
@@ -285,7 +349,8 @@ class PostgresAlertStore:
                               outbox.payload, outbox.status, outbox.attempts,
                               outbox.next_attempt_at, outbox.lease_expires_at,
                               outbox.slack_ts, outbox.last_error,
-                              outbox.created_at, outbox.superseded_by
+                              outbox.created_at, outbox.superseded_by,
+                              outbox.thread_parent, outbox.edit_of
                     """,
                     (
                         alert_path.value if alert_path is not None else None,
@@ -316,6 +381,8 @@ class PostgresAlertStore:
             slack_ts=row[11],
             last_error=row[12],
             superseded_by=row[14],
+            thread_parent=row[15] if len(row) > 15 else None,
+            edit_of=row[16] if len(row) > 16 else None,
         )
 
     def mark_delivered(
@@ -383,7 +450,7 @@ class PostgresAlertStore:
                        destination_mode, destination,
                        payload, status, attempts, next_attempt_at,
                        lease_expires_at, slack_ts, last_error, created_at,
-                       superseded_by
+                       superseded_by, thread_parent, edit_of
                 FROM alerting_notification_outbox
                 WHERE delivery_id = %s
                 """,
@@ -400,7 +467,7 @@ class PostgresAlertStore:
                 SELECT delivery_id, alert_ref, alert_path, delivery_mode,
                        destination_mode, destination, payload, status, attempts,
                        next_attempt_at, lease_expires_at, slack_ts, last_error,
-                       created_at, superseded_by
+                       created_at, superseded_by, thread_parent, edit_of
                 FROM alerting_notification_outbox
                 WHERE alert_path = %s AND delivery_mode = 'shadow'
                 ORDER BY created_at DESC, delivery_id DESC
@@ -1181,7 +1248,13 @@ class PostgresAlertStore:
         is the bucket start — up to five minutes earlier than the true
         last sample. Detection granularity is already the five-minute
         scan cadence, and the bias is toward alerting slightly early on
-        a host that has actually gone silent.
+        a host that has actually gone silent. The host side keeps its
+        exact per-sample timestamp, but finds it by aggregating only the
+        index-covered bucket column and joining the newest bucket back
+        by primary key: aggregating the per-sample column itself forced
+        a heap fetch of every rollup row in the window and
+        intermittently blew the statement timeout when the database's
+        disk was under load.
         """
         with self._connection_factory() as connection:
             rows = connection.execute(
@@ -1193,10 +1266,19 @@ class PostgresAlertStore:
                     GROUP BY hostname
                 ),
                 host AS (
-                    SELECT hostname, max(latest_reported_at) AS reported_at
-                    FROM host_history_5m
-                    WHERE time_bucket >= now() - interval '14 days'
-                    GROUP BY hostname
+                    -- Newest bucket per host, index-only, then the exact
+                    -- per-sample timestamp from that one row by primary
+                    -- key (see the docstring). The window bound on the join
+                    -- keeps even a mis-estimated plan inside the window.
+                    SELECT h.hostname, h.latest_reported_at AS reported_at
+                    FROM (
+                        SELECT hostname, max(time_bucket) AS time_bucket
+                        FROM host_history_5m
+                        WHERE time_bucket >= now() - interval '14 days'
+                        GROUP BY hostname
+                    ) newest
+                    JOIN host_history_5m h USING (time_bucket, hostname)
+                    WHERE h.time_bucket >= now() - interval '14 days'
                 )
                 SELECT COALESCE(gpu.hostname, host.hostname),
                        GREATEST(gpu.reported_at, host.reported_at)
@@ -1390,14 +1472,51 @@ class PostgresAlertStore:
         with self._connection_factory() as connection:
             rows = connection.execute(
                 """
-                SELECT DISTINCT ON (hostname)
-                       hostname, gpu_query_hung, network_probes,
-                       root_owned_slots, reported_at, docker_ok, docker_error
-                FROM host_snapshots
-                -- Bounded for the same reason as gpu_faults.
-                WHERE reported_at >= now() - interval '10 minutes'
-                ORDER BY hostname, reported_at DESC
-                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (hostname)
+                           hostname, gpu_query_hung, network_probes,
+                           root_owned_slots, reported_at, docker_ok,
+                           docker_error, fabric_ok, fabric_error,
+                           -- Only the k8s reporter sends node_conditions.
+                           -- Ready=Unknown arrives as ready=null and is not serving.
+                           CASE
+                             WHEN node_conditions IS NULL THEN NULL
+                             ELSE COALESCE((node_conditions->>'ready')::boolean, false)
+                               AND NOT COALESCE((node_conditions->>'unschedulable')::boolean, false)
+                           END AS serving
+                    FROM host_snapshots
+                    -- Bounded for the same reason as gpu_faults.
+                    WHERE reported_at >= now() - interval '10 minutes'
+                    ORDER BY hostname, reported_at DESC
+                ),
+                -- GPUs whose power reading changed within DCGM_LIVE_WINDOW.
+                live AS (
+                    SELECT hostname, count(*) AS live_gpus
+                    FROM (
+                        SELECT hostname, gpu_index
+                        FROM gpu_snapshots
+                        WHERE reported_at >= now() - %s
+                        GROUP BY hostname, gpu_index
+                        HAVING count(DISTINCT power_draw_w) > 1
+                    ) changing
+                    GROUP BY hostname
+                ),
+                -- The newest answered GPU query within HANG_UNBROKEN of a
+                -- fresh reading.
+                answered AS (
+                    SELECT hostname, max(reported_at) AS last_answered_at
+                    FROM host_snapshots
+                    WHERE reported_at >= now() - %s
+                      AND gpu_query_hung IS FALSE
+                    GROUP BY hostname
+                )
+                SELECT latest.*, live.live_gpus, answered.last_answered_at
+                FROM latest
+                LEFT JOIN live USING (hostname)
+                LEFT JOIN answered USING (hostname)
+                ORDER BY latest.hostname
+                """,
+                (DCGM_LIVE_WINDOW, HANG_UNBROKEN + READING_MAX_AGE),
             ).fetchall()
         return [
             HostFaultObservation(
@@ -1410,6 +1529,11 @@ class PostgresAlertStore:
                 reported_at=row[4],
                 docker_ok=bool(row[5]) if row[5] is not None else None,
                 docker_error=str(row[6]) if row[6] is not None else None,
+                fabric_ok=bool(row[7]) if row[7] is not None else None,
+                fabric_error=str(row[8]) if row[8] is not None else None,
+                serving=bool(row[9]) if row[9] is not None else None,
+                live_gpus=int(row[10]) if row[10] is not None else None,
+                last_answered_at=row[11],
             )
             for row in rows
         ]
@@ -1434,6 +1558,14 @@ class PostgresAlertStore:
             )
             for row in rows
         ]
+
+    def agents_polled_at(self) -> datetime | None:
+        with self._connection_factory() as connection:
+            # One descent of idx_buildkite_agent_snapshots_polled.
+            row = connection.execute(
+                "SELECT max(polled_at) FROM buildkite_agent_snapshots"
+            ).fetchone()
+        return row[0] if row else None
 
     def agent_queues(self) -> list[tuple[str, str]]:
         with self._connection_factory() as connection:
@@ -1480,65 +1612,68 @@ class PostgresAlertStore:
             ).fetchall()
         return {str(row[0]).lower(): int(row[1]) for row in rows}
 
-    def scrape_buckets(self, since: datetime) -> dict[str, int]:
+    def scrape_buckets(self, since: datetime) -> ScrapeBuckets:
+        from alerting.daily_summary import ScrapeBuckets
+
         with self._connection_factory() as connection:
-            # gpu_history_5m, not gpu_snapshots: one row per host per bucket
-            # is two days of 288 rows per host instead of raw samples. A host
-            # counts once it has a bucket before the window, so one whose
-            # scrape was down for the window's start is still measured.
+            # gpu_history_5m, not gpu_snapshots: one row per host per bucket.
+            # One two-day scan per host: its buckets in the window, and
+            # whether it has a bucket in the day before the window (eligible
+            # = expected from the window's start if it reports in the window).
             rows = connection.execute(
                 """
                 SELECT hostname,
-                       count(DISTINCT time_bucket) FILTER (WHERE time_bucket >= %s)
+                       array_agg(DISTINCT time_bucket) FILTER (WHERE time_bucket >= %s),
+                       bool_or(time_bucket < %s)
                 FROM gpu_history_5m
                 WHERE time_bucket >= %s
                 GROUP BY hostname
-                HAVING min(time_bucket) < %s
                 """,
-                (since, since - timedelta(days=1), since),
+                (since, since, since - timedelta(days=1)),
             ).fetchall()
-        return {str(row[0]).lower(): int(row[1]) for row in rows}
+        by_host: dict[str, set[datetime]] = {}
+        eligible: set[str] = set()
+        # Grouped by hostname as stored: the same host under different
+        # casings merges its buckets, and is eligible if any casing is.
+        for hostname, buckets, is_eligible in rows:
+            host = str(hostname).lower()
+            if buckets:
+                by_host.setdefault(host, set()).update(buckets)
+            if is_eligible:
+                eligible.add(host)
+        return ScrapeBuckets(
+            by_host={host: frozenset(buckets) for host, buckets in by_host.items()},
+            eligible=frozenset(eligible),
+        )
 
     def last_agent_queues(
-        self, hostnames: Iterable[str], suffixes: Iterable[str]
+        self, hostnames: Iterable[str], *, since: datetime | None = None
     ) -> list[tuple[str, str]]:
-        # Candidate names for each host, lower case: short, and under each
-        # known domain. Each is one probe of
-        # idx_buildkite_agent_snapshots_lower_host (lower(hostname),
-        # polled_at DESC), so any spelling Buildkite stored matches, and the
-        # cost is the candidate count, not the table, which holds a hostname
-        # per CI pod agent.
-        candidates = sorted(
-            {
-                base.lower()
-                for host in hostnames
-                for base in (host, *(f"{host}.{suffix}" for suffix in suffixes))
-            }
-        )
+        # One probe per host of idx_buildkite_agent_snapshots_short_host
+        # (short lower-case name, polled_at DESC): an agent matches its host
+        # however Buildkite stored the name (any case, with or without any
+        # domain), and the cost is the host count, not the table, which holds
+        # a hostname per CI pod agent. An IPv4 name has no short form to match.
+        names = sorted({normalize_hostname(host) for host in hostnames})
         with self._connection_factory() as connection:
             rows = connection.execute(
                 """
-                SELECT c.name, newest.polled_at, queue
+                SELECT newest.hostname, queue
                 FROM unnest(%s::text[]) AS c(name)
                 CROSS JOIN LATERAL (
-                    SELECT polled_at, queues FROM buildkite_agent_snapshots
-                    WHERE lower(hostname) = c.name
+                    SELECT hostname, queues FROM buildkite_agent_snapshots
+                    WHERE split_part(lower(hostname), '.', 1) = c.name
+                      -- In the index condition, so a host whose agents left
+                      -- before `since` costs one index descent, not a walk
+                      -- through its history.
+                      AND polled_at >= coalesce(%s::timestamptz, '-infinity')
                     ORDER BY polled_at DESC LIMIT 1
                 ) newest,
                 unnest(newest.queues) AS queue
                 """,
-                (candidates,),
+                (names, since),
             ).fetchall()
-        # Of the candidates that normalize to one host, keep the newest poll.
-        newest: dict[str, datetime] = {}
-        for name, polled_at, _ in rows:
-            key = normalize_hostname(str(name))
-            newest[key] = max(polled_at, newest.get(key, polled_at))
-        return [
-            (str(name), str(queue))
-            for name, polled_at, queue in rows
-            if polled_at == newest[normalize_hostname(str(name))]
-        ]
+        return [(str(row[0]), str(row[1])) for row in rows]
 
     def allocatable_gpus(self) -> dict[str, tuple[int, int]]:
         with self._connection_factory() as connection:
@@ -1721,13 +1856,19 @@ class PostgresAlertStore:
                 changed: list[QuarantineStageChange] = []
                 for change in plan.stage_changes:
                     episode = change.episode
+                    guard = (
+                        " AND (details->>'host_locked_alert_id')"
+                        " IS DISTINCT FROM alert_id::text"
+                        if change.patch.get("host_marker_unconfirmed")
+                        else ""
+                    )
                     updated = connection.execute(
-                        """
+                        f"""
                         UPDATE alerting_infra_alerts
                         SET status = %s, resolved_at = %s,
                             details = details || %s::jsonb, updated_at = %s
                         WHERE alert_type = %s AND subject_key = %s
-                          AND status = 'open' AND details->>'stage' = %s
+                          AND status = 'open' AND details->>'stage' = %s{guard}
                         """,
                         (
                             episode.status,
@@ -1760,6 +1901,332 @@ class PostgresAlertStore:
                 )
                 if completed.rowcount != 1:
                     raise RuntimeError("Infra execution was not running at commit")
+
+    # Rows past this age are pruned in the scan transaction: the page shows
+    # 14 days and the conditions read at most 24 hours of decisions.
+    _SELECTOR_RETENTION = timedelta(days=30)
+
+    def selector_health_state(
+        self, *, runs_since: datetime, decisions_since: datetime
+    ) -> SelectorHealthState:
+        with self._connection_factory() as connection:
+            run_rows = connection.execute(
+                """
+                SELECT build_number, kind, created_at, commit_sha, build_state,
+                       settled
+                FROM alerting_selector_full_runs
+                WHERE created_at >= %s
+                ORDER BY created_at, build_number
+                """,
+                (runs_since,),
+            ).fetchall()
+            component_rows = connection.execute(
+                """
+                SELECT c.build_number, c.component, c.status, c.job_state,
+                       c.soft_failed, c.exit_status, c.expected_jobs,
+                       c.delivered_jobs, c.row_count, c.verdict, c.published,
+                       c.published_commit, c.source, c.usable_rows,
+                       c.rows_not_passed, c.rows_trace_incomplete,
+                       c.rows_dropped, c.rows_incomplete, c.map_objects,
+                       c.map_device_objects, c.map_symbols, c.map_sources,
+                       c.collected, c.rows_degraded
+                FROM alerting_selector_run_components c
+                JOIN alerting_selector_full_runs r USING (build_number)
+                WHERE r.created_at >= %s
+                ORDER BY c.build_number, c.component
+                """,
+                (runs_since,),
+            ).fetchall()
+            decision_rows = connection.execute(
+                """
+                SELECT build_number, created_at, branch, outcome, pull_request,
+                       reason, seconds, fnrec_build, kernrec_build,
+                       ci_infra_commit, kernrec_rocm_build, kernel_backends
+                FROM alerting_selector_decisions
+                WHERE created_at >= %s
+                """,
+                (decisions_since,),
+            ).fetchall()
+            episode_rows = connection.execute(
+                """
+                SELECT alert_id, condition, subject_key, opened_at, details
+                FROM alerting_selector_alerts
+                WHERE status = 'open'
+                """
+            ).fetchall()
+        components: dict[int, list[RunComponent]] = {}
+        for row in component_rows:
+            components.setdefault(int(row[0]), []).append(
+                RunComponent(
+                    component=row[1],
+                    status=row[2],
+                    job_state=row[3],
+                    soft_failed=bool(row[4]),
+                    exit_status=row[5],
+                    expected_jobs=row[6],
+                    delivered_jobs=row[7],
+                    rows=row[8],
+                    verdict=row[9],
+                    published=bool(row[10]),
+                    published_commit=row[11],
+                    source=row[12],
+                    usable_rows=row[13],
+                    rows_not_passed=row[14],
+                    rows_trace_incomplete=row[15],
+                    rows_dropped=row[16],
+                    rows_incomplete=row[17],
+                    map_objects=row[18],
+                    map_device_objects=row[19],
+                    map_symbols=row[20],
+                    map_sources=row[21],
+                    collected=bool(row[22]),
+                    rows_degraded=row[23],
+                )
+            )
+        return SelectorHealthState(
+            runs=tuple(
+                FullRunRecord(
+                    build_number=int(row[0]),
+                    kind=row[1],
+                    created_at=row[2],
+                    commit_sha=row[3],
+                    build_state=row[4],
+                    settled=bool(row[5]),
+                    components=tuple(components.get(int(row[0]), [])),
+                )
+                for row in run_rows
+            ),
+            decisions=tuple(
+                SelectorDecision(
+                    build_number=int(row[0]),
+                    created_at=row[1],
+                    branch=row[2],
+                    outcome=row[3],
+                    pull_request=row[4],
+                    reason=row[5],
+                    seconds=row[6],
+                    fnrec_build=row[7],
+                    kernrec_build=row[8],
+                    ci_infra_commit=row[9],
+                    kernrec_rocm_build=row[10],
+                    kernel_backends=tuple(row[11] or ()),
+                )
+                for row in decision_rows
+            ),
+            open_episodes=tuple(
+                SelectorAlertEpisode(
+                    alert_id=int(row[0]),
+                    condition=row[1],
+                    subject_key=row[2],
+                    opened_at=row[3],
+                    details=dict(row[4]),
+                )
+                for row in episode_rows
+            ),
+        )
+
+    def commit_selector_health(
+        self,
+        *,
+        command: ScheduledCommand,
+        plan: SelectorHealthPlan,
+        now: datetime,
+        notification_factory: SelectorNotificationFactory,
+    ) -> None:
+        with self._connection_factory() as connection:
+            with connection.transaction():
+                # The twice-daily and hourly scans share these rows.
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('alerting_selector_health'))"
+                )
+                for run in plan.runs:
+                    connection.execute(
+                        """
+                        INSERT INTO alerting_selector_full_runs (
+                            build_number, kind, created_at, commit_sha,
+                            build_state, settled, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (build_number) DO UPDATE
+                        SET build_state = EXCLUDED.build_state,
+                            settled = EXCLUDED.settled,
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        (
+                            run.build_number,
+                            run.kind,
+                            run.created_at,
+                            run.commit_sha,
+                            run.build_state,
+                            run.settled,
+                            now,
+                        ),
+                    )
+                    for item in run.components:
+                        connection.execute(
+                            """
+                            INSERT INTO alerting_selector_run_components (
+                                build_number, component, status, job_state,
+                                soft_failed, exit_status, expected_jobs,
+                                delivered_jobs, row_count, verdict, published,
+                                published_commit, source, usable_rows,
+                                rows_not_passed, rows_trace_incomplete,
+                                rows_dropped, rows_incomplete, map_objects,
+                                map_device_objects, map_symbols, map_sources,
+                                collected, rows_degraded
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                      %s, %s, %s, %s)
+                            ON CONFLICT (build_number, component) DO UPDATE
+                            SET status = EXCLUDED.status,
+                                job_state = EXCLUDED.job_state,
+                                soft_failed = EXCLUDED.soft_failed,
+                                exit_status = EXCLUDED.exit_status,
+                                expected_jobs = EXCLUDED.expected_jobs,
+                                delivered_jobs = EXCLUDED.delivered_jobs,
+                                row_count = EXCLUDED.row_count,
+                                verdict = EXCLUDED.verdict,
+                                published = EXCLUDED.published,
+                                published_commit = EXCLUDED.published_commit,
+                                source = EXCLUDED.source,
+                                usable_rows = EXCLUDED.usable_rows,
+                                rows_not_passed = EXCLUDED.rows_not_passed,
+                                rows_trace_incomplete =
+                                    EXCLUDED.rows_trace_incomplete,
+                                rows_dropped = EXCLUDED.rows_dropped,
+                                rows_incomplete = EXCLUDED.rows_incomplete,
+                                map_objects = EXCLUDED.map_objects,
+                                map_device_objects = EXCLUDED.map_device_objects,
+                                map_symbols = EXCLUDED.map_symbols,
+                                map_sources = EXCLUDED.map_sources,
+                                collected = EXCLUDED.collected,
+                                rows_degraded = EXCLUDED.rows_degraded
+                            """,
+                            (
+                                run.build_number,
+                                item.component,
+                                item.status,
+                                item.job_state,
+                                item.soft_failed,
+                                item.exit_status,
+                                item.expected_jobs,
+                                item.delivered_jobs,
+                                item.rows,
+                                item.verdict,
+                                item.published,
+                                item.published_commit,
+                                item.source,
+                                item.usable_rows,
+                                item.rows_not_passed,
+                                item.rows_trace_incomplete,
+                                item.rows_dropped,
+                                item.rows_incomplete,
+                                item.map_objects,
+                                item.map_device_objects,
+                                item.map_symbols,
+                                item.map_sources,
+                                item.collected,
+                                item.rows_degraded,
+                            ),
+                        )
+                for decision in plan.decisions:
+                    connection.execute(
+                        """
+                        INSERT INTO alerting_selector_decisions (
+                            build_number, created_at, branch, pull_request,
+                            outcome, reason, seconds, fnrec_build,
+                            kernrec_build, ci_infra_commit, observed_at,
+                            kernrec_rocm_build, kernel_backends
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                  %s, %s)
+                        ON CONFLICT (build_number) DO NOTHING
+                        """,
+                        (
+                            decision.build_number,
+                            decision.created_at,
+                            decision.branch,
+                            decision.pull_request,
+                            decision.outcome,
+                            decision.reason,
+                            decision.seconds,
+                            decision.fnrec_build,
+                            decision.kernrec_build,
+                            decision.ci_infra_commit,
+                            now,
+                            decision.kernrec_rocm_build,
+                            list(decision.kernel_backends),
+                        ),
+                    )
+                cutoff = now - self._SELECTOR_RETENTION
+                connection.execute(
+                    "DELETE FROM alerting_selector_decisions WHERE created_at < %s",
+                    (cutoff,),
+                )
+                connection.execute(
+                    "DELETE FROM alerting_selector_full_runs WHERE created_at < %s",
+                    (cutoff,),
+                )
+                opened: list[SelectorAlertEpisode] = []
+                for episode in plan.opened:
+                    inserted = connection.execute(
+                        """
+                        INSERT INTO alerting_selector_alerts (
+                            condition, subject_key, status, opened_at,
+                            details, created_at, updated_at
+                        ) VALUES (%s, %s, 'open', %s, %s::jsonb, %s, %s)
+                        ON CONFLICT (condition, subject_key)
+                        WHERE status = 'open' DO NOTHING
+                        """,
+                        (
+                            episode.condition,
+                            episode.subject_key,
+                            episode.opened_at,
+                            json.dumps(episode.details),
+                            now,
+                            now,
+                        ),
+                    )
+                    if inserted.rowcount == 1:
+                        opened.append(episode)
+                resolved: list[SelectorAlertEpisode] = []
+                for episode in plan.resolved:
+                    updated = connection.execute(
+                        """
+                        UPDATE alerting_selector_alerts
+                        SET status = 'resolved', resolved_at = %s,
+                            updated_at = %s
+                        WHERE condition = %s AND subject_key = %s
+                          AND status = 'open'
+                        """,
+                        (
+                            episode.resolved_at,
+                            now,
+                            episode.condition,
+                            episode.subject_key,
+                        ),
+                    )
+                    if updated.rowcount == 1:
+                        resolved.append(episode)
+                applied = SelectorHealthPlan(
+                    runs=plan.runs,
+                    decisions=plan.decisions,
+                    opened=tuple(opened),
+                    resolved=tuple(resolved),
+                )
+                for message in notification_factory(applied):
+                    self._enqueue(connection, message, next_attempt_at=now)
+                completed = connection.execute(
+                    """
+                    UPDATE alerting_automation_executions
+                    SET status = 'completed', completed_at = %s,
+                        lease_expires_at = NULL, last_error = NULL
+                    WHERE idempotency_key = %s AND status = 'running'
+                    """,
+                    (now, command.idempotency_key),
+                )
+                if completed.rowcount != 1:
+                    raise RuntimeError(
+                        "Selector health execution was not running at commit"
+                    )
 
     def pending_main_ci_analyses(self, *, limit: int) -> list[MainCIAnalysisTarget]:
         with self._connection_factory() as connection:
@@ -2234,26 +2701,26 @@ def _condition(row: Any) -> FailureCondition:
 def build_fast_ci_runtime(
     *,
     database_url: str,
-    databricks_host: str,
-    databricks_token: str,
-    databricks_warehouse_id: str,
+    clickhouse_url: str,
+    clickhouse_user: str,
+    clickhouse_password: str,
     slack: SlackPort,
     clock: Clock,
     delivery_mode: DeliveryMode = DeliveryMode.LIVE,
 ) -> AlertingRuntime:
     """Wire production Fast CI source and Postgres state into the runtime."""
     from alerting.fast_ci import (
-        DatabricksFastCISource,
-        DatabricksStatementClient,
+        ClickHouseQueryClient,
         FastCIScanHandler,
+        WarehouseFastCISource,
     )
 
     store = PostgresAlertStore.from_database_url(database_url)
-    source = DatabricksFastCISource(
-        DatabricksStatementClient(
-            host=databricks_host,
-            token=databricks_token,
-            warehouse_id=databricks_warehouse_id,
+    source = WarehouseFastCISource(
+        ClickHouseQueryClient(
+            url=clickhouse_url,
+            user=clickhouse_user,
+            password=clickhouse_password,
         )
     )
     handler = FastCIScanHandler(
@@ -2364,7 +2831,7 @@ def build_infra_runtime(
     slack: SlackPort,
     clock: Clock,
     delivery_mode: DeliveryMode = DeliveryMode.LIVE,
-    quarantine_live: bool = False,
+    quarantine_live_clusters: frozenset[str] = frozenset(),
     buildkite_token: str | None = None,
     operator_destination: str | None = None,
 ) -> AlertingRuntime:
@@ -2403,7 +2870,7 @@ def build_infra_runtime(
         clock=clock,
         delivery_mode=delivery_mode,
         job_failure_decisions=job_failure_decisions,
-        quarantine_live=quarantine_live,
+        quarantine_live_clusters=quarantine_live_clusters,
         operator_destination=operator_destination,
     )
     return AlertingRuntime(
@@ -2423,7 +2890,7 @@ def build_daily_summary_runtime(
     slack: SlackPort,
     clock: Clock,
     delivery_mode: DeliveryMode = DeliveryMode.LIVE,
-    quarantine_live: bool = False,
+    quarantine_live_clusters: frozenset[str] = frozenset(),
 ) -> AlertingRuntime:
     """Wire the daily infra summary: Postgres reads, one outbox post."""
     from alerting.daily_summary import DailySummaryHandler
@@ -2437,7 +2904,7 @@ def build_daily_summary_runtime(
         clock=clock,
         destination=destination,
         delivery_mode=delivery_mode,
-        quarantine_live=quarantine_live,
+        quarantine_live_clusters=quarantine_live_clusters,
     )
     return AlertingRuntime(
         executions=store,
@@ -2446,6 +2913,47 @@ def build_daily_summary_runtime(
         clock=clock,
         handlers={"daily_summary": handler},
         alert_path=AlertPath.INFRA,
+    )
+
+
+def build_selector_health_runtime(
+    *,
+    database_url: str,
+    buildkite_token: str,
+    slack: SlackPort,
+    clock: Clock,
+    delivery_mode: DeliveryMode = DeliveryMode.LIVE,
+    ingest_full_runs: bool = True,
+) -> AlertingRuntime:
+    """Wire CI selector health: Buildkite reads, Postgres state, the outbox.
+
+    `ingest_full_runs=False` is the hourly PR scan: decisions only, planned
+    against the stored runs.
+    """
+    from alerting.full_ci import BuildkiteRestClient
+    from alerting.selector_health import (
+        BuildkiteSelectorSource,
+        SelectorHealthHandler,
+    )
+
+    store = PostgresAlertStore.from_database_url(database_url)
+    handler = SelectorHealthHandler(
+        source=BuildkiteSelectorSource(BuildkiteRestClient(token=buildkite_token)),
+        store=store,
+        clock=clock,
+        delivery_mode=delivery_mode,
+        ingest_full_runs=ingest_full_runs,
+    )
+    command_type = (
+        "selector_health_scan" if ingest_full_runs else "selector_health_pr_scan"
+    )
+    return AlertingRuntime(
+        executions=store,
+        outbox=store,
+        slack=slack,
+        clock=clock,
+        handlers={command_type: handler},
+        alert_path=AlertPath.SELECTOR,
     )
 
 
@@ -2510,9 +3018,9 @@ def build_full_ci_analysis_runtime(
     kimi_api_key: str,
     slack: SlackPort,
     clock: Clock,
+    kimi_base_url: str,
+    kimi_model: str,
     runner: AnalyzerRunner | None = None,
-    kimi_base_url: str = "https://api2.inferact.dev/v1",
-    kimi_model: str = "moonshotai/Kimi-K3",
     kimi_timeout_seconds: int = 3600,
     kimi_max_turns: int = 200,
     kimi_reasoning_effort: str = "low",

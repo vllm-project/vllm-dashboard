@@ -34,7 +34,8 @@ an episode. Episodes can also be closed by hand from the dashboard
   `GITHUB_TOKEN` and `KIMI_API_KEY`. The sidecar has dedicated knobs
   `KIMI_MAIN_CI_TIMEOUT_SECONDS` (default 1200) and
   `KIMI_MAIN_CI_REASONING_EFFORT` (default `max`), independent of the
-  shared `KIMI_*` settings.
+  shared `KIMI_*` settings. Kimi API endpoints must use HTTPS, and the
+  transport refuses redirects.
 - Control plane: S3 `control/main_ci.mode` (`shadow` default / `live` /
   `disabled`) governs all three timers together. It also sets whether the
   image-build posts below are delivered (`live`) or only recorded

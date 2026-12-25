@@ -54,12 +54,34 @@ _UNITS = {
         ("alerting-infra.timer", "alerting-infra.service"),
         ("alerting-daily-summary.timer", "alerting-daily-summary.service"),
     ),
+    # The twice-daily recording scan and the hourly PR-decision scan share
+    # the CI selector control.
+    AlertPath.SELECTOR: (
+        ("alerting-selector-health.timer", "alerting-selector-health.service"),
+        (
+            "alerting-selector-health-pr.timer",
+            "alerting-selector-health-pr.service",
+        ),
+    ),
+    # Issue/PR triage: GitHub ingest, scoring + routing, and the daily
+    # digests. The LLM extractor runs on a separate host (deploy/triage-extractor).
+    AlertPath.TRIAGE: (
+        ("alerting-triage-ingest.timer", "alerting-triage-ingest.service"),
+        ("alerting-triage-route.timer", "alerting-triage-route.service"),
+        ("alerting-triage-digest.timer", "alerting-triage-digest.service"),
+    ),
+    # ROCm CI alerts. Shadow until the control says live
+    # (alerting/docs/rocm.md).
+    AlertPath.ROCM: (("alerting-rocm.timer", "alerting-rocm.service"),),
 }
 _MODE_FILES = {
     AlertPath.FAST_CI: "fast-ci.mode",
     AlertPath.FULL_CI: "full-ci.mode",
     AlertPath.MAIN_CI: "main-ci.mode",
     AlertPath.INFRA: "infra.mode",
+    AlertPath.SELECTOR: "selector.mode",
+    AlertPath.TRIAGE: "triage.mode",
+    AlertPath.ROCM: "rocm.mode",
 }
 
 

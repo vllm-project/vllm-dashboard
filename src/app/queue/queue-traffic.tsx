@@ -55,7 +55,7 @@ const RANGES = [
   { label: "7d", hours: 168 },
   { label: "30d", hours: 720 },
 ];
-const CONFIGURED_QUEUES = [...new Set(QUEUE_CAPACITY.map((row) => row.queue))];
+const CONFIGURED_QUEUES = [...new Set(QUEUE_CAPACITY.flatMap((row) => row.queues))];
 const ROCM_RANKS = [
   { value: "average", label: "Average load" },
   { value: "current", label: "Current load" },

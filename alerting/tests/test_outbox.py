@@ -485,3 +485,203 @@ def test_resolve_falls_back_to_post_when_the_open_message_is_gone() -> None:
     resolved = outbox.get_outbox("infra:unreporting:abc123:100:resolve")
     assert resolved is not None
     assert resolved.status is OutboxStatus.DELIVERED
+
+
+def _rocm(
+    delivery_id: str,
+    *,
+    thread_parent: str | None = None,
+    edit_of: str | None = None,
+    payload: dict[str, Any] | None = None,
+    delivery_mode: DeliveryMode = DeliveryMode.LIVE,
+) -> NotificationIntent:
+    return NotificationIntent(
+        delivery_id=delivery_id,
+        alert_ref="rocm:thread",
+        alert_path=AlertPath.ROCM,
+        delivery_mode=delivery_mode,
+        destination_mode=DestinationMode.BOT_TOKEN,
+        destination="CROCM",
+        payload=payload or {"text": delivery_id},
+        thread_parent=thread_parent,
+        edit_of=edit_of,
+    )
+
+
+def _rocm_runtime(
+    outbox: InMemoryOutboxStore, slack: SlackPort, clock: FixedClock, rounds: int = 1
+) -> AlertingRuntime:
+    return AlertingRuntime(
+        executions=InMemoryAutomationExecutionStore(),
+        outbox=outbox,
+        slack=slack,
+        clock=clock,
+        handlers={},
+        alert_path=AlertPath.ROCM,
+        dispatch_rounds=rounds,
+    )
+
+
+def test_a_reply_waits_for_its_root_without_spending_attempts() -> None:
+    outbox = InMemoryOutboxStore()
+    slack = RecordingSlackPort(unique_ts=True)
+    clock = FixedClock(START)
+    runtime = _rocm_runtime(outbox, slack, clock)
+    outbox.enqueue(_rocm("rocm:t:root"), now=clock.now())
+    outbox.enqueue(
+        _rocm(
+            "rocm:t:r00001",
+            thread_parent="rocm:t:root",
+            payload={"text": "rise", "reply_broadcast": True},
+        ),
+        now=clock.now(),
+    )
+    slack.fail_next("rocm:t:root", SlackTransientError("down"))
+
+    runtime.dispatch_due_notifications()
+
+    reply = outbox.get_outbox("rocm:t:r00001")
+    assert reply is not None and reply.status is OutboxStatus.PENDING
+    assert reply.attempts == 0
+
+    clock.advance(minutes=60)
+    runtime.dispatch_due_notifications()
+    runtime.dispatch_due_notifications()
+
+    root = outbox.get_outbox("rocm:t:root")
+    assert root is not None and root.slack_ts == "1.000001"
+    assert [r.delivery_id for r in slack.deliveries] == ["rocm:t:root", "rocm:t:r00001"]
+    posted = slack.deliveries[1].payload
+    assert posted["thread_ts"] == "1.000001"
+    assert posted["reply_broadcast"] is True
+
+
+def test_dispatch_rounds_let_a_reply_follow_its_new_root_in_one_run() -> None:
+    outbox = InMemoryOutboxStore()
+    slack = RecordingSlackPort(unique_ts=True)
+    clock = FixedClock(START)
+    runtime = _rocm_runtime(outbox, slack, clock, rounds=3)
+    outbox.enqueue(_rocm("rocm:t:root"), now=clock.now())
+    outbox.enqueue(_rocm("rocm:t:r00001", thread_parent="rocm:t:root"), now=clock.now())
+    outbox.enqueue(_rocm("rocm:t:r00002", thread_parent="rocm:t:root"), now=clock.now())
+
+    result = runtime.dispatch_due_notifications()
+
+    assert result.delivered == 3
+    assert [r.delivery_id for r in slack.deliveries] == [
+        "rocm:t:root",
+        "rocm:t:r00001",
+        "rocm:t:r00002",
+    ]
+    assert {r.payload.get("thread_ts") for r in slack.deliveries[1:]} == {"1.000001"}
+
+
+def test_an_edit_updates_its_target_and_supersedes_older_pending_edits() -> None:
+    outbox = InMemoryOutboxStore()
+    slack = RecordingSlackPort(unique_ts=True)
+    clock = FixedClock(START)
+    runtime = _rocm_runtime(outbox, slack, clock)
+    outbox.enqueue(_rocm("rocm:t:root"), now=clock.now())
+    runtime.dispatch_due_notifications()
+    outbox.enqueue(
+        _rocm("rocm:t:e00001", edit_of="rocm:t:root", payload={"text": "old"}),
+        now=clock.now(),
+    )
+    outbox.enqueue(
+        _rocm("rocm:t:e00002", edit_of="rocm:t:root", payload={"text": "new"}),
+        now=clock.now(),
+    )
+
+    runtime.dispatch_due_notifications()
+
+    first = outbox.get_outbox("rocm:t:e00001")
+    assert first is not None and first.superseded_by == "rocm:t:e00002"
+    assert slack.updates == [
+        {"channel": "CROCM", "ts": "1.000001", "payload": {"text": "new"}}
+    ]
+    assert [r.delivery_id for r in slack.deliveries] == ["rocm:t:root"]
+
+
+class _UpdateFailsOnce(RecordingSlackPort):
+    def __init__(self) -> None:
+        super().__init__(unique_ts=True)
+        self.update_failures = 1
+
+    def update_message(self, *, channel: str, ts: str, payload: Mapping[str, Any]) -> None:
+        if self.update_failures:
+            self.update_failures -= 1
+            raise SlackTransientError("rate limited", retry_after=30)
+        super().update_message(channel=channel, ts=ts, payload=payload)
+
+
+def test_a_failed_edit_retries_until_a_newer_edit_supersedes_it() -> None:
+    outbox = InMemoryOutboxStore()
+    slack = _UpdateFailsOnce()
+    clock = FixedClock(START)
+    runtime = _rocm_runtime(outbox, slack, clock)
+    outbox.enqueue(_rocm("rocm:t:root"), now=clock.now())
+    runtime.dispatch_due_notifications()
+    outbox.enqueue(_rocm("rocm:t:e00001", edit_of="rocm:t:root"), now=clock.now())
+
+    assert runtime.dispatch_due_notifications().retried == 1
+    outbox.enqueue(_rocm("rocm:t:e00002", edit_of="rocm:t:root"), now=clock.now())
+    clock.advance(minutes=5)
+    runtime.dispatch_due_notifications()
+
+    assert [u["payload"]["text"] for u in slack.updates] == ["rocm:t:e00002"]
+
+
+def test_a_reply_whose_root_never_posted_goes_top_level_without_broadcast() -> None:
+    outbox = InMemoryOutboxStore()
+    slack = RecordingSlackPort(unique_ts=True)
+    clock = FixedClock(START)
+    runtime = _rocm_runtime(outbox, slack, clock)
+    outbox.enqueue(_rocm("rocm:t:root"), now=clock.now())
+    slack.fail_next("rocm:t:root", SlackPermanentError("channel_not_found"))
+    runtime.dispatch_due_notifications()
+    outbox.enqueue(
+        _rocm(
+            "rocm:t:r00001",
+            thread_parent="rocm:t:root",
+            payload={"text": "x", "reply_broadcast": True},
+        ),
+        now=clock.now(),
+    )
+
+    runtime.dispatch_due_notifications()
+
+    reply = slack.deliveries[-1]
+    assert reply.delivery_id == "rocm:t:r00001"
+    assert "thread_ts" not in reply.payload
+    assert "reply_broadcast" not in reply.payload
+
+
+def test_an_edit_of_a_shadow_root_is_dead_lettered_not_held_forever() -> None:
+    outbox = InMemoryOutboxStore()
+    slack = RecordingSlackPort(unique_ts=True)
+    clock = FixedClock(START)
+    runtime = _rocm_runtime(outbox, slack, clock)
+    outbox.enqueue(_rocm("rocm:t:root", delivery_mode=DeliveryMode.SHADOW), now=clock.now())
+    outbox.enqueue(_rocm("rocm:t:e00001", edit_of="rocm:t:root"), now=clock.now())
+
+    result = runtime.dispatch_due_notifications()
+
+    assert result.dead_lettered == 1
+    edit = outbox.get_outbox("rocm:t:e00001")
+    assert edit is not None and edit.status is OutboxStatus.DEAD_LETTER
+    assert slack.updates == [] and slack.deliveries == []
+
+
+def test_records_without_dependencies_keep_their_dispatch_behaviour() -> None:
+    outbox = InMemoryOutboxStore()
+    slack = RecordingSlackPort(ts="1724900000.001")
+    clock = FixedClock(START)
+    runtime = make_runtime(outbox, slack, clock)
+    outbox.enqueue(make_message("fast-ci:b"), now=clock.now())
+    outbox.enqueue(make_message("fast-ci:a"), now=clock.now())
+
+    assert runtime.dispatch_due_notifications(limit=1).delivered == 1
+    assert [r.delivery_id for r in slack.deliveries] == ["fast-ci:a"]
+    record = slack.deliveries[0]
+    assert record.thread_parent is None and record.edit_of is None
+    assert "thread_ts" not in record.payload

@@ -1,0 +1,23 @@
+# Andreas Karatzas (AMD). Updated 2026-12-01 from maintainer feedback.
+# See gau-nernst.yaml for how this file is used.
+github_login: AndreasKaratzas
+slack_user_id: U09U2T0SBEF
+min_score: 40
+capacity_per_week: 10
+notify_mode: digest
+digest_hour: 9
+timezone: America/Chicago
+
+notes: |
+  I work on vLLM on AMD CDNA data-center GPUs (MI300X/MI325X/MI355X,
+  gfx942/gfx950): AITER kernels and backends (ROCM_AITER_MLA, sparse MLA,
+  ROCM_AITER_FA), DeepSeek-V4.x / MiniMax-M3 / Qwen3.5 kernels on CDNA, and
+  the AMD CI mirrors of the NVIDIA test jobs.
+  Send me AITER bugs/PRs, CDNA ROCm kernel regressions, and ROCm CI failures.
+  Don't send me:
+  - NVIDIA-only kernel issues.
+  - Consumer / Radeon / RDNA GPUs (gfx11xx, gfx12xx, Radeon AI PRO): all my
+    work is on CDNA (MI300X/MI325X/MI355X).
+  - General hybrid / Mamba feature or default-behavior PRs (I only do
+    occasional bugfixes there, not hybrid/Mamba ownership or reviews).
+  - DP+EP MoE dispatch / fused shared experts plumbing outside my AITER work.

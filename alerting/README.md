@@ -1,11 +1,12 @@
 # Alert Production
 
 This bounded context produces durable vLLM CI alert history for Full CI
-comparisons, Fast CI fast-failure signals, and exact Main CI job failure
-episodes. It processes scheduled
-reconciliation commands idempotently against Postgres as the system of record
-and delivers Slack notifications through a transactional outbox. The dashboard
-application in this repository reads its records but does not own ingestion.
+comparisons, Fast CI fast-failure signals, exact Main CI job failure
+episodes, infra health, CI selector recording health, and ROCm CI health. It
+processes scheduled reconciliation commands idempotently against Postgres as
+the system of record and delivers Slack notifications through a
+transactional outbox. The dashboard application in this repository reads its
+records but does not own ingestion.
 
 ## Design
 
@@ -13,7 +14,8 @@ The package uses vertical domain slices rather than layer-only folders:
 
 - `commands.py` defines the scheduled-command value object shared by all
   slices.
-- `fast_ci.py`, `full_ci.py`, `main_ci.py`, and `infra.py` keep each signal's
+- `fast_ci.py`, `full_ci.py`, `main_ci.py`, `infra.py`, and
+  `selector_health.py` keep each signal's
   domain records, reconciliation behavior, source port, and source adapter
   together.
 - `runtime.py` exposes the small application interface:
@@ -35,6 +37,9 @@ End-to-end docs per alert type produced here:
 - [Full CI comparison alerts](./docs/full-ci.md)
 - [Main CI job failure alerts](./docs/main-ci.md)
 - [Infra health alerts](./docs/infra.md)
+- [CI selector health alerts](./docs/selector-health.md)
+- [ROCm CI alerts](./docs/rocm.md), with the rules in plain language in
+  [ROCm alert rules](./docs/rocm-rules.md)
 
 Queue-wait alerting is owned by the dashboard context:
 [`docs/alerts/queue-wait.md`](../docs/alerts/queue-wait.md).
@@ -50,7 +55,7 @@ Queue-wait alerting is owned by the dashboard context:
 - `runtime.py` — `AlertingRuntime`: `process_command` (claim → handler
   → complete, with lease-based mutual exclusion and retry-after-failure) and
   `dispatch_due_notifications` (lease due outbox rows, deliver, record state).
-- `fast_ci.py` — the Fast CI Databricks query adapter, scan handler,
+- `fast_ci.py` — the Fast CI ClickHouse query adapter, scan handler,
   preserved Slack renderer, and event records. A scan reads from the durable
   cursor with a 15-minute safety overlap and commits new job IDs, notification
   batches, cursor advancement, and execution completion atomically.
@@ -89,6 +94,31 @@ Queue-wait alerting is owned by the dashboard context:
   never alert. Every episode sends
   exactly two Slack messages (open and resolve) through the outbox, and the
   wording always says a host stopped reporting, never that it is down.
+- `selector_health.py` — CI selector recording health. Twice a day it
+  ingests the scheduled Full CI runs of the last 14 days (one record per run
+  and component: Python and CUDA/ROCm kernel recordings and symbol maps,
+  read from the collect summaries of ci-infra#881 or, before it, the collect
+  logs, plus the two small kernel tables and both kernel source maps read
+  whole) and every hour the selector decisions of PR builds. It opens one
+  episode per recording or source map that is not whole in the latest
+  completed run, per table whose usable rows dropped (`rows_degraded`), per
+  recording more than 30 hours stale, per recorder that PR decisions are not
+  picking up, and for selector errors on more than 5% of PR builds; each
+  episode is one Slack message, edited in place on resolve.
+- `rocm/` — ROCm CI alerts, one Slack thread per problem in their own
+  channel. Pure modules (a test enforces that they do no I/O): `config`,
+  `model`, `pools`, `logscan`, `render` and `engine` plan the reads, merge
+  them into a ledger of failed ROCm attempts on every branch of `ci`, decide
+  whether an evaluation is good, and turn typed actions (`Post`, `Reply`,
+  `Edit`) into outbox intents; the rules are `RocmRules` (`rules.py`) over
+  `signatures` (the deterministic infrastructure lines), `facts` (whether a
+  job stays failed, group results), `failures` (K, F, R, W), `infra`
+  (I, U, N), `queues` (Q, H, S, S per pool, A, B, C) and `threads` (routing,
+  paging once per thread, resolve and reopen, the daily message).
+  `sources.py` reads ClickHouse OTel spans and Fivetran rows, Buildkite
+  GraphQL within a point budget, and job logs through a streaming reader
+  that keeps the head and the tail; `store.py` is the Postgres state and
+  `handler.py` one evaluation, committed in one transaction.
 - `analyzer.py` — the Full CI analyzer compatibility adapter. It materializes
   the working files the bundled analyzer instructions expect (summary, full
   build data, previous-failure cache, agent memory hydrated from the latest
@@ -121,7 +151,7 @@ Queue-wait alerting is owned by the dashboard context:
   comparisons, and execution completion; `commit_main_ci_scan` atomically
   advances exact job state, opens/updates/resolves alert episodes, advances the
   cursor, and completes execution. Runtime factories wire the production
-  Databricks and Buildkite clients.
+  ClickHouse and Buildkite clients.
 - `slack.py` — configured incoming-webhook and bot-token delivery. It resolves
   logical webhook destinations without storing webhook secrets in Postgres,
   adds stable delivery metadata for duplicate diagnosis, classifies Slack
@@ -164,6 +194,14 @@ in `shadow` or `live` mode. Dispatch leasing selects only live records for the
 runtime's own path, so a Fast CI cutover cannot release Full CI output and a
 later mode change cannot release historical shadow output.
 
+The ROCm path (`rocm`) is inert by default and has no cutover: it posts only
+when `control/rocm.mode` is `live`; until then every intent is rendered in
+shadow. It posts to `#rocm-ci-alerts` (`C0CRPQ4L7FW`);
+`SLACK_CI_ROCM_ALERT_CHANNEL` overrides the channel ID. `SLACK_CI_ROCM_OWNER`
+(optional) is the Slack user ID the monitor alert mentions. Review shadow
+output with `vllm-alerting-cutover export-shadow --path rocm`; see
+[`docs/rocm.md`](./docs/rocm.md#shadow-and-live).
+
 Use [`deploy/aws/cutover-wizard.sh`](../deploy/aws/cutover-wizard.sh) for both
 cutover and rollback. It keeps control metadata under the checkpoint bucket,
 requires confirmation before each external change, fences the old path before
@@ -180,16 +218,24 @@ enabling the new path, and preserves Postgres and S3 baselines on rollback.
   as the `fast-ci`, `full-ci`, `full-ci-analyze`, `main-ci`,
   `main-ci-backstop`, and
   `main-ci-analyze` consumers, and `InfraScanHandler` registers as
-  `infra_scan` on the `infra` consumer, so the
+  `infra_scan` on the `infra` consumer, and `SelectorHealthHandler` registers
+  as `selector_health_scan` on `selector-health` and as
+  `selector_health_pr_scan` on `selector-health-pr`, so the
   long-running LLM analysis never blocks ingest. The Main CI analysis consumer
   writes only the `alerting_main_ci_job_analysis` sidecar table; the
   deterministic alert lifecycle stays owned by `main_ci_reconcile`.
+  `RocmEvaluationHandler` registers as `rocm_evaluate` on the `rocm`
+  consumer.
 - The Postgres adapters must mark an execution complete in the same
   transaction that commits the handler's durable effects, and lease outbox
   rows with `FOR UPDATE SKIP LOCKED`. Connect with prepared statements
   disabled (psycopg `prepare_threshold=None`) if pointed at the Supavisor
   transaction pooler, and keep pools small — the dashboard's pool is capped
   at 3 connections.
+- An outbox row with `thread_parent` is a Slack thread reply and one with
+  `edit_of` an in-place edit; either waits until its target row is
+  delivered, dead-lettered or shadow, and a newer edit supersedes a pending
+  older one. Rows of the other paths leave both empty.
 - Dispatcher retries use bounded exponential backoff with jitter. Slack
   `Retry-After` values override that delay, while permanent configuration and
   payload errors move notification intents to dead-letter state.
@@ -200,6 +246,6 @@ enabling the new path, and preserves Postgres and S3 baselines on rollback.
 cd alerting
 uv sync --extra dev
 uv run pytest
-uv run mypy __init__.py analyzer.py commands.py control.py cutover.py daily_summary.py fast_ci.py full_ci.py infra.py kimi.py main_ci.py main_ci_analysis.py memory.py migration.py ports.py postgres.py retention.py runtime.py slack.py worker.py tests
+uv run mypy __init__.py analyzer.py commands.py control.py cutover.py daily_summary.py fast_ci.py full_ci.py infra.py kimi.py main_ci.py main_ci_analysis.py memory.py migration.py ports.py postgres.py retention.py runtime.py selector_health.py slack.py worker.py rocm tests
 uv run ruff check .
 ```

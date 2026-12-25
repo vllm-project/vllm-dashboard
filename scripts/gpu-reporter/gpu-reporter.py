@@ -25,9 +25,12 @@ set, so a sick host doesn't look like a dead one. The process only exits
 non-zero when the POST itself fails (or GPU_REPORT_URL is unset).
 
 Hardware-fault readings (recovery action, row-remap failure, uncorrected ECC,
-Xids, MIG slice count, root-owned checkout slots) each come from their own
-query and fail independently: a failed read is reported as null, never as a
-passing value.
+Xids, root-owned checkout slots) each come from their own query and fail
+independently: a failed read is reported as null, never as a passing value.
+The MIG slice count comes from DCGM discovery (one compute-instance entry
+per MIG device) whenever any GPU lacks a utilization reading: 0 when every
+GPU has one or when discovery has no compute instances. The count is null
+when discovery is skipped for time, cannot run, fails, or cannot be parsed.
 
 Two host-fault readings are explicit values instead: gpu_query_hung is true
 (with gpu_query_error) when the main nvidia-smi query errors or runs past
@@ -52,6 +55,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPORT_URL = os.environ.get("GPU_REPORT_URL", "")
 REPORT_SECRET = os.environ.get("GPU_REPORT_SECRET", "")
@@ -73,7 +77,36 @@ NVIDIA_SMI_FAULT_QUERY = (
 PROC_STAT = "/proc/stat"
 PROC_MEMINFO = "/proc/meminfo"
 PROC_MOUNTS = "/proc/mounts"
+PROC_UPTIME = "/proc/uptime"
 PROC_ROOT = "/proc"
+
+FABRIC_FULL_FIELDS = (
+    "index,fabric.state,fabric.status,fabric.health.summary,"
+    "fabric.health.bandwidth,fabric.health.route_recovery_in_progress,"
+    "fabric.health.route_unhealthy,fabric.health.access_timeout_recovery"
+)
+FABRIC_BASIC_FIELDS = "index,fabric.state,fabric.status"
+# Unrecovered refusals must recur at least FABRIC_ERROR_MIN_SPAN apart inside
+# FABRIC_ERROR_WINDOW to confirm Fabric Manager lost multicast grants. Any
+# refusal strictly before FM's newest successful multicast allocation in
+# FM_LOG_PATH is a transient in-band NACK while FM kept serving multicast.
+FABRIC_ERROR_WINDOW = 3600
+FABRIC_ERROR_MIN_SPAN = 60
+FM_LOG_PATH = "/var/log/fabricmanager.log"
+FM_LOG_TAIL_BYTES = 4 * 1024 * 1024
+FM_FUTURE_SLACK_SECONDS = 5
+FM_OK_RE = re.compile(
+    r"allocated MLID .* successfully"
+    r"|successfully setup multicast team"
+    r"|multicast group [0-9]+ is allocated"
+)
+FM_LOG_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+FM_LOG_TS_RE = re.compile(
+    r"^\[([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\]"
+)
 
 # The main nvidia-smi query erroring or running past this is a GPU hang
 # (reported as gpu_query_hung=true). The unit's TimeoutSec leaves room for it.
@@ -91,14 +124,14 @@ NETWORK_PROBES = (
 CPU_SAMPLE_INTERVAL = 1.0  # seconds between the two /proc/stat reads
 DISK_STAT_TIMEOUT = float(os.environ.get("GPU_REPORT_DISK_TIMEOUT", "5"))
 COMPUTE_APPS_TIMEOUT = float(os.environ.get("GPU_REPORT_COMPUTE_APPS_TIMEOUT", "10"))
-FAULT_QUERY_TIMEOUT = 5  # nvidia-smi -L, fault query and journalctl; the unit's TimeoutSec is 90
+FAULT_QUERY_TIMEOUT = 5  # fault query and journalctl; the unit's TimeoutSec is 90
 # Whole DCGM step on MIG hosts (two dcgmi calls): about 12 s with 56 slices,
 # where each dmon sample takes about 4 s. Shared, so the step can't push
 # the run past the unit's TimeoutSec of 90.
 DCGM_BUDGET = 25
 # Seconds into the run by which DCGM must be done, leaving time for the Xid,
-# Docker and slot checks and the POST; DCGM is skipped with less than
-# DCGM_MIN_TIME left.
+# Docker and slot checks and the POST; DCGM and the MIG slice count are skipped
+# with less than DCGM_MIN_TIME left.
 DCGM_RUN_DEADLINE = 50
 DCGM_MIN_TIME = 5
 RUN_START = time.monotonic()
@@ -114,9 +147,29 @@ MAX_XIDS_PER_REPORT = 200  # the ingestion contract allows 500
 # days) catches up over several reports instead of timing out every time.
 JOURNAL_READ_LIMIT = 10000
 MAX_XID_MESSAGE = 512
+# Fallback checkout roots, scanned when the agent config's build-path can't
+# be read; checkout_patterns() prefers the configured path over these.
 CHECKOUT_GLOBS = (
     "/mnt/local/buildkite-agent/builds/*/vllm/ci",
     "/dev/shm/buildkite-agent/builds/*/vllm/ci",
+    "/var/lib/buildkite-agent/builds/*/vllm/ci",
+    "/raid0/buildkite-agent/builds/*/vllm/ci",
+)
+AGENT_CONFIG = "/etc/buildkite-agent/buildkite-agent.cfg"
+BUILD_PATH_RE = re.compile(r'build-path\s*=\s*"?([^"\n]+)"?')
+# The agent's systemd unit (first existing path wins) and its drop-in
+# directories in increasing precedence: a later BUILDKITE_BUILD_PATH
+# assignment overrides an earlier one, matching systemd.
+AGENT_UNIT_PATHS = (
+    "/etc/systemd/system/buildkite-agent.service",
+    "/usr/lib/systemd/system/buildkite-agent.service",
+    "/lib/systemd/system/buildkite-agent.service",
+)
+AGENT_UNIT_DROPIN_DIRS = (
+    "/usr/lib/systemd/system/buildkite-agent.service.d",
+    "/lib/systemd/system/buildkite-agent.service.d",
+    "/run/systemd/system/buildkite-agent.service.d",
+    "/etc/systemd/system/buildkite-agent.service.d",
 )
 XID_RE = re.compile(r"NVRM: Xid \(PCI:([0-9A-Fa-f:.]+)\): (\d+)(?:,\s*(.*))?$")
 
@@ -126,6 +179,9 @@ XID_RE = re.compile(r"NVRM: Xid \(PCI:([0-9A-Fa-f:.]+)\): (\d+)(?:,\s*(.*))?$")
 #   /mnt/local   - buildkite build path is /mnt/local/buildkite-agent/builds
 #   /raid0       - docker data-root is /raid0/docker
 #   /mnt/vllm-ci - shared NFS share for datasets/models
+# The build path varies by host: some hosts build on /var/lib or /raid0
+# instead (all four roots are in the CHECKOUT_GLOBS fallback); the roles
+# below still classify those mounts by their other uses.
 # Unclassified mounts default to "system" for / and "other" (never alerted).
 MOUNT_ROLES = {
     "/": "system",
@@ -146,6 +202,7 @@ SKIP_FSTYPES = frozenset({
 
 
 def query_gpus():
+    """Return per-GPU readings from the one main nvidia-smi query."""
     result = subprocess.run(
         [
             "nvidia-smi",
@@ -324,39 +381,30 @@ def query_fault_fields():
     return parse_fault_query(result.stdout)
 
 
-def count_mig_slices(text):
-    """Count MIG devices in `nvidia-smi -L` output (0 on a non-MIG host)."""
-    return sum(1 for line in text.splitlines() if line.strip().startswith("MIG "))
+def parse_dcgm_discovery(text):
+    """Parse compute instances, their count and GPU-row presence once.
 
-
-def query_mig_slices():
-    result = subprocess.run(
-        ["nvidia-smi", "-L"],
-        capture_output=True,
-        text=True,
-        timeout=FAULT_QUERY_TIMEOUT,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"nvidia-smi -L failed: {result.stderr.strip()}")
-    return count_mig_slices(result.stdout)
-
-
-def parse_dcgm_instances(text):
-    """`dcgmi discovery -c` -> {GPU-instance entity id: GPU index}.
-
-    DCGM numbers GPUs in nvidia-smi index order (checked against UUIDs on
-    every MIG host), so the first part of "I <gpu>/<gi>" is the GPU index.
+    Returns ({compute-instance entity ID: GPU index}, compute-instance count,
+    whether any GPU row was seen). DCGM numbers GPUs in nvidia-smi index
+    order, so CI <gpu>/<gi>/<ci> maps to the nvidia-smi index used by the
+    rest of the report.
     """
     instances = {}
+    mig_slices = 0
+    saw_gpu_row = False
     for line in text.splitlines():
-        m = re.match(r"\|\s*-> I (\d+)/\d+\s.*\(EntityID: (\d+)\)", line)
-        if m:
-            instances[int(m.group(2))] = int(m.group(1))
-    return instances
+        if re.match(r"\|\s*GPU \d+\s", line):
+            saw_gpu_row = True
+        instance = re.match(r"\|\s*-> CI (\d+)/\d+/\d+\s.*\(EntityID: (\d+)\)", line)
+        if instance:
+            instances[int(instance.group(2))] = int(instance.group(1))
+        if re.match(r"\|\s*-> CI \d+/\d+/\d+", line):
+            mig_slices += 1
+    return instances, mig_slices, saw_gpu_row
 
 
 def parse_mig_util(text, instances):
-    """`dcgmi dmon` GPU-instance rows -> {GPU index: utilization %}.
+    """`dcgmi dmon` compute-instance rows -> {GPU index: utilization %}.
 
     NVML has no utilization under MIG, so a GPU's figure is the mean of its
     slices' graphics-engine activity (DCGM field 1001): 100% means every
@@ -370,7 +418,7 @@ def parse_mig_util(text, instances):
     samples = {}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) < 3 or parts[0] != "GPU-I" or parts[2] == "N/A":
+        if len(parts) < 3 or parts[0] != "GPU-CI" or parts[2] == "N/A":
             continue
         samples.setdefault(int(parts[1]), []).append(float(parts[2]))
     per_gpu = {}
@@ -391,38 +439,58 @@ def _dcgmi(deadline, *args):
 
 
 def query_mig_util():
+    """Return MIG utilization and the discovery compute-instance count.
+
+    A discovery failure raises. A dmon failure returns empty utilization with
+    the count already obtained from discovery.
+    """
     now = time.monotonic()
     deadline = min(now + DCGM_BUDGET, RUN_START + DCGM_RUN_DEADLINE)
     if deadline - now < DCGM_MIN_TIME:
         raise RuntimeError("no time left in this run for DCGM")
-    instances = parse_dcgm_instances(_dcgmi(deadline, "discovery", "-c"))
+    discovery = _dcgmi(deadline, "discovery", "-c")
+    instances, mig_slices, saw_gpu_row = parse_dcgm_discovery(discovery)
+    if not saw_gpu_row:
+        raise RuntimeError("DCGM discovery output has no GPU rows")
     if not instances:
-        return {}
-    ids = ",".join(f"i:{entity}" for entity in sorted(instances))
+        return {}, mig_slices
+    # Compute instances, not GPU instances: DCGM 4.7 samples a GPU instance
+    # through nvmlGpmMigSampleGet, which driver 595 answers "not supported",
+    # so a freshly started hostengine reads every GPU-instance field as N/A.
+    # A compute instance is sampled through its MIG device handle, which
+    # works; with one per slice (1g profiles) it measures the whole slice.
+    ids = ",".join(f"c:{entity}" for entity in sorted(instances))
     # Fields 1001-1005 together: watching 1001 alone stayed N/A on a GPU
     # instance. Three samples: the first is often N/A while the watch warms
     # up, and each one takes seconds on a host with dozens of slices.
-    text = _dcgmi(deadline, "dmon", "-e", "1001,1002,1003,1004,1005",
-                  "-c", "3", "-d", "1000", "-i", ids)
-    return parse_mig_util(text, instances)
-
-
-def fill_mig_util(gpus):
-    """Fill in utilization nvidia-smi couldn't read (MIG GPUs) from DCGM.
-
-    DCGM is only queried when some GPU lacks utilization, so non-MIG hosts
-    never pay for it. GPUs it has no reading for stay null, never 0.
-    """
-    if all(gpu["gpu_util"] is not None for gpu in gpus):
-        return
     try:
-        mig_util = query_mig_util()
+        text = _dcgmi(deadline, "dmon", "-e", "1001,1002,1003,1004,1005",
+                      "-c", "3", "-d", "1000", "-i", ids)
+        mig_util = parse_mig_util(text, instances)
     except Exception as e:
         print(f"DCGM MIG utilization query failed: {e}", file=sys.stderr)
-        return
+        return {}, mig_slices
+    return mig_util, mig_slices
+
+
+def query_mig(gpus):
+    """Fill in MIG utilization and return the slice count.
+
+    A full set of utilization readings means no MIG and no DCGM call. Otherwise
+    DCGM discovery supplies the count and dmon supplies utilization; a DCGM
+    failure leaves the count null. GPUs with no reading stay null, never 0.
+    """
+    if all(gpu["gpu_util"] is not None for gpu in gpus):
+        return 0
+    try:
+        mig_util, mig_slices = query_mig_util()
+    except Exception as e:
+        print(f"DCGM MIG query failed: {e}", file=sys.stderr)
+        return None
     for gpu in gpus:
         if gpu["gpu_util"] is None:
             gpu["gpu_util"] = mig_util.get(gpu["index"])
+    return mig_slices
 
 
 def parse_xid_events(journal_json):
@@ -566,15 +634,143 @@ def _agent_cant_empty(path, root_uid):
     return False
 
 
-def find_root_owned_slots(patterns=CHECKOUT_GLOBS, root_uid=0):
+def checkout_patterns():
+    """Checkout globs for the agent's effective build-path.
+
+    The effective path comes first from the agent's systemd unit and
+    drop-ins (BUILDKITE_BUILD_PATH overrides the cfg for the agent, so it
+    overrides it here too; a later drop-in wins over an earlier one), then
+    from the cfg's build-path. Only that one setting is read from either
+    source — the cfg also holds the agent token — and nothing read is
+    logged. Falls back to CHECKOUT_GLOBS when neither source yields a
+    usable absolute path.
+    """
+    build_path = _systemd_build_path()
+    if build_path is None:
+        build_path = _cfg_build_path()
+    if build_path:
+        return (build_path + "/*/vllm/ci",)
+    return CHECKOUT_GLOBS
+
+
+def _cfg_build_path():
+    """The cfg's build-path, or None when missing, unreadable or unusable."""
+    try:
+        with open(AGENT_CONFIG) as f:
+            for line in f:
+                match = BUILD_PATH_RE.match(line)
+                if match:
+                    value = match.group(1).strip()
+                    return value if _usable_path(value) else None
+    except OSError:
+        pass
+    return None
+
+
+def _systemd_build_path():
+    """The effective BUILDKITE_BUILD_PATH from the agent unit + drop-ins.
+
+    Returns None when no unit file exists, nothing assigns a usable value,
+    or the last assignment is unusable (a value needing `$`/`%`/escape
+    expansion is not a path the reporter can check). A bare Environment=
+    line resets earlier assignments, matching systemd.
+    """
+    path = None
+    for unit in AGENT_UNIT_PATHS:
+        text = _read_text(unit)
+        if text is not None:
+            path = _unit_build_path(text, path)
+            break
+    for dropin_dir in AGENT_UNIT_DROPIN_DIRS:
+        try:
+            names = sorted(os.listdir(dropin_dir))
+        except OSError:
+            continue
+        for name in names:
+            if name.endswith(".conf"):
+                text = _read_text(os.path.join(dropin_dir, name))
+                if text is not None:
+                    path = _unit_build_path(text, path)
+    return path
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _unit_build_path(text, current):
+    """Apply a unit file's [Service] Environment= lines to `current`.
+
+    Only the exact BUILDKITE_BUILD_PATH setting is extracted; every other
+    assignment is discarded unread.
+    """
+    in_service = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            in_service = line == "[Service]"
+            continue
+        if not in_service or not line.startswith("Environment="):
+            continue
+        rest = line[len("Environment="):]
+        if not rest.strip():
+            current = None  # a bare Environment= resets all assignments
+            continue
+        for word in _unit_words(rest):
+            if word.startswith("BUILDKITE_BUILD_PATH="):
+                value = word[len("BUILDKITE_BUILD_PATH="):]
+                current = value if _usable_path(value) else None
+    return current
+
+
+def _unit_words(text):
+    """Assignments in an Environment= value, honoring double quotes.
+
+    A backslash stays a plain character, so a value needing escape
+    expansion contains one and reads as unusable later. An unbalanced
+    quote makes the whole line unusable.
+    """
+    words = []
+    word = []
+    quoted = False
+    for char in text:
+        if char == '"':
+            quoted = not quoted
+        elif quoted or not char.isspace():
+            word.append(char)
+        elif word:
+            words.append("".join(word))
+            word = []
+    if quoted:
+        return []
+    if word:
+        words.append("".join(word))
+    return words
+
+
+def _usable_path(value):
+    """An absolute path needing no expansion."""
+    return (value.startswith("/")
+            and not any(c in value for c in "$%\\"))
+
+
+def find_root_owned_slots(patterns=None, root_uid=0):
     """Checkout dirs the agent can't delete because of root-owned files.
 
     Job containers run as root, so a directory created in the bind-mounted
     checkout comes out root:root 0755 and the agent can't empty it; the next
     clone on that slot fails. Only root-owned top-level directories are
-    walked, so a normal checkout costs one scandir. Raises on an unreadable
+    walked, so a normal checkout costs one scandir. With no `patterns` the
+    agent's effective build-path is used (see checkout_patterns), falling
+    back to CHECKOUT_GLOBS when it can't be read. Raises on an unreadable
     checkout; the caller reports null rather than an empty list.
     """
+    if patterns is None:
+        patterns = checkout_patterns()
     slots = []
     for pattern in patterns:
         for checkout in sorted(glob.glob(pattern)):
@@ -773,6 +969,262 @@ def collect_host_metrics():
     }
 
 
+def _read_host_tz_name(localtime_path="/etc/localtime", timezone_path="/etc/timezone"):
+    """Return the host's IANA timezone name (e.g. 'America/Los_Angeles'), or None."""
+    resolved = os.path.realpath(localtime_path)
+    marker = "/zoneinfo/"
+    if marker in resolved:
+        return resolved.split(marker, 1)[1]
+    try:
+        with open(timezone_path, encoding="utf-8") as f:
+            name = f.read().strip()
+        return name or None
+    except OSError:
+        # Hosts without /etc/timezone fall back to UTC-only numeric offset handling.
+        return None
+
+
+def _parse_fm_log_time(line, tz_offset, tz_name=None):
+    """Parse '[Dec 10 2026 14:34:06] ...' in host timezone -> UTC epoch s.
+
+    Uses the host's IANA timezone rules (`tz_name`) so historical timestamps use
+    their own UTC offset across DST transitions and ambiguous fall-back repeated
+    hours or nonexistent spring-forward gaps fail safe (return None). Without an
+    IANA name, only UTC offsets ('+0000'/'-0000') are accepted.
+
+    Args:
+        line: One line from /var/log/fabricmanager.log.
+        tz_offset: Host numeric UTC offset from `date +%z` (e.g. '-0800', '+0000').
+        tz_name: Host IANA timezone name (e.g. 'America/Los_Angeles'), or None.
+
+    Returns:
+        UTC epoch seconds as int, or None if invalid or DST-ambiguous.
+    """
+    ts_match = FM_LOG_TS_RE.match(line.strip())
+    if not ts_match:
+        return None
+    month = FM_LOG_MONTHS.get(ts_match.group(1))
+    if month is None:
+        return None
+    try:
+        naive = datetime.datetime(
+            int(ts_match.group(3)),
+            month,
+            int(ts_match.group(2)),
+            int(ts_match.group(4)),
+            int(ts_match.group(5)),
+            int(ts_match.group(6)),
+        )
+    except ValueError:
+        return None
+    if tz_name:
+        try:
+            zi = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+        dt0 = naive.replace(tzinfo=zi, fold=0)
+        dt1 = naive.replace(tzinfo=zi, fold=1)
+        if dt0.utcoffset() != dt1.utcoffset():
+            return None
+        if dt0.astimezone(datetime.timezone.utc).astimezone(zi).replace(tzinfo=None) != naive:
+            return None
+        return int(dt0.timestamp())
+    if (tz_offset or "").strip() in ("+0000", "-0000"):
+        return int(naive.replace(tzinfo=datetime.timezone.utc).timestamp())
+    return None
+
+
+def _confirmed_refusal_time(refusals, now_s, fm_last_ok_s=None):
+    """Return the newest confirmed refusal timestamp (UTC epoch s), or None.
+
+    Args:
+        refusals: Kernel NV_ERR_FABRIC_MANAGER_NOT_PRESENT timestamps (UTC epoch s).
+        now_s: Current host wall-clock time (UTC epoch s).
+        fm_last_ok_s: Newest FM multicast allocation timestamp (UTC epoch s), or None.
+
+    Returns:
+        Newest confirmed refusal timestamp (float) inside FABRIC_ERROR_WINDOW, or None.
+    """
+    if fm_last_ok_s is not None and fm_last_ok_s <= now_s + FM_FUTURE_SLACK_SECONDS:
+        active = [ts for ts in refusals if ts >= fm_last_ok_s]
+    else:
+        active = list(refusals)
+    if not active:
+        return None
+    active.sort()
+    confirmed_at = None
+    lo = 0
+    for later in active:
+        while active[lo] < later - FABRIC_ERROR_WINDOW:
+            lo += 1
+        if later - active[lo] >= FABRIC_ERROR_MIN_SPAN:
+            confirmed_at = later
+    if confirmed_at is not None and now_s - confirmed_at <= FABRIC_ERROR_WINDOW:
+        return confirmed_at
+    return None
+
+
+def _read_fm_last_ok_line(log_path=None):
+    """Read the newest successful multicast allocation line from FM's log tail.
+
+    Returns None when the log is absent, unreadable, or has no allocation line.
+    """
+    path = log_path or FM_LOG_PATH
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - FM_LOG_TAIL_BYTES))
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        # Hosts without Fabric Manager (or with no log yet) fail safe: no
+        # refusals are suppressed.
+        return None
+    for line in reversed(chunk.splitlines()):
+        if FM_OK_RE.search(line):
+            return line
+    return None
+
+
+def parse_fabric_output(now_s, journal_out, nvlink_out, smi_out,
+                        fm_ok_line=None, tz_offset="+0000", tz_name=None):
+    """Parse wall-clock time, kernel journal, nvlink -s and nvidia-smi fabric fields -> (ok, error).
+
+    Accepts both 8-column (driver 580+/595+) and 3-column (driver 570, where
+    fabric.health.* fields are unsupported and values carry 'state '/'status '
+    prefixes) nvidia-smi output. MIG-mode nvlink output with no Link lines is
+    healthy. Raises RuntimeError when no GPU fabric row was parsed.
+    """
+    refusals = []
+    for line in journal_out.splitlines():
+        if "NV_ERR_FABRIC_MANAGER_NOT_PRESENT" not in line:
+            continue
+        # journalctl -o short-unix: "1796940775.672054 host kernel: NVRM: ..."
+        try:
+            refusals.append(float(line.split()[0]))
+        except (IndexError, ValueError):
+            pass
+
+    links = {}  # GPU index -> [total, inactive]
+    gpu = None
+    for line in nvlink_out.splitlines():
+        if line.startswith("GPU "):
+            try:
+                gpu = int(line.split()[1].rstrip(":"))
+            except (IndexError, ValueError):
+                gpu = None
+            else:
+                links[gpu] = [0, 0]
+        elif line.strip().startswith("Link ") and gpu is not None:
+            links[gpu][0] += 1
+            links[gpu][1] += "inactive" in line.lower()
+
+    problems = {}
+    for line in smi_out.splitlines():
+        cols = [col.strip() for col in line.split(",")]
+        if len(cols) not in (3, 8) or not cols[0].isdigit():
+            continue
+        index = cols[0]
+        state = re.sub(r"^state\s+", "", cols[1])
+        status = re.sub(r"^status\s+", "", cols[2])
+        if len(cols) == 8:
+            health, bandwidth = cols[3], cols[4]
+            recovery, unhealthy, timeout = (flag == "True" for flag in cols[5:8])
+        else:
+            health = bandwidth = "N/A"
+            recovery = unhealthy = timeout = False
+
+        if state not in ("Completed", "N/A"):
+            problem = f"fabric state {state}"
+        elif state == "Completed" and status not in ("Success", "N/A"):
+            problem = f"fabric status {status}"
+        elif health not in ("Healthy", "N/A"):
+            problem = f"fabric health {health}"
+        elif bandwidth not in ("Full", "N/A"):
+            problem = f"fabric bandwidth {bandwidth}"
+        elif recovery:
+            problem = "fabric route recovery in progress"
+        elif unhealthy:
+            problem = "fabric route unhealthy"
+        elif timeout:
+            problem = "fabric access timeout recovery"
+        else:
+            problem = ""
+        problems.setdefault(problem, []).append(int(index))
+
+    if not problems:
+        raise RuntimeError("no fabric reading")
+
+    errors = []
+    fm_last_ok_s = (
+        _parse_fm_log_time(fm_ok_line, tz_offset, tz_name=tz_name)
+        if fm_ok_line else None
+    )
+    confirmed_at = _confirmed_refusal_time(refusals, now_s, fm_last_ok_s)
+    if confirmed_at is not None:
+        minutes = max(0, round((now_s - confirmed_at) / 60))
+        errors.append(
+            f"the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT {minutes} min ago"
+        )
+    for index, (total, inactive) in links.items():
+        if inactive:
+            errors.append(f"GPU {index} {inactive} of {total} NVLinks inactive")
+    for problem, gpus in problems.items():
+        if not problem:
+            continue
+        contiguous = gpus == list(range(gpus[0], gpus[-1] + 1))
+        names = (
+            f"{gpus[0]}-{gpus[-1]}" if contiguous and len(gpus) > 2
+            else ",".join(str(g) for g in gpus)
+        )
+        errors.append(f"GPU {names} {problem}")
+    return not errors, "; ".join(errors) or None
+
+
+def query_fabric():
+    """Read wall clock, recent kernel journal, FM log tail, nvlink and GPU fabric fields."""
+    local_now = datetime.datetime.now().astimezone()
+    now_s = int(local_now.timestamp())
+    tz_offset = local_now.strftime("%z")
+    tz_name = _read_host_tz_name()
+    journal_res = subprocess.run(
+        [
+            "journalctl", "-k", "-b", "0",
+            "--since", "2 hours ago",
+            "-o", "short-unix", "--no-pager",
+        ],
+        capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+    )
+    if journal_res.returncode != 0:
+        raise RuntimeError(f"journalctl failed: {journal_res.stderr.strip()}")
+    fm_ok_line = _read_fm_last_ok_line()
+    nvlink_res = subprocess.run(
+        ["nvidia-smi", "nvlink", "-s"],
+        capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+    )
+    if nvlink_res.returncode != 0:
+        raise RuntimeError(f"nvidia-smi nvlink -s failed: {nvlink_res.stderr.strip()}")
+    smi_res = subprocess.run(
+        ["nvidia-smi", f"--query-gpu={FABRIC_FULL_FIELDS}", "--format=csv,noheader"],
+        capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+    )
+    if smi_res.returncode != 0:
+        combined = f"{smi_res.stdout} {smi_res.stderr}".lower()
+        if "not a valid field" in combined:
+            smi_res = subprocess.run(
+                ["nvidia-smi", f"--query-gpu={FABRIC_BASIC_FIELDS}", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=FAULT_QUERY_TIMEOUT,
+            )
+        if smi_res.returncode != 0:
+            raise RuntimeError(
+                f"nvidia-smi fabric query failed: {(smi_res.stderr or smi_res.stdout).strip()}"
+            )
+    return parse_fabric_output(
+        now_s, journal_res.stdout, nvlink_res.stdout, smi_res.stdout,
+        fm_ok_line=fm_ok_line, tz_offset=tz_offset, tz_name=tz_name,
+    )
+
+
 def report(gpus, host, status, last_error, faults=None):
     payload = json.dumps({
         "hostname": HOSTNAME,
@@ -804,7 +1256,8 @@ def main():
     host = collect_host_metrics()
     faults = {"xids": None, "mig_slices": None, "root_owned_slots": None,
               "gpu_query_hung": False, "gpu_query_error": None,
-              "docker_ok": None, "docker_error": None}
+              "docker_ok": None, "docker_error": None,
+              "fabric_ok": None, "fabric_error": None}
 
     try:
         gpus = query_gpus()
@@ -841,13 +1294,15 @@ def main():
             for gpu in gpus:
                 gpu.update(fault_fields.get(gpu["index"], {}))
 
-        # Skipped when nvidia-smi already failed: a hung driver would cost
-        # another timeout for a reading that can't be trusted.
+        # MIG utilization and the slice count both come from DCGM. Skipped
+        # when nvidia-smi already failed: a hung driver would cost another
+        # timeout for a reading that can't be trusted.
+        faults["mig_slices"] = query_mig(gpus)
+
         try:
-            faults["mig_slices"] = query_mig_slices()
+            faults["fabric_ok"], faults["fabric_error"] = query_fabric()
         except Exception as e:
-            print(f"MIG slice query failed: {e}", file=sys.stderr)
-        fill_mig_util(gpus)
+            print(f"GPU fabric health query failed: {e}", file=sys.stderr)
 
     # Xids are read even when nvidia-smi fails: Xid 79 (fallen off the bus)
     # is exactly when it does.

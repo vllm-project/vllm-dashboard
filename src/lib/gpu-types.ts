@@ -15,6 +15,19 @@ export interface GpuSnapshot {
   sample_count: number;
 }
 
+export interface GpuAllocation {
+  allocation_key: string;
+  kind: "public" | "other";
+  pipeline: string | null;
+  build_number: number | null;
+  job_uuid: string | null;
+  job_label: string | null;
+  job_url: string | null;
+  queue: string | null;
+  mem_quota_mb: number;
+  mem_used_mb: number | null;
+}
+
 export interface GpuLatest {
   hostname: string;
   gpu_index: number;
@@ -26,6 +39,8 @@ export interface GpuLatest {
   power_draw_w: number | null;
   power_limit_w: number | null;
   reported_at: string;
+  /** Present on Kubernetes nodes that report per-GPU workload allocations. */
+  allocations?: GpuAllocation[];
 }
 
 /** Latest host-level report for one hostname, as stored in host_snapshots. */
@@ -42,6 +57,8 @@ export interface HostLatest {
   node_conditions: NormalizedNodeConditions | null;
   /** MIG slices on the host: 0 without MIG, null when unread. */
   mig_slices: number | null;
+  /** Kubernetes allocatable nvidia.com/gpu count (> gpuCount on HAMi nodes); null on bare-metal. */
+  allocatable_gpus?: number | null;
   reported_at: string;
 }
 

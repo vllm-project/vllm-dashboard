@@ -169,6 +169,19 @@ class HostFaultObservation:
     # exists and the daemon answers), and why not.
     docker_ok: bool | None = None
     docker_error: str | None = None
+    # Kubernetes only: whether every GPU's NVLink fabric is registered and
+    # healthy and the driver still reaches Fabric Manager, and why not.
+    fabric_ok: bool | None = None
+    fabric_error: str | None = None
+    # Kubernetes only: how many of the host's GPUs had their DCGM power
+    # reading change within DCGM_LIVE_WINDOW.
+    live_gpus: int | None = None
+    # The newest reading whose GPU query answered, looked up within
+    # HANG_UNBROKEN + READING_MAX_AGE (None: no answer in that time).
+    last_answered_at: datetime | None = None
+    # Kubernetes only: whether the node can take jobs (Ready and not
+    # cordoned). None on hosts that report no node conditions.
+    serving: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -322,6 +335,18 @@ class InfraSnapshotPort(Protocol):
         """(hostname, queue) for every recently connected Buildkite agent."""
         ...
 
+    def agents_polled_at(self) -> datetime | None:
+        """When Buildkite's agents were last polled (the newest agent
+        snapshot), or None if never."""
+        ...
+
+    def last_agent_queues(
+        self, hostnames: Iterable[str], *, since: datetime | None = None
+    ) -> list[tuple[str, str]]:
+        """(agent hostname, queue) from the newest agent snapshot of each of
+        `hostnames` polled at or after `since` (any age when None)."""
+        ...
+
 
 class InfraStore(Protocol):
     def infra_state(self) -> InfraStateSnapshot: ...
@@ -369,12 +394,35 @@ def _plan_unreporting(
         )
         episode = open_episodes.get(key)
         last_seen = latest_reports.get(hostname, state.last_reported_at)
+        unretired = False
         if state.retired_at is not None:
+            # An operator retired it while its own recent reports still keep
+            # it expected (a node re-created under a new name). It stays
+            # retired until it reports again or those reports age out.
+            held = (
+                last_seen is not None
+                and last_seen <= state.retired_at
+                and now - last_seen <= RETIREMENT_AGE
+            )
             # A retired host that rejoins the expected set (a replacement
             # node reusing the name) alerts again from a clean count.
-            if hostname not in expected_hosts:
+            if held or hostname not in expected_hosts:
+                # Auto-retirement closes the episode itself, so one still
+                # open here was retired by hand.
+                if episode is not None:
+                    resolved.append(
+                        replace(
+                            episode,
+                            resolved_at=now,
+                            details={
+                                **episode.details,
+                                "resolution": "operator_retired",
+                            },
+                        )
+                    )
                 continue
             state = replace(state, retired_at=None, consecutive_breaches=0)
+            unretired = True
         fresh = last_seen is not None and now - last_seen <= silence
         if hostname not in expected_hosts:
             # A never-reported host has an unknown silence start, so only a
@@ -412,7 +460,8 @@ def _plan_unreporting(
                 )
             continue
         if fresh:
-            if state.consecutive_breaches or episode is not None:
+            # An un-retirement is stored even with nothing else to record.
+            if state.consecutive_breaches or episode is not None or unretired:
                 out_states.append(
                     replace(state, consecutive_breaches=0, last_reported_at=last_seen)
                 )
@@ -685,6 +734,43 @@ def _plan_gpu_dead_memory(
     )
 
 
+def _pool_gpu_floor(
+    host: str,
+    pools: Mapping[str, tuple[str, str]],
+    states: Mapping[tuple[str, str], InfraSubjectState],
+) -> int:
+    """The GPU-count baseline most of a host's pool peers keep, else 0.
+
+    A host's own baseline starts at its first reading, so a node created or
+    renamed with a GPU already missing would learn the short count as normal.
+
+    Args:
+        host: The host whose floor to find.
+        pools: host -> (cluster, pool) for every pilot host.
+        states: Durable subject state, holding each host's `baseline_gpus`.
+
+    Returns:
+        The baseline more than half of the host's pool peers keep, else 0.
+        A peer with no baseline yet counts as 0, so one early peer cannot
+        decide for the pool.
+    """
+    if host not in pools:
+        return 0
+    pool = pools[host][1]
+    peer_baselines: list[int] = []
+    for other, (_, other_pool) in pools.items():
+        if other == host or other_pool != pool:
+            continue
+        state = states.get((InfraAlertType.GPU_COUNT.value, f"gpu-count:{other}"))
+        peer_baselines.append(
+            int(state.details.get("baseline_gpus") or 0) if state else 0
+        )
+    if not peer_baselines:
+        return 0
+    value, votes = Counter(peer_baselines).most_common(1)[0]
+    return value if votes * 2 > len(peer_baselines) else 0
+
+
 def _plan_gpu_count(
     *,
     now: datetime,
@@ -692,6 +778,7 @@ def _plan_gpu_count(
     gpu_counts: list[GpuCountObservation],
     states: Mapping[tuple[str, str], InfraSubjectState],
     open_episodes: Mapping[tuple[str, str], InfraAlertEpisode],
+    pools: Mapping[str, tuple[str, str]],
 ) -> InfraScanPlan:
     out_states: list[InfraSubjectState] = []
     opened: list[InfraAlertEpisode] = []
@@ -707,9 +794,12 @@ def _plan_gpu_count(
         # rolling-window baseline would absorb the missing GPU once the window
         # passed and silently resolve the episode — the exact blindness this
         # alert exists to remove. Ratcheting also means a host's first scan can
-        # never breach, and genuinely added capacity raises the bar instead.
+        # never breach on its own readings; the pool floor covers a host that
+        # first reports short. Genuinely added capacity raises the bar instead.
         baseline = max(
-            int(state.details.get("baseline_gpus") or 0), reading.observed_gpus
+            int(state.details.get("baseline_gpus") or 0),
+            reading.observed_gpus,
+            _pool_gpu_floor(reading.hostname, pools, states),
         )
         missing = baseline - reading.observed_gpus
         details = {
@@ -775,14 +865,35 @@ K8S_NODE_QUEUES = {"inf-4x8h100-": "mithril-h100-pool", "dgxb200-": "b200-k8s"}
 READING_MAX_AGE = timedelta(seconds=60)
 # Host faults need this many consecutive scans that each fail a fresh reading.
 HOST_FAULT_CHECKS = 2
+# A full disk needs one more. A Kubernetes node's disk fills during image
+# pulls until the kubelet's next image cleanup (every 5 minutes), and two
+# scans 5 minutes apart can both land inside one such spike.
+DISK_FAULT_CHECKS = 3
+# A Kubernetes node's nvidia-smi can block for minutes behind another
+# process's driver teardown while its GPUs keep working. DCGM reads the GPUs
+# by another path, so a hang counts only when some GPU's DCGM power reading
+# has not changed in this window (healthy GPUs change every reading).
+DCGM_LIVE_WINDOW = timedelta(minutes=10)
+# The scan reads only each host's latest reading, so a stall whose readings
+# alternate hung and answered can trip two scans by sampling. A hang reading
+# counts only once no GPU query has answered for this long, whatever the
+# scans saw. Replayed over every hung stretch since 2026-10-20: the one real
+# hang went 25.8 min without an answer; every stall that cleared itself went
+# at most 9.0. A real hang trips about 20 min in (Xids catch most sooner).
+HANG_UNBROKEN = timedelta(minutes=15)
 # GPU hardware Xids from NVIDIA's Xid catalog. First-sight ones trip on one
 # event; repeat ones on XID_REPEATS of the same Xid on one GPU in XID_WINDOW.
-FIRST_SIGHT_XIDS = frozenset({48, 54, 64, 79, 110, 140, 143, 157, 171, 172})
+# 171/172 carry no catalog action (detail rows of Xid 48) and are left out.
+# First sight: catalog RESET_GPU, RESTART_BM or CHECK_MECHANICALS, plus 157
+# (resource retirement failure): the catalog says IGNORE, but we treat it as
+# a dead GPU.
+FIRST_SIGHT_XIDS = frozenset({48, 54, 64, 79, 110, 140, 143, 157})
 # NVLink 5 errors, B200 only. The design wants only those whose decoded
 # message says fatal hardware, but the device-plugin feed carries no decoded
 # severity, so every one counts.
 B200_FIRST_SIGHT_XIDS = frozenset(range(144, 151))
-REPEAT_XIDS = frozenset({46, 62, 74, 95, 109, 119, 120, 136, 158})
+# Repeat: catalog RESET_GPU, where one event can be a job's own fault.
+REPEAT_XIDS = frozenset({46, 62, 74, 95, 109, 119, 120, 136, 155, 156, 158})
 TRIGGER_XIDS = FIRST_SIGHT_XIDS | B200_FIRST_SIGHT_XIDS | REPEAT_XIDS
 XID_WINDOW = timedelta(hours=24)
 XID_REPEATS = 3
@@ -799,6 +910,11 @@ def normalize_hostname(hostname: str) -> str:
     if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", name):
         return name
     return name.split(".", 1)[0]
+
+
+# How recent an agent snapshot must be to count as connected; agent_queues
+# reads the same window.
+AGENT_FRESHNESS = timedelta(minutes=15)
 
 
 def pilot_pools(
@@ -822,6 +938,34 @@ def pilot_pools(
     return pools
 
 
+def gpu_hung(
+    cluster: str, reading: HostFaultObservation, baseline_gpus: int
+) -> bool | None:
+    """The reading's GPU hang: False if a query answered within
+    HANG_UNBROKEN of it, None while every GPU still answers DCGM.
+
+    Every GPU means the GPU-count baseline (the most GPUs the host has ever
+    reported), not the node's scheduler capacity: that drops when a GPU is
+    lost and multiplies under GPU sharing. Only Kubernetes nodes read DCGM;
+    an H200 host's hang stands as reported. None neither advances nor resets
+    the streak, so a hang that outlasts DCGM's answers trips on the next check.
+    """
+    if (
+        reading.last_answered_at is not None
+        and reading.reported_at - reading.last_answered_at < HANG_UNBROKEN
+    ):
+        return False
+    if (
+        reading.gpu_query_hung
+        and cluster != "h200"
+        and baseline_gpus > 0
+        and reading.live_gpus is not None
+        and reading.live_gpus >= baseline_gpus
+    ):
+        return None
+    return reading.gpu_query_hung
+
+
 def plan_trigger_rules(
     *,
     now: datetime,
@@ -840,7 +984,7 @@ def plan_trigger_rules(
 
     GPU hardware faults trip on first sight: one fresh reading, or one Xid
     in the last day. Host faults trip on HOST_FAULT_CHECKS consecutive scans
-    that each see the fault on a fresh reading no earlier scan used; a missing
+    (DISK_FAULT_CHECKS for a full disk) that each see the fault on a fresh reading no earlier scan used; a missing
     or reused reading neither advances nor resets the streak, kept per host
     and rule in subject state. Hardware decisions come first, so they win
     when one host trips several rules.
@@ -881,7 +1025,13 @@ def plan_trigger_rules(
         if episode.details.get("stage") == "resolve_requested"
     }
 
-    def check(host: str, rule: str, failing: bool | None, at: datetime | None) -> bool:
+    def check(
+        host: str,
+        rule: str,
+        failing: bool | None,
+        at: datetime | None,
+        needed: int = HOST_FAULT_CHECKS,
+    ) -> bool:
         """Advance one host-fault streak; True when it trips this scan."""
         key = (kind, f"rule:{rule}:{host}")
         state = states.get(key, InfraSubjectState(*key))
@@ -898,7 +1048,7 @@ def plan_trigger_rules(
         out_states.append(
             replace(state, consecutive_breaches=streak, last_reported_at=at)
         )
-        return streak >= (1 if host in waiting else HOST_FAULT_CHECKS)
+        return streak >= (1 if host in waiting else needed)
 
     for fault in sorted(gpu_faults, key=lambda r: (r.hostname, r.gpu_index)):
         if fault.hostname not in pools or not fresh(fault.reported_at):
@@ -1023,8 +1173,13 @@ def plan_trigger_rules(
             else f"on {HOST_FAULT_CHECKS} consecutive checks"
         )
         reading = latest.get(host)
+        counted = states.get((InfraAlertType.GPU_COUNT.value, f"gpu-count:{host}"))
+        baseline_gpus = int(counted.details.get("baseline_gpus") or 0) if counted else 0
         if reading is not None and check(
-            host, "gpu_hang", reading.gpu_query_hung, reading.reported_at
+            host,
+            "gpu_hang",
+            gpu_hung(cluster, reading, baseline_gpus),
+            reading.reported_at,
         ):
             decide(
                 host,
@@ -1081,13 +1236,20 @@ def plan_trigger_rules(
             ]
             full = [m for m in mounts if m.used_percent >= disk.threshold_value]
             at = max((m.reported_at for m in mounts), default=None)
-            if check(host, "disk", bool(full) if mounts else None, at) and at:
+            failing = bool(full) if mounts else None
+            if check(host, "disk", failing, at, DISK_FAULT_CHECKS) and at:
                 worst = max(full, key=lambda m: m.used_percent)
+                disk_checks = (
+                    checks
+                    if host in waiting
+                    else f"on {DISK_FAULT_CHECKS} consecutive checks"
+                )
                 decide(
                     host,
                     "disk",
-                    f"disk {worst.mount_point} at {worst.used_percent:.0f}% "
-                    f"used {checks}",
+                    # A Kubernetes node's reporter sends no mount point.
+                    f"disk {worst.mount_point or worst.device} at "
+                    f"{worst.used_percent:.0f}% used {disk_checks}",
                     mount_point=worst.mount_point,
                     used_percent=round(worst.used_percent, 1),
                     threshold_percent=disk.threshold_value,
@@ -1114,6 +1276,23 @@ def plan_trigger_rules(
                     threshold_mib=dead.threshold_value,
                     reading_at=at.isoformat(),
                 )
+
+        # Without Fabric Manager every NVLS job (NCCL, DeepEP, FlashInfer
+        # allreduce) fails while single-GPU jobs pass, so job failures alone
+        # never trip it (seen 2026-11-13).
+        if reading is not None and check(
+            host,
+            "fabric",
+            (not reading.fabric_ok) if reading.fabric_ok is not None else None,
+            reading.reported_at,
+        ):
+            decide(
+                host,
+                "fabric",
+                f"the GPU fabric is unhealthy ({reading.fabric_error}) {checks}",
+                error=reading.fabric_error,
+                reading_at=reading.reported_at.isoformat(),
+            )
 
         if cluster != "h200":
             continue
@@ -1158,6 +1337,7 @@ def plan_trigger_rules(
             baseline = max(
                 int(previous.details.get("baseline_gpus") or 0) if previous else 0,
                 observed.observed_gpus,
+                _pool_gpu_floor(host, pools, states),
             )
             missing = baseline - observed.observed_gpus
             if check(
@@ -1242,6 +1422,21 @@ def _actuator_stuck(
     return kind if now - started >= timeout else None
 
 
+def _h200_host_locked(episode: InfraAlertEpisode) -> bool:
+    """Whether an H200 host confirmed writing its persistent quarantine marker."""
+    locked_id = episode.details.get("host_locked_alert_id")
+    if not isinstance(locked_id, int) or isinstance(locked_id, bool):
+        return False
+    return locked_id == episode.alert_id
+
+
+def _h200_host_lock_timed_out(episode: InfraAlertEpisode, now: datetime) -> bool:
+    """Fallback when a hung or unreachable H200 host cannot acknowledge its marker."""
+    since = episode.details.get("commanded_at")
+    started = datetime.fromisoformat(str(since)) if since else episode.opened_at
+    return now - started >= ACTUATOR_CONFIRM_TIMEOUT
+
+
 def _read_since_resolve(episode: InfraAlertEpisode, read_at: datetime | None) -> bool:
     if read_at is None:
         return False
@@ -1284,7 +1479,9 @@ REPEAT_WINDOW = timedelta(days=7)
 BREAKER_RECORD_KEY = "limits:commands"
 # Limit details a later verdict replaces; cleared when a held or dry-run
 # episode moves on, so an old hold or page doesn't follow it.
-LIMIT_DETAILS = ("held_reason", "would_hold", "breaker_count", "paged", "repeat_of")
+LIMIT_DETAILS = (
+    "held_reason", "would_hold", "breaker_count", "paged", "repeat_of", "out_of_ci"
+)
 HELD_REASONS = {
     "pool_cap": "pool cap",
     "last_host": "last serving host in its pool",
@@ -1300,6 +1497,7 @@ def _quarantine_limits(
     episodes: Mapping[str, InfraAlertEpisode],
     pool_sizes: Mapping[str, int],
     commands: Mapping[str, datetime] | None = None,
+    out_of_ci: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, str], int]:
     """Verdict per host whose decision would take it out this scan: 'apply',
     'page' (applied: a hardware fault on the last serving host), or a
@@ -1310,7 +1508,10 @@ def _quarantine_limits(
     the out stages, so the verdicts say what the limits would do. `commands`
     is when each host was last commanded out (BREAKER_RECORD_KEY), which the
     breaker counts alongside the hosts still out. A breaker hold sticks: the
-    host stays held while its decision stands.
+    host stays held while its decision stands. A host in `out_of_ci` serves no
+    jobs, so taking it out uses no pool slot and can't be the last serving
+    host, then or while its episode (marked `out_of_ci`) stays out; it still
+    counts toward the breaker, which guards against a bad detector.
     """
 
     def is_out(episode: InfraAlertEpisode) -> bool:
@@ -1323,8 +1524,20 @@ def _quarantine_limits(
         at = episode.details.get("commanded_at")
         return datetime.fromisoformat(str(at)) if at else episode.opened_at
 
+    def serves_nothing(episode: InfraAlertEpisode) -> bool:
+        # A dry-run episode took nothing out, so it follows the host as it is
+        # now (uncordoned since, or its agents back); a real quarantine keeps
+        # what it was when it went out.
+        if episode.details.get("stage") == "would":
+            return episode.subject_key in out_of_ci
+        return bool(episode.details.get("out_of_ci"))
+
     out_episodes = [episode for episode in episodes.values() if is_out(episode)]
-    out = Counter(str(episode.details.get("pool")) for episode in out_episodes)
+    out = Counter(
+        str(episode.details.get("pool"))
+        for episode in out_episodes
+        if not serves_nothing(episode)
+    )
     recent = len(
         {
             e.subject_key
@@ -1359,6 +1572,9 @@ def _quarantine_limits(
         if stage(host) == "held" and held_by == "detector_suspect":
             verdicts[host] = "detector_suspect"
             continue
+        if host in out_of_ci:
+            verdicts[host] = "apply"
+            continue
         size, taken = pool_sizes.get(decision.pool, 0), out[decision.pool]
         last_host = size - taken <= 1
         # A hardware fault skips the cap (design §4.4): a broken GPU only
@@ -1389,6 +1605,7 @@ def plan_quarantine(
     pool_sizes: Mapping[str, int] | None = None,
     faults: Mapping[str, str] | None = None,
     readings: Mapping[str, datetime] | None = None,
+    out_of_ci: frozenset[str] = frozenset(),
 ) -> InfraScanPlan:
     """Advance the quarantine sequence by one scan.
 
@@ -1436,6 +1653,7 @@ def plan_quarantine(
         episodes=episodes,
         pool_sizes=pool_sizes or {},
         commands=commands,
+        out_of_ci=out_of_ci,
     )
     for host in sorted(set(wanted) | set(episodes)):
         decision = wanted.get(host)
@@ -1450,6 +1668,9 @@ def plan_quarantine(
                 "reason": decision.reason,
                 "evidence": decision.evidence,
                 "commanded_at": now.isoformat(),
+                # It served no jobs: its pool's cap and last-host counts
+                # leave it out for as long as it stays out.
+                **({"out_of_ci": True} if host in out_of_ci else {}),
             }
             if decision is not None
             else {}
@@ -1519,11 +1740,28 @@ def plan_quarantine(
                     )
                 )
         elif stage == "quarantining" and actuator == "drained":
-            changes.append(
-                _stage_change(
-                    episode, {"stage": "quarantined", "quarantined_at": now.isoformat()}
+            cluster = episode.details.get("cluster")
+            if cluster != "h200" or _h200_host_locked(episode):
+                changes.append(
+                    _stage_change(
+                        episode,
+                        {
+                            "stage": "quarantined",
+                            "quarantined_at": now.isoformat(),
+                        },
+                    )
                 )
-            )
+            elif _h200_host_lock_timed_out(episode, now):
+                changes.append(
+                    _stage_change(
+                        episode,
+                        {
+                            "stage": "quarantined",
+                            "quarantined_at": now.isoformat(),
+                            "host_marker_unconfirmed": True,
+                        },
+                    )
+                )
         elif stage == "resolving" and actuator == "returned":
             changes.append(
                 _stage_change(episode, {"stage": "resolved"}, resolved_at=now)
@@ -1556,7 +1794,17 @@ def plan_quarantine(
             changes.append(
                 _stage_change(
                     episode,
-                    {"stage": "resolving", "resolving_at": now.isoformat()},
+                    {
+                        "stage": "resolving",
+                        "resolving_at": now.isoformat(),
+                        # Drop any pre-resolve actuator report so a stale
+                        # report cannot bounce or prematurely close the return.
+                        "actuator_state": None,
+                        "actuator_state_at": None,
+                        "actuator_observed": None,
+                        "verify_note": None,
+                        "verify_check": None,
+                    },
                     silent=True,
                 )
             )
@@ -1623,15 +1871,55 @@ def _pool_sizes(
 ) -> Counter[str]:
     """Hosts per pool: every mapped host, plus a host out of CI that no longer
     maps (a quarantined bare-metal host whose agents went away), so taking a
-    host out never shrinks its own pool's cap."""
+    host out never shrinks its own pool's cap. A host quarantined while it
+    served nothing (`out_of_ci` on its episode) counts on neither side: not
+    here and not as taken, even once its paused agents reconnect."""
     members = {host: pool for host, (_, pool) in pools.items()}
     for (alert_type, host), episode in open_episodes.items():
         if (
             alert_type == InfraAlertType.QUARANTINE.value
             and episode.details.get("stage") in OUT_STAGES
         ):
-            members.setdefault(host, str(episode.details.get("pool")))
+            if episode.details.get("out_of_ci"):
+                members.pop(host, None)
+            else:
+                members.setdefault(host, str(episode.details.get("pool")))
     return Counter(members.values())
+
+
+def _open_quarantine_pools(
+    open_episodes: Mapping[tuple[str, str], InfraAlertEpisode],
+    pools: Mapping[str, tuple[str, str]],
+    out_of_ci_pools: Mapping[str, tuple[str, str]],
+) -> dict[str, tuple[str, str]]:
+    """Retain (cluster, pool) for active quarantined hosts past RETIREMENT_AGE.
+
+    Once a host stops buildkite-agent.service, Buildkite stops reporting its
+    queues. After RETIREMENT_AGE (7 days), last_agent_queues expires; keeping
+    its recorded cluster/pool ensures trigger rules and Xid lookups still run
+    before resolve_requested moves to resolving. Excludes 'would' and 'held'
+    episodes so serving hosts never bypass pool caps.
+    """
+    preserved: dict[str, tuple[str, str]] = {}
+    for (kind, host), episode in open_episodes.items():
+        if kind != InfraAlertType.QUARANTINE.value:
+            continue
+        if episode.details.get("stage") not in (
+            "quarantining",
+            "quarantined",
+            "resolve_requested",
+            "resolving",
+        ):
+            continue
+        if host in pools or host in out_of_ci_pools:
+            continue
+        cluster = episode.details.get("cluster")
+        pool = episode.details.get("pool")
+        if cluster != "h200":
+            continue
+        if isinstance(pool, str) and pool:
+            preserved[host] = (cluster, pool)
+    return preserved
 
 
 def plan_infra_scan(
@@ -1647,8 +1935,9 @@ def plan_infra_scan(
     states: Mapping[tuple[str, str], InfraSubjectState],
     open_episodes: Mapping[tuple[str, str], InfraAlertEpisode],
     quarantine_decisions: Iterable[QuarantineDecision] = (),
-    quarantine_live: bool = False,
+    quarantine_live_clusters: frozenset[str] = frozenset(),
     pools: Mapping[str, tuple[str, str]] | None = None,
+    out_of_ci_pools: Mapping[str, tuple[str, str]] | None = None,
     gpu_faults: list[GpuFaultObservation] | None = None,
     host_faults: list[HostFaultObservation] | None = None,
     xid_events: list[XidEvent] | None = None,
@@ -1658,11 +1947,39 @@ def plan_infra_scan(
     Disabled threshold rows suppress their alert type entirely. The
     quarantine sequence always runs, so an open episode keeps advancing on
     actuator reports even when no decision names its host. Its decisions are
-    the trigger rules' first, then `quarantine_decisions`.
+    the trigger rules' first, then `quarantine_decisions`. Quarantine is live
+    only for `quarantine_live_clusters`: a decision on any other cluster is
+    treated as a dry-run trigger, so it opens a 'would' episode and takes no
+    slot, and each pool goes live on its own.
+
+    `out_of_ci_pools` are bare-metal hosts still reporting whose agents are
+    gone, mapped to their last pool: the trigger rules still read them, so a
+    fault opens an episode before the host is put back, but they don't count
+    as serving hosts: taking one out uses no pool slot and is never held as
+    the last serving host (the breaker still counts it).
     """
+    # A Kubernetes node that a person cordoned, or that is NotReady, takes no
+    # jobs: like a bare-metal host without agents it is still read, but is
+    # not a serving host of its pool. Only on a fresh reading, so a silent
+    # reporter never shrinks a pool. A node we cordoned stays counted through
+    # its episode (_pool_sizes).
+    idle = {
+        reading.hostname
+        for reading in host_faults or []
+        if reading.serving is False and now - reading.reported_at <= READING_MAX_AGE
+    }
+    out_of_ci_pools = {
+        **(out_of_ci_pools or {}),
+        **{host: pool for host, pool in (pools or {}).items() if host in idle},
+    }
+    pools = {host: pool for host, pool in (pools or {}).items() if host not in idle}
+    out_of_ci_pools = {
+        **out_of_ci_pools,
+        **_open_quarantine_pools(open_episodes, pools, out_of_ci_pools),
+    }
     rule_decisions, rule_states = plan_trigger_rules(
         now=now,
-        pools=pools or {},
+        pools={**(out_of_ci_pools or {}), **(pools or {})},
         thresholds=thresholds,
         gpu_faults=gpu_faults or [],
         host_faults=host_faults or [],
@@ -1732,6 +2049,12 @@ def plan_infra_scan(
                 if host_reading and host_reading.docker_ok is not None
                 else []
             )
+        elif rule == "fabric":
+            seen = (
+                [host_reading.reported_at]
+                if host_reading and host_reading.fabric_ok is not None
+                else []
+            )
         elif rule == "gpu_count":
             seen = [r.reported_at for r in gpu_counts if r.hostname == host]
         else:
@@ -1783,13 +2106,19 @@ def plan_infra_scan(
         InfraScanPlan(states=tuple(rule_states)),
         plan_quarantine(
             now=now,
-            live=quarantine_live,
-            decisions=[*rule_decisions, *quarantine_decisions],
+            live=bool(quarantine_live_clusters),
+            decisions=[
+                decision
+                if decision.cluster in quarantine_live_clusters
+                else replace(decision, dry_run=True)
+                for decision in [*rule_decisions, *quarantine_decisions]
+            ],
             states=states,
             open_episodes=open_episodes,
             pool_sizes=_pool_sizes(pools or {}, open_episodes),
             faults=faults,
             readings=readings,
+            out_of_ci=frozenset(out_of_ci_pools or {}),
         ),
     ]
     unreporting = thresholds.get(InfraAlertType.UNREPORTING.value)
@@ -1846,6 +2175,7 @@ def plan_infra_scan(
                 gpu_counts=gpu_counts,
                 states=states,
                 open_episodes=open_episodes,
+                pools={**(out_of_ci_pools or {}), **(pools or {})},
             )
         )
     return InfraScanPlan(
@@ -1876,10 +2206,10 @@ def _render_disk_subject(details: Mapping[str, Any], subject_key: str) -> str:
     return _code(subject_key)
 
 
-# Placeholder until the quarantine runbook page exists. The infra channel is
-# public: link only an access-controlled page, and keep resolve steps (endpoint,
-# token, commands) out of every post. Only the operator token holders resolve.
-QUARANTINE_RUNBOOK = "Runbook: to be linked before quarantine goes live."
+# The infra channel is public: link only an access-controlled page (a page in
+# the team's workspace), and keep resolve steps (endpoint, token, commands)
+# out of every post. Only the operator token holders resolve.
+QUARANTINE_RUNBOOK = "<https://app.notion.com/p/40f008ab1f5b81a690a9c8f768c6e4e2|Runbook>"
 
 
 PAGE_NOTE = "It is the last serving host in its pool; this pages a person."
@@ -1908,18 +2238,18 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
             reason += " (last serving host: would page a person)"
         if episode.details.get("repeat_of"):
             reason += " (again within 7 days of a resolve: would page a person)"
-        return f":eyes: *Quarantine (dry run)* — would quarantine {host}: {reason}"
+        return f":eyes: *Quarantine (dry run)* — would quarantine {host}\n{reason}"
     if stage == "held":
         held_by = HELD_REASONS.get(str(episode.details.get("held_reason")), "a limit")
         return (
-            f":double_vertical_bar: *Quarantine held* ({held_by}) — {host} keeps "
-            f"serving and is quarantined once a slot frees if this still holds: "
-            f"{reason}" + _repeat_note(episode)
+            f":double_vertical_bar: *Quarantine held* — {host} keeps serving\n"
+            f"Held ({held_by}): will be quarantined once a slot frees if this "
+            f"still holds: {reason}" + _repeat_note(episode)
         )
     if stage == "quarantining":
         return (
             f":construction: *Quarantine* — {host} will be quarantined once its "
-            f"running jobs finish: {reason}"
+            f"running jobs finish\n{reason}"
             + (f"\n{PAGE_NOTE}" if paged else "")
             + _repeat_note(episode)
         )
@@ -1927,15 +2257,20 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
         fault = _escape(episode.details.get("verify_note"))
         return (
             f":x: *Quarantine* — {host} still reports a fault after its resolve "
-            f"and stays quarantined: {fault}\n{QUARANTINE_RUNBOOK}"
+            f"and stays quarantined\n{fault}\n{QUARANTINE_RUNBOOK}"
         )
     if stage == "quarantined" and episode.details.get("verify_failed_at"):
         failure = _escape(episode.details.get("verify_note"))
         return (
             f":x: *Quarantine* — {host} failed its return check and stays "
-            f"quarantined: {failure}\n{QUARANTINE_RUNBOOK}"
+            f"quarantined\n{failure}\n{QUARANTINE_RUNBOOK}"
         )
     if stage == "quarantined":
+        if episode.details.get("host_marker_unconfirmed"):
+            return (
+                f":no_entry: *Quarantine* — {host} is quarantined\n"
+                f"Paused via Buildkite; host marker unconfirmed\n{QUARANTINE_RUNBOOK}"
+            )
         return f":no_entry: *Quarantine* — {host} is quarantined\n{QUARANTINE_RUNBOOK}"
     if stage == "resolved":
         by = _escape(episode.details.get("resolved_by") or "unknown")
@@ -1944,8 +2279,8 @@ def _render_quarantine(episode: InfraAlertEpisode) -> str:
         observed = episode.details.get("actuator_observed")
         note = observed.get("note") if isinstance(observed, dict) else None
         return (
-            f":white_check_mark: *Quarantine* — {host} is back in service "
-            f"(resolved by {by})" + (f"; {_escape(note)}" if note else "")
+            f":white_check_mark: *Quarantine* — {host} is back in service\n"
+            f"Resolved by {by}" + (f"\n{_escape(note)}" if note else "")
         )
     raise ValueError(f"no quarantine renderer for stage: {stage}")
 
@@ -1955,9 +2290,10 @@ def _render_detector_suspect(episodes: list[InfraAlertEpisode]) -> str:
     count = _escape(episodes[0].details.get("breaker_count"))
     return (
         f":warning: *Quarantine detector suspect* — {count} new quarantines "
-        f"within an hour (limit {FLEET_BREAKER_LIMIT}), so none from this scan "
-        f"were applied. Held: {hosts}\nThey stay held while their decisions "
-        "stand: a person needs to check the detector, or what these hosts share."
+        f"within an hour (limit {FLEET_BREAKER_LIMIT})\n"
+        f"None from this scan were applied. Held: {hosts}\n"
+        "They stay held while their decisions stand: a person needs to check "
+        "the detector, or what these hosts share."
     )
 
 
@@ -1966,8 +2302,8 @@ def _render_actuator_stuck(episode: InfraAlertEpisode) -> str:
     minutes = ACTUATOR_CONFIRM_TIMEOUT // timedelta(minutes=1)
     if episode.details.get("stage") == "resolve_requested":
         return (
-            f":warning: *Quarantine* — {host} has had no fresh reading for "
-            f"{minutes} min since it was resolved, so it stays out. Check its "
+            f":warning: *Quarantine* — {host} stays out (no fresh reading for "
+            f"{minutes} min)\nNo fresh reading since it was resolved. Check its "
             "reporter."
         )
     if episode.details.get("waiting_on_ci"):
@@ -1975,9 +2311,9 @@ def _render_actuator_stuck(episode: InfraAlertEpisode) -> str:
         note = observed.get("note") if isinstance(observed, dict) else None
         waited = CI_WAIT_NOTICE // timedelta(minutes=1)
         return (
-            f":hourglass: *Quarantine* — {host} has waited {waited} min for CI "
-            "jobs still on it to finish before its return check, so it stays "
-            f"out: {_escape(note)}"
+            f":hourglass: *Quarantine* — {host} stays out (waiting {waited} min "
+            "for CI jobs)\nCI jobs are still running before its return check: "
+            f"{_escape(note)}"
         )
     if episode.details.get("stage") == "resolving":
         doing = "has not confirmed returning"
@@ -1985,7 +2321,7 @@ def _render_actuator_stuck(episode: InfraAlertEpisode) -> str:
         doing = "has not confirmed taking out"
     return (
         f":warning: *Quarantine* — the actuator {doing} {host} after "
-        f"{minutes} min; the host may be half out. Check the actuator on its "
+        f"{minutes} min\nThe host may be half out. Check the actuator on its "
         "cluster or host."
     )
 
@@ -2083,6 +2419,11 @@ def _render_resolve(episode: InfraAlertEpisode) -> str:
                 f":package: *Infra retired* — host {hostname} stopped reporting "
                 "and was auto-retired after 7 days absent from every expected "
                 "source; it no longer alerts."
+            )
+        if episode.details.get("resolution") == "operator_retired":
+            return (
+                f":package: *Infra retired* — host {hostname} stopped reporting "
+                "and was retired by an operator; it alerts again once it reports."
             )
         return f":white_check_mark: *Infra resolved* — host {hostname} is reporting again"
     if episode.alert_type == InfraAlertType.DISK_USAGE:
@@ -2281,7 +2622,7 @@ class InfraScanHandler:
         job_failure_decisions: (
             Callable[[datetime], Iterable[QuarantineDecision]] | None
         ) = None,
-        quarantine_live: bool = False,
+        quarantine_live_clusters: frozenset[str] = frozenset(),
         operator_destination: str | None = None,
     ) -> None:
         self._hosts = hosts
@@ -2294,7 +2635,7 @@ class InfraScanHandler:
         # cached (see _job_failures).
         self._quarantine_decisions = quarantine_decisions
         self._job_failure_decisions = job_failure_decisions
-        self._quarantine_live = quarantine_live
+        self._quarantine_live_clusters = quarantine_live_clusters
         self._operator_destination = operator_destination
 
     def _job_failures(
@@ -2356,11 +2697,30 @@ class InfraScanHandler:
         }
         gpu_faults = self._snapshots.gpu_faults()
         host_faults = self._snapshots.host_faults()
-        pools = pilot_pools(
-            {fault.hostname for fault in gpu_faults}
-            | {reading.hostname for reading in host_faults},
-            self._snapshots.agent_queues(),
-        )
+        reporting = {fault.hostname for fault in gpu_faults} | {
+            reading.hostname for reading in host_faults
+        }
+        connected = self._snapshots.agent_queues()
+        pools = pilot_pools(reporting, connected)
+        # A host whose agents were stopped or drained still has its faults
+        # read, so a broken host is caught before its agents come back, up to
+        # RETIREMENT_AGE after its agents were last seen. Only while agents
+        # are being polled: if polling stops, every host looks agentless,
+        # and serving hosts must not lose the limits.
+        out_of_ci: dict[str, tuple[str, str]] = {}
+        polled_at = self._snapshots.agents_polled_at()
+        if polled_at is not None and now - polled_at <= AGENT_FRESHNESS:
+            last_queues = self._snapshots.last_agent_queues(
+                sorted(reporting - pools.keys()), since=now - RETIREMENT_AGE
+            )
+            for host, pool in pilot_pools(reporting, last_queues).items():
+                if host not in pools:
+                    out_of_ci[host] = pool
+        open_episodes = {
+            (episode.alert_type, episode.subject_key): episode
+            for episode in snapshot.open_episodes
+        }
+        out_of_ci.update(_open_quarantine_pools(open_episodes, pools, out_of_ci))
         job_failures, cache = self._job_failures(now, states)
         plan = plan_infra_scan(
             now=now,
@@ -2378,17 +2738,15 @@ class InfraScanHandler:
             gpu_dead_memory=self._snapshots.gpu_dead_memory(),
             gpu_counts=self._snapshots.gpu_counts(),
             states=states,
-            open_episodes={
-                (episode.alert_type, episode.subject_key): episode
-                for episode in snapshot.open_episodes
-            },
+            open_episodes=open_episodes,
             quarantine_decisions=[*job_failures, *self._quarantine_decisions()],
-            quarantine_live=self._quarantine_live,
+            quarantine_live_clusters=self._quarantine_live_clusters,
             pools=pools,
+            out_of_ci_pools=out_of_ci,
             gpu_faults=gpu_faults,
             host_faults=host_faults,
             xid_events=self._snapshots.xid_events(
-                hostnames=sorted(pools), since=now - XID_WINDOW
+                hostnames=sorted(pools.keys() | out_of_ci.keys()), since=now - XID_WINDOW
             ),
         )
         plan = replace(plan, states=plan.states + cache)

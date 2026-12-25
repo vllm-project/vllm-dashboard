@@ -16,6 +16,7 @@ import {
   buildSoftFailJobMatcher,
   buildTestAreaMapping,
   discoverGroupYamlPaths,
+  ensureTestAreaMapping,
   isOptionalJob,
   isSoftFailJob,
   parseBuildkiteYaml,
@@ -435,4 +436,29 @@ test("aggregateJobsByGroup keeps sharded steps in their group", () => {
   assert.equal(group.total, 1);
   assert.equal(group.state, "failed");
   assert.deepEqual(group.jobs.map((job) => job.name), ["Quantization Test"]);
+});
+
+test("keeps unknown failed shards visible while excluding infrastructure", () => {
+  const groups = aggregateJobsByGroup([
+    { name: "New test Shard 1/2", state: "passed" },
+    { name: "New test Shard 2/2", state: "failed", web_url: "https://example.com/job" },
+    { name: ":docker: images", state: "passed" },
+    { name: "bootstrap", state: "passed" },
+  ], mapping);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].group, "Uncategorized");
+  assert.equal(groups[0].failed, 1);
+  assert.equal(groups[0].total, 1);
+});
+
+test("uses the bundled roster when GitHub is unavailable on cold start", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  t.mock.method(console, "error", () => {});
+  const fallback = await ensureTestAreaMapping();
+  const [group] = aggregateJobsByGroup([{
+    name: ":nvidia: (B200) Distributed Preload with Mooncake Store Shard 1/2",
+    state: "failed",
+  }], fallback);
+  assert.equal(group.group, "Distributed");
+  assert.equal(group.failed, 1);
 });

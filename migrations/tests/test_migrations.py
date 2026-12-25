@@ -68,7 +68,18 @@ def test_expected_tables_are_created() -> None:
         "alerting_main_ci_job_updates",
         "alerting_infra_host_states",
         "alerting_infra_alerts",
+        "alerting_selector_full_runs",
+        "alerting_selector_run_components",
+        "alerting_selector_decisions",
+        "alerting_selector_alerts",
+        "alerting_rocm_attempts",
+        "alerting_rocm_group_results",
+        "alerting_rocm_threads",
+        "alerting_rocm_episodes",
+        "alerting_rocm_day_messages",
+        "alerting_rocm_state",
         "force_merge_records",
+        "gpu_allocations",
     }
 
     for table in expected_tables:
@@ -274,6 +285,40 @@ def test_infra_schema_preserves_one_open_episode_per_subject_and_widens_path() -
     assert "alerting_infra_alerts_alert_id_seq" in sql
     assert "DROP CONSTRAINT IF EXISTS alerting_notification_outbox_path_check" in sql
     for table in ("alerting_infra_host_states", "alerting_infra_alerts"):
+        assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY" in sql
+
+
+def test_selector_health_schema_keeps_one_open_episode_and_widens_path() -> None:
+    sql = (MIGRATIONS_DIR / "0036_selector_health.sql").read_text()
+
+    assert "'fast_ci', 'full_ci', 'main_ci', 'infra', 'selector'" in sql
+    assert "ON alerting_selector_alerts (condition, subject_key)\n    WHERE status = 'open'" in sql
+    assert "'run_incomplete', 'rows_degraded', 'stale', 'pr_stale', 'pr_errors'" in sql
+    assert "'ok', 'broken', 'off', 'pending', 'missing'" in sql
+    for column in (
+        "usable_rows",
+        "rows_not_passed",
+        "rows_trace_incomplete",
+        "rows_dropped",
+        "rows_incomplete",
+        "map_objects",
+        "map_device_objects",
+        "map_symbols",
+        "map_sources",
+        "collected",
+        "rows_degraded",
+        "kernrec_rocm_build",
+        "kernel_backends",
+    ):
+        assert f"    {column} " in sql
+    assert "REFERENCES alerting_selector_full_runs (build_number) ON DELETE CASCADE" in sql
+    assert "alerting_selector_alerts_alert_id_seq" in sql
+    for table in (
+        "alerting_selector_full_runs",
+        "alerting_selector_run_components",
+        "alerting_selector_decisions",
+        "alerting_selector_alerts",
+    ):
         assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY" in sql
 
 
@@ -526,8 +571,41 @@ def test_cli_reports_apply_lock_failure_without_traceback(
     assert "migration failed: another migration process" in error
 
 
+def test_rocm_schema_threads_the_outbox_and_locks_down_its_tables() -> None:
+    sql = (MIGRATIONS_DIR / "0054_rocm_alerts.sql").read_text()
+
+    assert "'fast_ci', 'full_ci', 'main_ci', 'infra', 'selector', 'triage', 'rocm'" in sql
+    assert "ADD COLUMN IF NOT EXISTS thread_parent text" in sql
+    assert "ADD COLUMN IF NOT EXISTS edit_of text" in sql
+    # One open episode per rule and subject; logs are never stored whole.
+    assert "ON alerting_rocm_episodes (rule, subject)\n    WHERE status = 'open'" in sql
+    assert "CHECK (length(line) <= 300)" in sql
+    assert "CHECK (id = 1)" in sql
+    for table in (
+        "alerting_rocm_attempts",
+        "alerting_rocm_group_results",
+        "alerting_rocm_threads",
+        "alerting_rocm_episodes",
+        "alerting_rocm_day_messages",
+        "alerting_rocm_state",
+    ):
+        assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY" in sql
+        assert f"public.{table}" in sql.split("protected_tables constant text :=")[1]
+
+
+def test_gpu_allocations_schema_keys_by_host_gpu_and_locks_down_api_roles() -> None:
+    sql = (MIGRATIONS_DIR / "0053_gpu_allocations.sql").read_text()
+
+    assert "CREATE TABLE IF NOT EXISTS gpu_allocations" in sql
+    assert "PRIMARY KEY (hostname, gpu_index, allocation_key)" in sql
+    assert "CHECK (kind IN ('public', 'other'))" in sql
+    assert "idx_gpu_allocations_reported" in sql
+    assert "ALTER TABLE gpu_allocations ENABLE ROW LEVEL SECURITY;" in sql
+    assert "REVOKE ALL ON TABLE gpu_allocations FROM %I" in sql
+
+
 def test_every_public_table_is_closed_to_the_supabase_api() -> None:
-    sql = (MIGRATIONS_DIR / "0036_secure_public_tables.sql").read_text()
+    sql = (MIGRATIONS_DIR / "0055_secure_public_tables.sql").read_text()
 
     assert "NOT c.relrowsecurity" in sql
     assert "ENABLE ROW LEVEL SECURITY" in sql
@@ -537,14 +615,14 @@ def test_every_public_table_is_closed_to_the_supabase_api() -> None:
         assert f"REVOKE ALL ON {kind} FROM %I" in sql
 
 
-def test_tables_created_after_0036_enable_row_level_security() -> None:
-    """0036 closed every table that existed; later migrations must close
+def test_tables_created_after_0055_enable_row_level_security() -> None:
+    """0055 closed every table that existed; later migrations must close
     the tables they create themselves."""
     create = re.compile(
         r"CREATE TABLE (?:IF NOT EXISTS )?(?:public\.)?(\w+)", re.IGNORECASE
     )
     for path in migration_files(MIGRATIONS_DIR):
-        if int(path.name[:4]) <= 36:
+        if int(path.name[:4]) <= 55:
             continue
         sql = path.read_text()
         for table in create.findall(sql):

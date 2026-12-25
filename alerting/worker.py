@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from alerting.commands import ScheduledCommand
+from alerting.daily_summary import CLUSTERS
+from alerting.fast_ci import rocm_page_group, rocm_slack_channel
 from alerting.ports import Clock, DeliveryMode
 from alerting.postgres import (
     build_daily_summary_runtime,
@@ -19,7 +21,9 @@ from alerting.postgres import (
     build_main_ci_analysis_runtime,
     build_main_ci_backstop_runtime,
     build_main_ci_runtime,
+    build_selector_health_runtime,
 )
+from alerting.rocm.store import build_rocm_runtime
 from alerting.runtime import AlertingRuntime, ProcessStatus
 from alerting.slack import SlackDeliveryPort
 
@@ -57,13 +61,25 @@ def _delivery_mode() -> DeliveryMode:
         raise RuntimeError("ALERTING_DELIVERY_MODE must be 'shadow' or 'live'") from exc
 
 
-def _quarantine_live() -> bool:
-    # Dry run unless explicitly switched: quarantines are recorded and posted
-    # as 'would', and the actuators only log them.
-    raw = os.environ.get("QUARANTINE_MODE", "dry_run")
-    if raw not in ("dry_run", "live"):
-        raise RuntimeError("QUARANTINE_MODE must be 'dry_run' or 'live'")
-    return raw == "live"
+def _quarantine_live_clusters() -> frozenset[str]:
+    """The clusters QUARANTINE_LIVE_CLUSTERS (comma-separated) puts live.
+
+    Every other cluster stays in dry run: its quarantines are recorded and
+    posted as 'would', and its actuator only logs them. Unset is all dry run.
+    """
+    if os.environ.get("QUARANTINE_MODE", "dry_run") != "dry_run":
+        # Replaced so no pool goes live by a worker-wide switch.
+        raise RuntimeError(
+            "QUARANTINE_MODE is replaced by QUARANTINE_LIVE_CLUSTERS, e.g. 'h100'"
+        )
+    raw = os.environ.get("QUARANTINE_LIVE_CLUSTERS", "")
+    clusters = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    unknown = clusters - set(CLUSTERS)
+    if unknown:
+        raise RuntimeError(
+            f"QUARANTINE_LIVE_CLUSTERS has unknown clusters: {sorted(unknown)}"
+        )
+    return clusters
 
 
 def _runtime(
@@ -75,9 +91,9 @@ def _runtime(
     if consumer == "fast-ci":
         return build_fast_ci_runtime(
             database_url=database_url,
-            databricks_host=_required_environment("DATABRICKS_HOST"),
-            databricks_token=_required_environment("DATABRICKS_TOKEN"),
-            databricks_warehouse_id=_required_environment("DATABRICKS_WAREHOUSE_ID"),
+            clickhouse_url=_required_environment("CLICKHOUSE_URL"),
+            clickhouse_user=_required_environment("CLICKHOUSE_READ_USER"),
+            clickhouse_password=_required_environment("CLICKHOUSE_READ_PASSWORD"),
             slack=_slack(),
             clock=clock,
             delivery_mode=delivery_mode,
@@ -96,11 +112,9 @@ def _runtime(
             buildkite_token=_required_environment("BUILDKITE_TOKEN"),
             github_token=_required_environment("GITHUB_TOKEN"),
             checkpoint_bucket=_required_environment("ALERTING_CHECKPOINT_BUCKET"),
-            kimi_api_key=_required_environment("KIMI_API_KEY"),
-            kimi_base_url=os.environ.get(
-                "KIMI_BASE_URL", "https://api2.inferact.dev/v1"
-            ),
-            kimi_model=os.environ.get("KIMI_MODEL", "moonshotai/Kimi-K3"),
+            kimi_api_key=_required_environment("KIMI_FULL_CI_API_KEY"),
+            kimi_base_url=_required_environment("KIMI_FULL_CI_BASE_URL"),
+            kimi_model=_required_environment("KIMI_FULL_CI_MODEL"),
             kimi_timeout_seconds=int(os.environ.get("KIMI_TIMEOUT_SECONDS", "3600")),
             kimi_max_turns=int(os.environ.get("KIMI_MAX_TURNS", "200")),
             kimi_reasoning_effort=os.environ.get("KIMI_REASONING_EFFORT", "low"),
@@ -152,7 +166,7 @@ def _runtime(
             slack=_slack(),
             clock=clock,
             delivery_mode=delivery_mode,
-            quarantine_live=_quarantine_live(),
+            quarantine_live_clusters=_quarantine_live_clusters(),
             # Optional like the kubeconfigs: unset skips the job-failure
             # trigger, and its fetch failing never fails the scan.
             buildkite_token=os.environ.get("BUILDKITE_TOKEN"),
@@ -169,7 +183,34 @@ def _runtime(
             slack=_slack(),
             clock=clock,
             delivery_mode=delivery_mode,
-            quarantine_live=_quarantine_live(),
+            quarantine_live_clusters=_quarantine_live_clusters(),
+        )
+    if consumer in ("selector-health", "selector-health-pr"):
+        # Posts to the infra alert channel (SLACK_CI_INFRA_ALERT_CHANNEL, else
+        # the shared alert channel). The PR scan reads only PR decisions.
+        return build_selector_health_runtime(
+            database_url=database_url,
+            buildkite_token=_required_environment("BUILDKITE_TOKEN"),
+            slack=_slack(),
+            clock=clock,
+            delivery_mode=delivery_mode,
+            ingest_full_runs=consumer == "selector-health",
+        )
+    if consumer == "rocm":
+        # Posts only when the control is live AND the ROCm channel is set;
+        # either one missing keeps every record shadow.
+        return build_rocm_runtime(
+            database_url=database_url,
+            buildkite_token=_required_environment("BUILDKITE_TOKEN"),
+            clickhouse_url=_required_environment("CLICKHOUSE_URL"),
+            clickhouse_user=_required_environment("CLICKHOUSE_READ_USER"),
+            clickhouse_password=_required_environment("CLICKHOUSE_READ_PASSWORD"),
+            slack=_slack(),
+            clock=clock,
+            channel=rocm_slack_channel(),
+            owner=os.environ.get("SLACK_CI_ROCM_OWNER") or None,
+            group=rocm_page_group(),
+            live=delivery_mode is DeliveryMode.LIVE,
         )
     if consumer == "main-ci-analyze":
         return build_main_ci_analysis_runtime(
@@ -211,6 +252,9 @@ def scheduled_command(consumer: str, target_time: datetime) -> ScheduledCommand:
         "main-ci-analyze": "main_ci_analyze",
         "infra": "infra_scan",
         "daily-summary": "daily_summary",
+        "selector-health": "selector_health_scan",
+        "selector-health-pr": "selector_health_pr_scan",
+        "rocm": "rocm_evaluate",
     }
     try:
         command_type = command_types[consumer]
@@ -231,6 +275,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
         "main-ci-analyze",
         "infra",
         "daily-summary",
+        "selector-health",
+        "selector-health-pr",
+        "rocm",
     }:
         return 2
 

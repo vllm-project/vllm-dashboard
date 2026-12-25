@@ -94,13 +94,112 @@ function render(
 test("a fresh host renders a health dot, hostname, and metric bars", () => {
   const markup = render([hostRow()], [hostLatest()]);
 
-  assert.match(markup, /aria-label="Status: fresh"/);
+  assert.match(markup, /bg-emerald-500[^>]*title="fresh" aria-label="Status: fresh"/);
   assert.match(markup, /h200-ci-1/);
   assert.doesNotMatch(markup, /Stale|Unreporting/);
   // CPU 42%, RAM 37.5% -> 38%, disk 40%.
   assert.match(markup, />42%</);
   assert.match(markup, />38%</);
   assert.match(markup, />40%</);
+});
+
+test("a fresh cordoned node shows a yellow dot without dimming the row", () => {
+  const markup = render(
+    [hostRow({ hostname: "gpu-node-1" })],
+    [
+      hostLatest({
+        hostname: "gpu-node-1",
+        node_conditions: {
+          ready: true,
+          disk_pressure: false,
+          memory_pressure: false,
+          pid_pressure: false,
+          unschedulable: true,
+        },
+      }),
+    ],
+  );
+
+  assert.match(markup, /bg-amber-500[^>]*title="cordoned" aria-label="Status: cordoned"/);
+  assert.doesNotMatch(markup, /aria-label="Status: fresh"/);
+  assert.doesNotMatch(markup, /opacity-50/);
+  assert.doesNotMatch(markup, /Stale|Unreporting/);
+  assert.match(markup, />just now</);
+});
+
+test("a fresh uncordoned node keeps the green dot", () => {
+  const markup = render(
+    [hostRow({ hostname: "gpu-node-2" })],
+    [
+      hostLatest({
+        hostname: "gpu-node-2",
+        node_conditions: {
+          ready: true,
+          disk_pressure: false,
+          memory_pressure: false,
+          pid_pressure: false,
+          unschedulable: false,
+        },
+      }),
+    ],
+  );
+
+  assert.match(markup, /bg-emerald-500[^>]*title="fresh" aria-label="Status: fresh"/);
+});
+
+test("a cordoned node that stops reporting still shows stale or unreporting", () => {
+  const cordoned = {
+    ready: true,
+    disk_pressure: false,
+    memory_pressure: false,
+    pid_pressure: false,
+    unschedulable: true,
+  };
+  const markup = render(
+    [
+      hostRow({
+        hostname: "gpu-node-stale",
+        lastSeen: "2026-09-02T18:58:00.000Z",
+      }),
+      hostRow({
+        hostname: "gpu-node-dead",
+        lastSeen: "2026-09-02T18:40:00.000Z",
+      }),
+    ],
+    [
+      hostLatest({ hostname: "gpu-node-stale", node_conditions: cordoned }),
+      hostLatest({ hostname: "gpu-node-dead", node_conditions: cordoned }),
+    ],
+  );
+
+  assert.match(markup, /bg-amber-500[^>]*title="stale" aria-label="Status: stale"/);
+  assert.match(markup, /bg-red-500[^>]*title="unreporting" aria-label="Status: unreporting"/);
+  assert.doesNotMatch(markup, /aria-label="Status: cordoned"/);
+  assert.match(markup, />Stale</);
+  assert.match(markup, />Unreporting</);
+});
+
+test("initial render with now=0 still shows a yellow dot for a cordoned node", () => {
+  const markup = renderToStaticMarkup(
+    createElement(GpuHostTable, {
+      hostRows: [hostRow({ hostname: "gpu-node-1" })],
+      hosts: [
+        hostLatest({
+          hostname: "gpu-node-1",
+          node_conditions: {
+            ready: true,
+            disk_pressure: false,
+            memory_pressure: false,
+            pid_pressure: false,
+            unschedulable: true,
+          },
+        }),
+      ],
+      now: 0,
+    }),
+  );
+
+  assert.match(markup, /bg-amber-500[^>]*title="cordoned" aria-label="Status: cordoned"/);
 });
 
 test("stale and unreporting hosts keep their badges and dot colors", () => {
@@ -324,4 +423,245 @@ test("the drill-down hides container plumbing mounts and says how many", () => {
   assert.doesNotMatch(markup, /sandboxes/);
   assert.doesNotMatch(markup, /kube-api-access/);
   assert.match(markup, /3 container\/pod mounts hidden/);
+});
+
+test("HAMi shared host renders badge, clickable quota segments, unattributed VRAM, and dual-layer drill-down", () => {
+  const sharedRow = hostRow({
+    hostname: "gpu-shared-1",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 72,
+        memUsedMb: 60000,
+        memTotalMb: 184320,
+        temperatureC: 60,
+        powerDrawW: 500,
+        powerLimitW: 1000,
+        allocations: [
+          {
+            allocation_key: "job-1",
+            kind: "public",
+            pipeline: "ci",
+            build_number: 109990,
+            job_uuid: "job-1",
+            job_label: "(B200) V1 Attention Shard 1/8",
+            job_url: "https://buildkite.com/vllm/ci/builds/109990#job-1",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40960,
+            mem_used_mb: 38000,
+          },
+          {
+            allocation_key: "job-2",
+            kind: "public",
+            pipeline: "vllm-omni",
+            build_number: 22271,
+            job_uuid: "job-2",
+            job_label: null,
+            job_url: "https://buildkite.com/vllm/vllm-omni/builds/22271#job-2",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40960,
+            mem_used_mb: 10000,
+          },
+          {
+            allocation_key: "other:abc123",
+            kind: "other",
+            pipeline: null,
+            build_number: null,
+            job_uuid: null,
+            job_label: null,
+            job_url: null,
+            queue: null,
+            mem_quota_mb: 40960,
+            mem_used_mb: 10000,
+          },
+        ],
+      },
+      {
+        index: 1,
+        gpuUtil: 0,
+        memUsedMb: 0,
+        memTotalMb: 184320,
+        temperatureC: 35,
+        powerDrawW: 100,
+        powerLimitW: 1000,
+        allocations: [],
+      },
+    ],
+  });
+
+  const markup = render(
+    [sharedRow],
+    [hostLatest({ hostname: "gpu-shared-1", allocatable_gpus: 20 })],
+    "gpu-shared-1",
+  );
+
+  // HAMi badge + active jobs subline
+  assert.match(markup, />HAMi</);
+  assert.match(markup, /b200-k8s-hami · 3 active jobs/);
+  // Clickable Buildkite links on both compact bars and drill-down
+  assert.match(markup, /href="https:\/\/buildkite\.com\/vllm\/ci\/builds\/109990#job-1"/);
+  assert.match(markup, /href="https:\/\/buildkite\.com\/vllm\/vllm-omni\/builds\/22271#job-2"/);
+  // Step name + pending label fallback + anonymized other workload
+  assert.match(markup, /\(B200\) V1 Attention Shard 1\/8/);
+  assert.match(markup, /vllm-omni #22271/);
+  assert.match(markup, /pending label/);
+  assert.match(markup, /Other workload/);
+  // Unattributed VRAM (60000 - 58000 = 2000 MiB >= 512)
+  assert.match(markup, /Unattributed GPU memory/);
+  // Idle GPU 1 in drill-down
+  assert.match(markup, /Idle — 0 \/ 180\.0 GB allocated/);
+});
+
+test("HAMi host with missing allocations and busy VRAM renders solid bar instead of Idle", () => {
+  const busyWithoutAllocations = hostRow({
+    hostname: "gpu-shared-no-alloc",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 80,
+        memUsedMb: 50000,
+        memTotalMb: 184320,
+        temperatureC: 62,
+        powerDrawW: 520,
+        powerLimitW: 1000,
+      },
+      {
+        index: 1,
+        gpuUtil: 0,
+        memUsedMb: 0,
+        memTotalMb: 184320,
+        temperatureC: 35,
+        powerDrawW: 100,
+        powerLimitW: 1000,
+      },
+    ],
+  });
+
+  const markup = render(
+    [busyWithoutAllocations],
+    [hostLatest({ hostname: "gpu-shared-no-alloc", allocatable_gpus: 20 })],
+    "gpu-shared-no-alloc",
+  );
+
+  // Keeps HAMi badge and explains allocation breakdown is unavailable, while
+  // showing actual VRAM (48.8 GB / 180.0 GB) and never labeling a busy card Idle.
+  assert.match(markup, />HAMi</);
+  assert.match(markup, /48\.8 GB \/ 180\.0 GB/);
+  assert.match(markup, /Allocation breakdown unavailable or no active jobs/);
+  assert.doesNotMatch(markup, /Idle —/);
+});
+
+test("sibling GPU without pods but with 50000 MiB VRAM renders Unattributed GPU memory instead of Idle", () => {
+  const mixedHost = hostRow({
+    hostname: "gpu-shared-mixed",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 50,
+        memUsedMb: 40000,
+        memTotalMb: 184320,
+        temperatureC: 58,
+        powerDrawW: 400,
+        powerLimitW: 1000,
+        allocations: [
+          {
+            allocation_key: "job-1",
+            kind: "public",
+            pipeline: "ci",
+            build_number: 110001,
+            job_uuid: "job-1",
+            job_label: "V1 Attention",
+            job_url: "https://buildkite.com/vllm/ci/builds/110001#job-1",
+            queue: "b200-k8s-hami",
+            mem_quota_mb: 40960,
+            mem_used_mb: 40000,
+          },
+        ],
+      },
+      {
+        index: 1,
+        gpuUtil: 60,
+        memUsedMb: 50000,
+        memTotalMb: 184320,
+        temperatureC: 60,
+        powerDrawW: 450,
+        powerLimitW: 1000,
+        // No allocation rows for GPU 1 while host is actively reporting allocations
+      },
+    ],
+  });
+
+  const markup = render(
+    [mixedHost],
+    [hostLatest({ hostname: "gpu-shared-mixed", allocatable_gpus: 20 })],
+    "gpu-shared-mixed",
+  );
+
+  assert.match(markup, /Unattributed GPU memory/);
+  assert.match(markup, /48\.8 GB/);
+  assert.doesNotMatch(markup, /Idle —/);
+});
+
+test("non-HAMi Kubernetes host keeps the original single-bar look even when allocations are present", () => {
+  const nonHamiRow = hostRow({
+    hostname: "gpu-unshared-1",
+    gpuType: "B200",
+    gpuCount: 2,
+    gpus: [
+      {
+        index: 0,
+        gpuUtil: 55,
+        memUsedMb: 40000,
+        memTotalMb: 184320,
+        temperatureC: 58,
+        powerDrawW: 400,
+        powerLimitW: 1000,
+        allocations: [
+          {
+            allocation_key: "job-1",
+            kind: "public",
+            pipeline: "ci",
+            build_number: 110022,
+            job_uuid: "job-1",
+            job_label: "(B200) V1 Attention",
+            job_url: "https://buildkite.com/vllm/ci/builds/110022#job-1",
+            queue: "b200-k8s",
+            mem_quota_mb: 184320,
+            mem_used_mb: 40000,
+          },
+        ],
+      },
+      {
+        index: 1,
+        gpuUtil: 0,
+        memUsedMb: 0,
+        memTotalMb: 184320,
+        temperatureC: 35,
+        powerDrawW: 100,
+        powerLimitW: 1000,
+      },
+    ],
+  });
+
+  // allocatable_gpus === gpuCount (2 === 2) -> not a HAMi shared node
+  const markup = render(
+    [nonHamiRow],
+    [hostLatest({ hostname: "gpu-unshared-1", allocatable_gpus: 2 })],
+    "gpu-unshared-1",
+  );
+
+  // Keeps the original look: no HAMi badge, no active-jobs subline, no segmented
+  // allocation links or dual-layer drill-down table.
+  assert.doesNotMatch(markup, />HAMi</);
+  assert.doesNotMatch(markup, /active job/);
+  assert.doesNotMatch(markup, /GPU Allocations \(solid = live VRAM/);
+  assert.doesNotMatch(markup, /buildkite\.com\/vllm\/ci\/builds\/110022/);
+  // Still renders original live VRAM tooltip and drill-down memory ratio.
+  assert.match(markup, /39\.1 GB \/ 180\.0 GB/);
 });

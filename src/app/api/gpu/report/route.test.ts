@@ -130,3 +130,93 @@ test("GPU report route rejects malformed fault fields before storing", async () 
     restore();
   }
 });
+
+test("GPU report route rejects invalid gpu allocations before storing", async () => {
+  const restore = preserveGpuEnvironment();
+  try {
+    process.env.GPU_REPORT_SECRET = "secret";
+    delete process.env.GPU_REPORT_MAX_BYTES;
+    const response = await POST(
+      request(
+        JSON.stringify({
+          hostname: "gpu-shared-1",
+          gpus: [
+            {
+              index: 0,
+              name: "NVIDIA B200",
+              gpu_util: 50,
+              mem_used_mb: 40000,
+              mem_total_mb: 184320,
+              allocations: [
+                {
+                  allocation_key: "job-1",
+                  kind: "public",
+                  pipeline: "private-pipeline",
+                  build_number: 99,
+                  job_uuid: "job-1",
+                  job_url: "https://buildkite.com/vllm/private-pipeline/builds/99#job-1",
+                  mem_quota_mb: 40960,
+                  mem_used_mb: 40000,
+                },
+              ],
+            },
+          ],
+          reporter_status: "ok",
+        }),
+        { authorization: "Bearer secret" },
+      ),
+    );
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).detail, /pipeline/);
+  } finally {
+    restore();
+  }
+});
+
+test("GPU report route validates a valid allocations report up to storage", async () => {
+  const restore = preserveGpuEnvironment();
+  const prevDbUrl = process.env.DATABASE_URL;
+  try {
+    process.env.GPU_REPORT_SECRET = "secret";
+    delete process.env.GPU_REPORT_MAX_BYTES;
+    delete process.env.DATABASE_URL;
+    const response = await POST(
+      request(
+        JSON.stringify({
+          hostname: "gpu-shared-1",
+          gpus: [
+            {
+              index: 0,
+              name: "NVIDIA B200",
+              gpu_util: 50,
+              mem_used_mb: 40000,
+              mem_total_mb: 184320,
+              allocations: [
+                {
+                  allocation_key: "job-1",
+                  kind: "public",
+                  pod_name: "buildkite-job-1-abc",
+                  pipeline: "ci",
+                  build_number: 110001,
+                  job_uuid: "job-1",
+                  job_url: "https://buildkite.com/vllm/ci/builds/110001#job-1",
+                  queue: "b200-k8s-hami",
+                  mem_quota_mb: 40960,
+                  mem_used_mb: 32000,
+                },
+              ],
+            },
+          ],
+          reporter_status: "ok",
+        }),
+        { authorization: "Bearer secret" },
+      ),
+    );
+    // Passes auth + schema validation (not 400/401/413/415) and reaches DB storage.
+    assert.equal(response.status, 503);
+  } finally {
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
+    restore();
+  }
+});

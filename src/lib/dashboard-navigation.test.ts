@@ -30,12 +30,13 @@ test("Health owns builds, jobs, tests, runner queue, alerts and the Metrics page
   assert.deepEqual(
     metrics?.links.map((link) => [link.label, link.href]),
     [
-      ["AMD Parity", "/parity"],
+      ["Platform Scope", "/platforms"],
       ["Force-merges", "/force-merges"],
       ["Automatic sharding", "/sharding"],
+      ["CI Selector", "/selector"],
     ],
   );
-  const routes = ["/", "/jobs", "/tests", "/queue", "/alerts", "/parity", "/force-merges", "/sharding"];
+  const routes = ["/", "/jobs", "/tests", "/queue", "/alerts", "/platforms", "/force-merges", "/sharding", "/selector"];
   for (const pathname of routes) {
     assert.equal(sectionForPathname(pathname)?.label, "Health");
   }
@@ -57,4 +58,20 @@ test("every page is linked from exactly one section", () => {
     sectionPages(section).map((link) => link.href),
   );
   assert.equal(new Set(pages).size, pages.length);
+});
+
+test("Triage routes resolve to the Triage section and Queue is exact-match", async () => {
+  const navigation = await import("./dashboard-navigation");
+  for (const path of ["/triage/me", "/triage/guide", "/triage/scoring"]) {
+    assert.equal(navigation.sectionForPathname(path)?.label, "Triage");
+  }
+  const [queue, me] = navigation.TRIAGE_SECTION.links;
+  assert.equal(navigation.navItemActive("/triage", queue), true);
+  assert.equal(navigation.navItemActive("/triage/me", queue), false);
+  assert.equal(navigation.navItemActive("/triage/me", me), true);
+  // The top-level nav hides Triage unless the build enables it.
+  assert.equal(
+    TOP_LEVEL_NAV_ITEMS.some((item) => item.label === "Triage"),
+    process.env.NEXT_PUBLIC_TRIAGE_ENABLED === "1",
+  );
 });

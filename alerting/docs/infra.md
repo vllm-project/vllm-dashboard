@@ -13,6 +13,15 @@ Three fleet-health signals, reconciled by one five-minute scan
   host absent from every expected source and silent for 7 days is
   auto-retired (`retired_at` set): it stops alerting, its open episode
   resolves, and the dashboard can still show it.
+  A host that was renamed or deleted (a node re-created under a new name)
+  stays expected for those 7 days because of its own old reports. To
+  retire it at once, an operator sets `retired_at` on its row:
+  `UPDATE alerting_infra_host_states SET retired_at = now() WHERE
+  alert_type = 'unreporting' AND subject_key = '<host>' AND retired_at IS
+  NULL;`. The next scan closes its episode, and the name is watched again
+  once it reports. A scan already running can write the old row back, so
+  check the row after the next scan and run the statement again if
+  `retired_at` is empty.
 - **Disk usage** — any reported mount with role `workspace`, `images`,
   `data`, or `system` at ≥ the threshold percent. Episodes are keyed by the
   shared `(fstype, device)` group, not hostname, so an NFS volume mounted
@@ -87,18 +96,41 @@ quarantine (below), once the operator token is entered. Backed by
 The same scan also decides when to take a host out of CI. A quarantine is
 one more episode type (`quarantine`, keyed by host) in
 `alerting_infra_alerts`; its stage and evidence live in `details`.
-`QUARANTINE_MODE` defaults to `dry_run`: decisions open `would` episodes
-and nothing changes on a host.
+Each pool goes live on its own: `QUARANTINE_LIVE_CLUSTERS` lists the live
+clusters, comma-separated (`h200`, `h100`, `b200`; unset is none). A
+decision on any other cluster opens a `would` episode, takes no slot under
+the limits, and nothing changes on its host. A pool goes live when its
+cluster is listed and its actuator runs without `--dry-run`. The old
+worker-wide `QUARANTINE_MODE=live` is refused.
+
+A bare-metal host whose agents were stopped or drained keeps its last pool
+for `RETIREMENT_AGE` after its agents were last seen, while it still reports:
+the triggers still read it, so a fault opens an episode before it is put back
+in CI. Taking it out uses no pool slot and is never held or paged as the last
+serving host, and its episode is marked `out_of_ci` so later scans leave it
+out of the cap and last-host counts too; it still counts toward the breaker.
+This applies only while agents are being polled (a snapshot within the last
+15 minutes): if polling stops, every host would look agentless, so none is
+treated as out of CI. The lookup matches the agent's short host name (index
+from migration 0036), whatever domain it used.
 
 **Triggers** (`plan_trigger_rules`), over the pilot pools (`pilot_pools`):
 
 - GPU hardware, on first sight: a driver recovery action other than `None`,
-  a row-remap failure, or a first-sight hardware Xid. Reset-class Xids trip
+  a row-remap failure, or a first-sight hardware Xid (the Xid sets in
+  `infra.py` follow NVIDIA's Xid catalog actions). Reset-class Xids trip
   on 3 of one Xid on one GPU in 24 h, or on 1 within 24 h of the host's
   last resolve (`xid_probation`).
 - Host faults, on 2 consecutive scans that each read a fresh (≤ 60 s),
-  unused reading: GPU hang, all network probes failing while most of the
+  unused reading (3 for a local disk at the alert threshold, so an image
+  pull that fills a Kubernetes node until the kubelet's next cleanup
+  doesn't count): GPU hang, all network probes failing while most of the
   pool passes, disk and dead-process GPU memory at the alert thresholds,
+  an unhealthy GPU fabric (Kubernetes pools; the reporter's `fabric_ok`:
+  every GPU's fabric state is Completed with status Success, health not
+  degraded and no degraded bandwidth, route recovery, unhealthy route or
+  access timeout recovery, no inactive NVLink, and the kernel logged no `NV_ERR_FABRIC_MANAGER_NOT_PRESENT`
+  in the last hour),
   and on H200 only root-owned checkout slots, a short GPU count, and Docker
   unable to start containers (the reporter's `docker_ok`: the `docker0`
   bridge is present and `docker info` answers within 10 s).
@@ -170,12 +202,36 @@ quarantining ──drained──▶ quarantined ──resolve──▶ resolve_r
     It leaves a person's pause alone; pauses are told apart by their note,
     `vllm-quarantine <alert id>: <reason>`.
   - The host check (`quarantine-check-host.py`, a root timer next to
-    gpu-reporter on each host) runs the return check. When resolving, the
-    pauser posts `out` naming the jobs still running, then `drained`; the
-    host check starts on `drained`, posts `verifying` every minute, then
-    `verified` or `verify_failed`. On `verified` the pauser lifts only its
-    own pauses and posts `returned`. The pauser never posts over the host
-    check's states.
+    gpu-reporter on each host) owns both the persistent on-host quarantine lock
+    and the return check:
+    - While an episode is `quarantining`, `quarantined`, or
+      `resolve_requested`, it atomically writes
+      `/var/lib/gpu-reporter/quarantined.json` (recording `restartOnRelease`
+      from whether `buildkite-agent.service` was active before locking, so
+      reboots during drain still restart on release while leaving pre-stopped
+      agents and hosts with operator-owned Buildkite pauses stopped) and posts
+      `locked` (stored in `host_locked_*` without overwriting `actuator_state`). A systemd drop-in on
+      `buildkite-agent.service`
+      (`scripts/gpu-reporter/buildkite-agent-quarantine-marker.conf`,
+      `ConditionPathExists=!/var/lib/gpu-reporter/quarantined.json`) blocks
+      agent restarts and reboots while the marker is present. Once the pauser
+      posts `drained` and no local `buildkite-agent bootstrap` process runs in
+      the agent's cgroup, it stops `buildkite-agent.service` so a pauser outage
+      or lease expiry cannot let jobs land on a broken host. While the episode
+      is open, the worker retains the host's recorded cluster and pool even
+      after Buildkite's 7-day `last_agent_queues` window expires so
+      `resolve_requested` still evaluates all fault rules.
+    - When resolving, the pauser posts `out` naming jobs still running, then
+      `drained`; unless `resolvedWhileHeld` is set, the host check finishes
+      writing the marker and stopping `buildkite-agent.service` once drained
+      before starting `dcgmi diag`, keeps the marker on disk, posts `verifying`
+      every minute, then `verified` or `verify_failed`. On `verified` the pauser
+      lifts only its own pauses and posts `returned`. Once the episode is
+      `returned` or closed, the host check persists a `.release-pending` file
+      when `restartOnRelease` is true, removes `quarantined.json`, and starts
+      `buildkite-agent.service` (retrying on the next timer tick if `start`
+      fails, and leaving a human-stopped agent stopped). The pauser never posts
+      over the host check's states.
   - The check: no process on a GPU, clean recovery action and row remap,
     then `dcgmi diag -r 2` in the DCGM container (`--network none`, with
     bash as its entrypoint, since the image's is nv-hostengine). DCGM
@@ -222,10 +278,25 @@ delivery mode. It posts once, through the outbox, to
 `SLACK_CI_INFRA_ALERT_CHANNEL`, or to `ALERTING_FAILURE_SLACK_DESTINATION`
 (the DM) when that is unset. The post lists changes in the last 24 hours
 (quarantines, would-have, held, returned, GPU count drops and recoveries,
-scrapes that missed at least 10% of their five-minute buckets), then what
+scrape warnings), then what
 stands (quarantined, held, degraded, not reporting) and a `/gpu` link. A quiet
-day is one line. A host is degraded when its GPU count is below its
+day is one line. A scrape warning means the buckets a host missed inside its
+expected span are at least 10% of the day's 288 five-minute buckets. A host's
+expected span ends at its
+last bucket of the day — trailing silence is the unreporting alert's job —
+and starts at the day's first slot for a host with a bucket in the day
+before the window (so a gap before it returned counts) or at its first
+bucket for a host first seen today. An eligible host with no buckets today
+is not measured: a removed or long-dead host cannot warn. A bucket counts
+against a host only when the cluster's reporting was provably up then:
+Kubernetes nodes are reported by one control-plane scraper per cluster, so
+a bucket counts when at least half of the expected nodes have it (a
+majority missing is the scraper down; a single-node pool has no majority
+and is charged directly), while each bare-metal H200 host reports for
+itself, so a bucket counts when any expected host in the fleet has it
+(none reporting anywhere is the alerting pipeline down). A host is degraded when its
+GPU count is below its
 exception-list value, or below the larger of 8 and the most GPUs the
 `gpu_count` baseline has seen; a Kubernetes node whose allocatable GPUs are
-below its capacity is listed too. The Mode line shows the global `QUARANTINE_MODE`
-for each pool that has hosts, and `not started` for a pool with none.
+below its capacity is listed too. The Mode line shows `live` or `dry run`
+for each pool that has hosts (from `QUARANTINE_LIVE_CLUSTERS`), and `not started` for a pool with none.

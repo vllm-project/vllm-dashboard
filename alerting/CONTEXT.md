@@ -85,3 +85,76 @@ _Avoid_: Machine-down alarm, flapping page
 A host absent from every expected source and silent for seven days. It stops
 alerting and keeps a queryable retirement timestamp for the dashboard.
 _Avoid_: Deleted host, decommission record
+
+**Selector Recording**:
+One table ci-selector decides from — the Python function table (fnrec) or
+the CUDA or ROCm kernel table (kernrec) — as one scheduled Full CI Run's
+collect step folded and published it. It is whole when its collect verdict
+is ok, it published, and it delivered at least 80% of the expected jobs. A
+whole recording is degraded when under 70% of its rows are usable, or its
+usable rows fall under 60% of the median of the previous 7 runs.
+_Avoid_: Coverage, test map
+
+**Kernel Source Map**:
+The kernel symbol map an image build (`image-build` for CUDA,
+`image-build-amd` for ROCm) produces for one run, mapping compiled objects
+to `csrc/` sources; each kernel table pairs with its backend's map. It is
+broken when it carries a `reason`, has no objects, or was built from another
+commit than the run's.
+_Avoid_: Symbol table
+
+**Selector Decision**:
+The record one PR build's bootstrap uploads of what the selector did
+(applied, skipped, fell back) and which recording builds it used. A build
+with no decision artifact has a missing decision.
+_Avoid_: Selection, plan
+
+**Selector Health Episode**:
+One open-or-resolved breach of a selector-health condition for a recording,
+recorder, or the selector itself. It opens on the first breaching
+observation and resolves on the first healthy one, so it is one Slack
+message edited in place.
+_Avoid_: Coverage alert
+
+**ROCm Evaluation**:
+One two-minute pass of the ROCm path: it reads every branch of `ci` for ROCm
+jobs, merges what it read into the ROCm attempts ledger, and runs the rules.
+It is good when every required read returned completely and the job data is
+fresh; only a good one can fire, rise or resolve an alert.
+_Avoid_: Scan, poll
+
+**ROCm Attempt**:
+One Buildkite job id of a ROCm job of `ci` (on `amd-cpu` or an `amd_` queue)
+that failed, not soft-failed, or ended without starting. An automatic retry
+is a new attempt.
+_Avoid_: Job failure, run
+
+**Unit**:
+What ROCm counts treat as one: a main build, a pull request with all its
+builds, or another branch with all its builds.
+_Avoid_: Build, author
+
+**ROCm Alert Thread**:
+One problem's Slack thread in the ROCm channel: a top-level message, then
+replies and in-place edits. It mentions `@rocm-ci-maintainers` once when it first reaches
+P0, and again only after it resolves and reopens at P0.
+_Avoid_: Alert, message
+
+**ROCm Group**:
+What ROCm counts count failures of: a step of the gate queue (`amd-cpu`,
+named by its step key) or a GPU test group (the job label without its shard
+suffix; the hardware is part of the name).
+_Avoid_: Step, test, job
+
+**Stays Failed**:
+A ROCm job whose last automatic attempt failed, whatever the reason, read
+from the job's own retry rules. A job whose automatic retry passed is
+recovered by retry; a pass after a manual retry is not.
+_Avoid_: Hard failure, final failure
+
+**ROCm Incident**:
+Jobs whose logs or fields show one infrastructure class (credentials,
+Docker Hub, DNS, hardware, pods, Hugging Face) on one thread key, with gaps
+of at most 30 minutes between them. One incident is one ROCm Alert Thread
+(`<key>/<class>`), which never reopens once resolved.
+_Avoid_: Outage, cluster

@@ -1,4 +1,8 @@
-import { getDb } from "@/lib/db";
+import {
+  clickHouseMainEverTimed,
+  clickHousePassingBuilds,
+  clickHouseTimingSpans,
+} from "@/lib/latest-test-timings-clickhouse";
 
 // Per-file test timings for one Buildkite step: the 80th percentile over the
 // newest main builds in which every job of the step passed. The runtime shard
@@ -61,7 +65,9 @@ export interface LatestTestTimings {
   // so the planner can charge it once per shard.
   setupMs: number;
   files: FileTiming[];
-  // Treatment-branch builds behind files main hasn't timed; absent when none.
+  // Treatment-branch builds behind files main hasn't timed (behind every file,
+  // and the build fields above, when main has never timed the step); absent
+  // when none.
   treatmentBuildNumbers?: number[];
 }
 
@@ -218,14 +224,14 @@ export function withTestsOverMs(
 // ingestion accepts, see otel-auth.ts) time a command before it reaches main:
 // the step is built there by API at the PR's commit. Their timings are added
 // only for command labels main has no timings for, so they never change one
-// main has; main's own runs replace them once it runs the command. The
+// main has, and they stand alone for a step main has never timed;
+// main's own runs replace them once it runs the command. The
 // literal is ingestion's default treatment branch and must match the partial
 // index predicate in migration 0035.
 // The treatment lookup is optional: past this, the response is main's alone.
 const TREATMENT_TIMEOUT_MS = 3_000;
 
-type Sql = ReturnType<typeof getDb>;
-type PassingBuild = {
+export type PassingBuild = {
   build_number: string; commit: string | null; finished_at: Date; job_ids: string[];
   job_ms: number[];
 };
@@ -239,73 +245,36 @@ export function withTreatmentFiles(main: FileTiming[], treatment: FileTiming[]):
   return [...main, ...added].sort((a, b) => a.command.localeCompare(b.command));
 }
 
-// CI runs of main or the treatment branch only: PR and other branches never
-// feed the baseline. The pipeline and branch literals must match the partial
-// index predicates in migrations 0029 and 0035, so they are not parameters. A
-// retried failure keeps its failed job span, so that build is skipped: the
-// baseline only comes from builds where the step passed outright. A passing
-// build whose test spans were lost in ingestion is skipped too, so the
-// previous build is used instead. The test-span check sits outside the sorted
-// subquery so it runs newest first and stops once enough builds match. A queue
-// keeps only builds whose job ran on it, so a device change doesn't mix two
-// queues' runs.
-function passingBuilds(
-  sql: Sql, treatment: boolean, stepKey: string, days: number, queue: string | null,
-) {
-  const branch = treatment ? sql`'khluu/otel'` : sql`'main'`;
-  return sql<PassingBuild[]>`
-    SELECT * FROM (
-      SELECT
-        build_number,
-        MAX(span_attributes->>'buildkite.build.commit') AS commit,
-        MAX(end_time) AS finished_at,
-        ARRAY_AGG(job_id ORDER BY job_id) AS job_ids,
-        ARRAY_AGG(duration_ms ORDER BY job_id) AS job_ms
-      FROM otel_spans
-      WHERE span_name = 'buildkite.job'
-        AND job_type = 'script'
-        AND pipeline_slug = 'ci'
-        AND span_attributes->>'buildkite.build.branch' = ${branch}
-        AND step_key = ${stepKey}${queue === null ? sql`` : sql` AND agent_queue = ${queue}`}
-        AND start_time >= NOW() - make_interval(days => ${days})
-      GROUP BY build_number
-      HAVING BOOL_AND(job_state = 'finished' AND job_passed = 'true')
-      ORDER BY build_number DESC
-    ) AS passing
-    WHERE EXISTS (
-      SELECT 1 FROM otel_spans AS t
-      WHERE t.job_id = ANY(passing.job_ids)
-        AND t.span_attributes->>'ci.span.kind' = 'test'
-    )
-    ORDER BY build_number DESC
-    LIMIT ${TIMING_BUILDS}
-  `;
+// Where the spans are read from: ClickHouse's ci.otel_spans. CI runs of
+// main or the treatment branch only feed the baseline; see
+// latest-test-timings-clickhouse.ts for the build-selection rules. Tests pass
+// an in-memory store.
+export interface TimingStore {
+  // Newest first, at most TIMING_BUILDS; days null is no time window, and
+  // `before` keeps only builds numbered below it.
+  passingBuilds(
+    treatment: boolean, stepKey: string, days: number | null, queue: string | null, before?: number,
+  ): Promise<PassingBuild[]>;
+  spans(jobIds: string[]): Promise<{ rows: TestSpanRow[]; commands: CommandSpanRow[] }>;
+  mainEverTimed(stepKey: string): Promise<boolean>;
+  // Runs fn against a store whose reads give up after TREATMENT_TIMEOUT_MS.
+  withTreatmentTimeout<T>(fn: (store: TimingStore) => Promise<T>): Promise<T>;
 }
 
-async function timingsOfBuilds(sql: Sql, builds: PassingBuild[]) {
+export function clickHouseStore(timeoutMs?: number): TimingStore {
+  const options = { timeoutMs };
+  return {
+    passingBuilds: (treatment, stepKey, days, queue, before) =>
+      clickHousePassingBuilds(treatment, stepKey, days, queue, TIMING_BUILDS, options, before ?? null),
+    spans: (jobIds) => clickHouseTimingSpans(jobIds, options),
+    mainEverTimed: (stepKey) => clickHouseMainEverTimed(stepKey, options),
+    withTreatmentTimeout: (fn) => fn(clickHouseStore(TREATMENT_TIMEOUT_MS)),
+  };
+}
+
+async function timingsOfBuilds(store: TimingStore, builds: PassingBuild[]) {
   const jobIds = builds.flatMap((build) => build.job_ids);
-  const rows = await sql<TestSpanRow[]>`
-    SELECT
-      t.job_id,
-      t.duration_ms,
-      NULLIF(t.span_attributes->>'test.nodeid', '') AS nodeid,
-      NULLIF(t.span_attributes->>'test.outcome', '') AS outcome,
-      c.span_id AS command_span_id,
-      NULLIF(c.span_attributes->>'ci.command.label', '') AS command_label
-    FROM otel_spans AS t
-    LEFT JOIN otel_spans AS c
-      ON c.trace_id = t.trace_id
-      AND c.span_id = t.parent_span_id
-      AND c.span_attributes->>'ci.span.kind' = 'command'
-    WHERE t.job_id = ANY(${jobIds})
-      AND t.span_attributes->>'ci.span.kind' = 'test'
-  `;
-  const commands = await sql<CommandSpanRow[]>`
-    SELECT job_id, duration_ms, NULLIF(span_attributes->>'ci.command.label', '') AS label
-    FROM otel_spans
-    WHERE job_id = ANY(${jobIds})
-      AND span_attributes->>'ci.span.kind' = 'command'
-  `;
+  const { rows, commands } = await store.spans(jobIds);
   const testLabels = new Set(rows.flatMap((row) => row.command_label ?? []));
   const rowsByJob = new Map<string, TestSpanRow[]>();
   for (const row of rows) {
@@ -337,21 +306,26 @@ async function timingsOfBuilds(sql: Sql, builds: PassingBuild[]) {
   return { used, filesPerBuild, setupPerBuild, skippedBuilds, firstError };
 }
 
-/** The treatment branch's files and builds; null when it has none or the lookup fails. */
+type BuildTimings = Pick<
+  Awaited<ReturnType<typeof timingsOfBuilds>>, "used" | "setupPerBuild" | "skippedBuilds"
+>;
+
+/**
+ * The treatment branch's builds and files; null when it has none or the
+ * lookup fails. With `untimedOnMain`, also null when main has ever timed the
+ * step; that check runs under the same timeout.
+ */
 async function treatmentTimings(
-  sql: Sql, stepKey: string, days: number, queue: string | null,
-): Promise<{ files: FileTiming[]; buildNumbers: number[] } | null> {
+  store: TimingStore, stepKey: string, days: number, queue: string | null, untimedOnMain = false,
+): Promise<(BuildTimings & { files: FileTiming[] }) | null> {
   try {
-    return await sql.begin(async (transaction) => {
-      const tx = transaction as unknown as Sql;
-      await tx`SELECT set_config('statement_timeout', ${String(TREATMENT_TIMEOUT_MS)}, true)`;
-      const builds = await passingBuilds(tx, true, stepKey, days, queue);
+    return await store.withTreatmentTimeout(async (tx) => {
+      if (untimedOnMain && await tx.mainEverTimed(stepKey)) return null;
+      const builds = await tx.passingBuilds(true, stepKey, days, queue);
       if (builds.length === 0) return null;
-      const { used, filesPerBuild } = await timingsOfBuilds(tx, builds);
-      return {
-        files: p80Files(filesPerBuild),
-        buildNumbers: used.map((build) => Number(build.build_number)),
-      };
+      const { used, filesPerBuild, setupPerBuild, skippedBuilds } = await timingsOfBuilds(tx, builds);
+      if (used.length === 0) return null;
+      return { used, setupPerBuild, skippedBuilds, files: p80Files(filesPerBuild) };
     });
   } catch (e) {
     console.warn(`Treatment timings for ${stepKey} skipped:`, e);
@@ -359,20 +333,13 @@ async function treatmentTimings(
   }
 }
 
-export async function queryLatestTestTimings(
+function timingsResponse(
   stepKey: string,
-  { days = 14, queue = null }: { days?: number; queue?: string | null } = {},
-): Promise<LatestTestTimings | null> {
-  const sql = getDb();
-  const builds = await passingBuilds(sql, false, stepKey, days, queue);
-  if (builds.length === 0) return null;
-  const { used, filesPerBuild, setupPerBuild, skippedBuilds, firstError } =
-    await timingsOfBuilds(sql, builds);
-  if (used.length === 0) throw firstError;
+  { used, setupPerBuild, skippedBuilds }: BuildTimings,
+  files: FileTiming[],
+  treatmentBuilds: PassingBuild[] | null,
+): LatestTestTimings {
   const [newest] = used;
-  const files = p80Files(filesPerBuild);
-  const treatment = await treatmentTimings(sql, stepKey, days, queue);
-  const merged = withTreatmentFiles(files, treatment?.files ?? []);
   return {
     stepKey,
     buildNumber: Number(newest.build_number),
@@ -383,7 +350,47 @@ export async function queryLatestTestTimings(
     skippedBuilds,
     measurement: "p80_over_builds_of_summed_pytest_runtest_spans",
     setupMs: medianSetupMs(setupPerBuild),
-    files: merged,
-    ...(merged.length > files.length ? { treatmentBuildNumbers: treatment?.buildNumbers } : {}),
+    files,
+    ...(treatmentBuilds
+      ? { treatmentBuildNumbers: treatmentBuilds.map((build) => Number(build.build_number)) }
+      : {}),
   };
+}
+
+export async function queryLatestTestTimings(
+  stepKey: string,
+  { days = 14, queue = null }: { days?: number; queue?: string | null } = {},
+  store: TimingStore = clickHouseStore(),
+): Promise<LatestTestTimings | null> {
+  let builds = await store.passingBuilds(false, stepKey, days, queue);
+  if (builds.length === 0) {
+    // A step main has never timed (a script step just turned into pytest)
+    // gets the treatment branch's timings alone, until main's first passing
+    // run replaces them.
+    const treatment = await treatmentTimings(store, stepKey, days, queue, true);
+    if (treatment) return timingsResponse(stepKey, treatment, treatment.files, treatment.used);
+    // A step main passed only before the window (a job disabled for a while)
+    // gets its newest older passing builds, so it shards on its first run
+    // back instead of running as one job past its timeout.
+    builds = await store.passingBuilds(false, stepKey, null, queue);
+    if (builds.length === 0) return null;
+  }
+  let main = await timingsOfBuilds(store, builds);
+  if (main.used.length === 0) {
+    // Every build in the window failed validation (an ingestion outage lost
+    // part of each one's spans). Look once past the oldest of them, without
+    // the window, as for a step main passed only before it: older timings
+    // shard the step, while an error runs it as one job past its timeout.
+    const oldest = Math.min(...builds.map((build) => Number(build.build_number)));
+    const older = await store.passingBuilds(false, stepKey, null, queue, oldest);
+    const back = older.length > 0 ? await timingsOfBuilds(store, older) : null;
+    if (!back || back.used.length === 0) throw main.firstError;
+    main = { ...back, skippedBuilds: [...main.skippedBuilds, ...back.skippedBuilds] };
+  }
+  const files = p80Files(main.filesPerBuild);
+  const treatment = await treatmentTimings(store, stepKey, days, queue);
+  const merged = withTreatmentFiles(files, treatment?.files ?? []);
+  return timingsResponse(
+    stepKey, main, merged, treatment && merged.length > files.length ? treatment.used : null,
+  );
 }

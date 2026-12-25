@@ -20,7 +20,7 @@ client credentials are needed for dashboard reads.
 - **Alerts** — Fast CI observations, analyzed Full CI comparisons, and exact
   main-branch job failures that remain open until the same job passes again.
 - **Tests** — Test Engine reliability, execution counts, and duration history.
-- **Parity** — NVIDIA test jobs in `.buildkite/test_areas` and how many declare an AMD mirror, overall, per test area, and as a weekly trend.
+- **Platform Scope** — every GPU job in `.buildkite/test_areas`, classified as common (both NVIDIA and AMD should run it), NVIDIA-only or ROCm-only, with the common-path jobs still missing on one platform. Replaces the former AMD Parity page (`/parity` redirects here).
 - **Queue** — live agent queue depth, waiting builds, and Slack alerts when queues back up.
 - **Cost** — compute hours and dollar cost per queue, derived from AWS on-demand pricing.
 - **Performance** — benchmark trends ingested into the warehouse.
@@ -28,6 +28,18 @@ client credentials are needed for dashboard reads.
 - **Force-merges** — how often vLLM PRs are merged while `buildkite/ci/pr` is
   red: rate windows, daily or weekly rate and merge volume over 7d/30d/90d/1y,
   top PR authors, and recent force-merged PRs.
+- **CI Selector** — every data collection ci-selector picks PR test steps
+  from, run by run: for each scheduled full run, the Python function table,
+  the CUDA and ROCm kernel tables (rows, usable rows and share, and why the
+  rest are unusable), and the CUDA and ROCm kernel source maps (objects,
+  device objects, symbols, csrc sources); the builds and kernel backends PR
+  decisions actually use; and daily PR decision outcomes and selector run
+  time.
+- **Triage** (maintainers only, behind `TRIAGE_ENABLED` and GitHub sign-in) —
+  incoming vLLM issues and PRs with their LLM-read facets, impact score and
+  routed maintainers; a personal "My plate" with Ack / Not mine / Reassign /
+  Drop / Slop / Done; and each maintainer's own routing rules with a 30-day
+  preview. See [triage dashboard](./docs/triage-dashboard.md).
 
 ## Architecture
 
@@ -49,7 +61,8 @@ client credentials are needed for dashboard reads.
 - Cron schedules live in `vercel.json`.
 - **Alert reference**: end-to-end docs per alert type —
   [Fast CI](./alerting/docs/fast-ci.md), [Full CI](./alerting/docs/full-ci.md),
-  [Main CI](./alerting/docs/main-ci.md), and [Infra](./alerting/docs/infra.md)
+  [Main CI](./alerting/docs/main-ci.md), [Infra](./alerting/docs/infra.md),
+  and [CI selector health](./alerting/docs/selector-health.md)
   (produced by the alerting worker), plus
   [Queue wait](./docs/alerts/queue-wait.md) (owned by this app).
 
@@ -85,9 +98,12 @@ page (Builds) loads, see the [Builds latency guide](./docs/builds-performance.md
 
 | Variable | Purpose |
 | --- | --- |
-| `DATABRICKS_HOST`, `DATABRICKS_TOKEN`, `DATABRICKS_WAREHOUSE_ID` | Databricks SQL Warehouse access |
+| `CLICKHOUSE_URL`, `CLICKHOUSE_READ_USER`, `CLICKHOUSE_READ_PASSWORD` | ClickHouse Cloud: Fivetran Buildkite tables for builds, jobs, queue, cost, retries and sharding; OTel spans |
+| `CLICKHOUSE_WRITE_USER`, `CLICKHOUSE_WRITE_PASSWORD` | Required for OTLP ingestion. Spans are stored in ClickHouse `ci.otel_spans`, which every span reader (timings, build trace, GPU, `?source=otel` views) queries |
+| `PERF_EVAL_SOURCE` | Optional. `clickhouse` reads the perf, eval and compare pages from `ci.perf_data_ingest` / `ci.eval_data_ingest`; default `databricks`. A `?source=clickhouse\|databricks` query param overrides it per request |
+| `DATABRICKS_HOST`, `DATABRICKS_TOKEN`, `DATABRICKS_WAREHOUSE_ID` | Databricks SQL Warehouse access, now only for the perf and eval pages (while `PERF_EVAL_SOURCE` is `databricks`) |
 | `DATABASE_URL` | Postgres connection string for queue and GPU samples |
-| `GITHUB_TOKEN` or `GH_TOKEN` | GitHub token used to resolve PR and commit authors for builds and raise rate limits for test-area discovery and the Parity page history sampler |
+| `GITHUB_TOKEN` or `GH_TOKEN` | GitHub token used to resolve PR and commit authors for builds and raise rate limits for test-area discovery and the Platform Scope page |
 | `BUILDKITE_API_TOKEN` | Buildkite personal API token; needs `read_suites` for Test Engine, GraphQL API access and `write_builds` for queue promotion, and notification-service scopes only when running the OTel setup script |
 | `BUILDKITE_ORGANIZATION`, `BUILDKITE_TEST_SUITE` | Test Engine organization and suite slug (defaults: `vllm`, `ci-1`) |
 | `BUILDKITE_QUEUE_OPERATOR_TOKEN` | Required to enable queue-job promotion; authorized operators enter it for the current browser tab |
@@ -101,6 +117,7 @@ page (Builds) loads, see the [Builds latency guide](./docs/builds-performance.md
 | `GPU_REPORT_MAX_BYTES` | Optional JSON request limit; defaults to 256 KiB and is capped at 4 MiB |
 | `SLACK_BOT_TOKEN` | Slack bot for queue-depth alerts (`chat:write`, `reactions:write`) |
 | `SLACK_CI_ALERT_CHANNEL` | Optional override for the shared alert channel (Fast CI, Main CI image builds, queue wait); defaults to `C0ANHBE642Y`. Infra alerts post to the alerting worker's `SLACK_CI_INFRA_ALERT_CHANNEL` instead |
+| `SLACK_CI_ROCM_ALERT_CHANNEL`, `SLACK_CI_ROCM_PAGE_GROUP`, `SLACK_CI_ROCM_OWNER` | Alerting worker only (not Vercel). Optional override of the ROCm alert channel ID (default `C0CRPQ4L7FW`, `#rocm-ci-alerts`); an optional override of the user group ID ROCm P0 alerts mention (default `S0CRR5R452R`, `@rocm-ci-maintainers`); and, optionally, the Slack user ID the ROCm monitor alert mentions; the ROCm path stays in shadow until `control/rocm.mode` is `live` (see `alerting/docs/rocm.md`) |
 | `SLACK_CI_NOTIFICATIONS_CHANNEL` | Optional override for the Full CI report channel; defaults to `C0ABTNM9L5U` (`SLACK_CHANNEL_ID` is the legacy fallback) |
 | `CRON_SECRET` | Optional shared secret required by Vercel cron handlers |
 | `WARM_DEFAULTS_BASE_URL` | Optional base URL the `/api/cron/warm-defaults` cache warmer requests; defaults to `https://ci.vllm.ai` |

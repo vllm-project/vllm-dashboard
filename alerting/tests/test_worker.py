@@ -148,14 +148,14 @@ def test_daily_summary_goes_to_the_failure_dm_unless_a_destination_is_set(
         monkeypatch.delenv("SLACK_CI_INFRA_ALERT_CHANNEL", raising=False)
     else:
         monkeypatch.setenv("SLACK_CI_INFRA_ALERT_CHANNEL", summary)
-    monkeypatch.setenv("QUARANTINE_MODE", "live")
+    monkeypatch.setenv("QUARANTINE_LIVE_CLUSTERS", "h100, h200")
     monkeypatch.setattr(worker, "build_daily_summary_runtime", fake_build)
 
     worker._runtime("daily-summary", worker.SystemClock(), DeliveryMode.SHADOW)
 
     assert captured["destination"] == expected
     assert captured["delivery_mode"] is DeliveryMode.SHADOW
-    assert captured["quarantine_live"] is True
+    assert captured["quarantine_live_clusters"] == frozenset({"h100", "h200"})
 
 
 def test_infra_runtime_passes_kubeconfigs_and_delivery_mode(
@@ -214,6 +214,7 @@ def _set_analysis_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BUILDKITE_TOKEN", "bk-token")
     monkeypatch.setenv("GITHUB_TOKEN", "gh-token")
     monkeypatch.setenv("KIMI_API_KEY", "kimi-key")
+    monkeypatch.setenv("KIMI_BASE_URL", "https://shared.kimi.example/v1")
     monkeypatch.setenv("ALERTING_CHECKPOINT_BUCKET", "checkpoint-bucket")
 
 
@@ -251,8 +252,12 @@ def test_main_ci_analysis_defaults_to_high_effort_and_ten_minute_timeout(
         "KIMI_MAIN_CI_REASONING_EFFORT",
         "KIMI_MAIN_CI_TIMEOUT_SECONDS",
         "KIMI_TIMEOUT_SECONDS",
+        "KIMI_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("KIMI_FULL_CI_API_KEY", "full-ci-kimi-key")
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://full-ci.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "moonshotai/Kimi-K3.1")
     # The shared worker env must not leak into the Main CI analyzer.
     monkeypatch.setenv("KIMI_REASONING_EFFORT", "high")
     captured = _capture_main_ci_analysis_kwargs(monkeypatch)
@@ -261,6 +266,9 @@ def test_main_ci_analysis_defaults_to_high_effort_and_ten_minute_timeout(
 
     assert captured["kimi_reasoning_effort"] == "high"
     assert captured["kimi_timeout_seconds"] == 600
+    assert captured["kimi_api_key"] == "kimi-key"
+    assert captured["kimi_base_url"] == "https://shared.kimi.example/v1"
+    assert captured["kimi_model"] == "moonshotai/Kimi-K3"
 
 
 def test_main_ci_analysis_honors_dedicated_env_overrides(
@@ -277,10 +285,31 @@ def test_main_ci_analysis_honors_dedicated_env_overrides(
     assert captured["kimi_timeout_seconds"] == 300
 
 
-def test_full_ci_analysis_still_uses_shared_kimi_env(
+@pytest.mark.parametrize(
+    "missing_name",
+    ["KIMI_FULL_CI_API_KEY", "KIMI_FULL_CI_BASE_URL", "KIMI_FULL_CI_MODEL"],
+)
+def test_full_ci_analysis_requires_its_dedicated_connection(
+    monkeypatch: pytest.MonkeyPatch, missing_name: str
+) -> None:
+    _set_analysis_environment(monkeypatch)
+    monkeypatch.setenv("KIMI_FULL_CI_API_KEY", "full-ci-kimi-key")
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://full-ci.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "moonshotai/Kimi-K3.1")
+    monkeypatch.delenv(missing_name)
+
+    with pytest.raises(RuntimeError, match=missing_name):
+        worker._runtime("full-ci-analyze", worker.SystemClock(), DeliveryMode.SHADOW)
+
+
+def test_full_ci_analysis_uses_dedicated_connection_and_shared_budget_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _set_analysis_environment(monkeypatch)
+    monkeypatch.setenv("KIMI_FULL_CI_API_KEY", "full-ci-kimi-key")
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://full-ci.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "moonshotai/Kimi-K3.1")
+    monkeypatch.setenv("KIMI_MODEL", "moonshotai/Kimi-K3")
     monkeypatch.delenv("KIMI_REASONING_EFFORT", raising=False)
     monkeypatch.delenv("KIMI_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("KIMI_MAX_TURNS", raising=False)
@@ -291,10 +320,15 @@ def test_full_ci_analysis_still_uses_shared_kimi_env(
 
     worker._runtime("full-ci-analyze", worker.SystemClock(), DeliveryMode.SHADOW)
 
+    assert captured["kimi_api_key"] == "full-ci-kimi-key"
+    assert captured["kimi_base_url"] == "https://full-ci.kimi.example/v1"
+    assert captured["kimi_model"] == "moonshotai/Kimi-K3.1"
     assert captured["kimi_reasoning_effort"] == "low"
     assert captured["kimi_timeout_seconds"] == 3600
     assert captured["kimi_max_turns"] == 200
 
+    monkeypatch.setenv("KIMI_FULL_CI_BASE_URL", "https://override.kimi.example/v1")
+    monkeypatch.setenv("KIMI_FULL_CI_MODEL", "full-ci-model")
     monkeypatch.setenv("KIMI_REASONING_EFFORT", "high")
     monkeypatch.setenv("KIMI_TIMEOUT_SECONDS", "900")
     monkeypatch.setenv("KIMI_MAX_TURNS", "500")
@@ -302,6 +336,8 @@ def test_full_ci_analysis_still_uses_shared_kimi_env(
 
     worker._runtime("full-ci-analyze", worker.SystemClock(), DeliveryMode.SHADOW)
 
+    assert captured["kimi_base_url"] == "https://override.kimi.example/v1"
+    assert captured["kimi_model"] == "full-ci-model"
     assert captured["kimi_reasoning_effort"] == "high"
     assert captured["kimi_timeout_seconds"] == 900
     assert captured["kimi_max_turns"] == 500
@@ -371,3 +407,114 @@ def test_successful_or_unsupervised_runs_leave_nothing(
     assert worker.main(["fast-ci"]) == 1
 
     assert not (tmp_path / "failures").exists()
+
+
+def test_quarantine_live_clusters_are_read_and_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("QUARANTINE_MODE", raising=False)
+    monkeypatch.delenv("QUARANTINE_LIVE_CLUSTERS", raising=False)
+    assert worker._quarantine_live_clusters() == frozenset()
+    monkeypatch.setenv("QUARANTINE_LIVE_CLUSTERS", " h100 ,,b200")
+    assert worker._quarantine_live_clusters() == frozenset({"h100", "b200"})
+    monkeypatch.setenv("QUARANTINE_LIVE_CLUSTERS", "h100,a100")
+    with pytest.raises(RuntimeError) as unknown:
+        worker._quarantine_live_clusters()
+    assert str(unknown.value) == "QUARANTINE_LIVE_CLUSTERS has unknown clusters: ['a100']"
+
+
+def test_the_old_worker_wide_switch_is_refused_but_dry_run_is_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("QUARANTINE_LIVE_CLUSTERS", raising=False)
+    monkeypatch.setenv("QUARANTINE_MODE", "dry_run")
+    assert worker._quarantine_live_clusters() == frozenset()
+    monkeypatch.setenv("QUARANTINE_MODE", "live")
+    with pytest.raises(RuntimeError) as refused:
+        worker._quarantine_live_clusters()
+    assert str(refused.value) == (
+        "QUARANTINE_MODE is replaced by QUARANTINE_LIVE_CLUSTERS, e.g. 'h100'"
+    )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["CLICKHOUSE_URL", "CLICKHOUSE_READ_USER", "CLICKHOUSE_READ_PASSWORD"],
+)
+def test_fast_ci_requires_clickhouse_read_credentials(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
+    for name in ("CLICKHOUSE_URL", "CLICKHOUSE_READ_USER", "CLICKHOUSE_READ_PASSWORD"):
+        monkeypatch.setenv(name, "configured")
+    monkeypatch.delenv(missing)
+
+    with pytest.raises(RuntimeError, match=missing):
+        worker._runtime("fast-ci", worker.SystemClock(), DeliveryMode.SHADOW)
+
+
+def test_rocm_timer_uses_its_evaluation_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = RecordingRuntime()
+    monkeypatch.setattr(worker, "_runtime", lambda *args: runtime)
+
+    assert worker.main(["rocm"]) == 0
+    assert [command.command_type for command in runtime.commands] == ["rocm_evaluate"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "channel", "live"),
+    [
+        (DeliveryMode.LIVE, "C0ROCM", True),
+        (DeliveryMode.SHADOW, "C0ROCM", False),
+        (DeliveryMode.LIVE, None, True),
+    ],
+)
+def test_rocm_runtime_reads_its_channel_owner_and_mode(
+    monkeypatch: pytest.MonkeyPatch, mode: DeliveryMode, channel: str | None, live: bool
+) -> None:
+    """The channel defaults to #rocm-ci-alerts and the variable overrides it;
+    the owner is optional."""
+    captured: dict[str, object] = {}
+
+    def fake_build(**kwargs: object) -> RecordingRuntime:
+        captured.update(kwargs)
+        return RecordingRuntime()
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example.invalid/alerting")
+    monkeypatch.setenv("BUILDKITE_TOKEN", "bk-token")
+    for name in ("CLICKHOUSE_URL", "CLICKHOUSE_READ_USER", "CLICKHOUSE_READ_PASSWORD"):
+        monkeypatch.setenv(name, "configured")
+    if channel is None:
+        monkeypatch.delenv("SLACK_CI_ROCM_ALERT_CHANNEL", raising=False)
+    else:
+        monkeypatch.setenv("SLACK_CI_ROCM_ALERT_CHANNEL", channel)
+    monkeypatch.delenv("SLACK_CI_ROCM_OWNER", raising=False)
+    monkeypatch.setenv("SLACK_CI_ROCM_PAGE_GROUP", "S0ROCMCI")
+    monkeypatch.setattr(worker, "build_rocm_runtime", fake_build)
+
+    worker._runtime("rocm", worker.SystemClock(), mode)
+
+    assert captured["channel"] == (channel or "C0CRPQ4L7FW")
+    assert captured["owner"] is None
+    assert captured["group"] == "S0ROCMCI"
+    assert captured["live"] is live
+    assert captured["buildkite_token"] == "bk-token"
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["BUILDKITE_TOKEN", "CLICKHOUSE_URL", "CLICKHOUSE_READ_USER", "CLICKHOUSE_READ_PASSWORD"],
+)
+def test_rocm_requires_buildkite_and_clickhouse_credentials(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
+    for name in (
+        "BUILDKITE_TOKEN",
+        "CLICKHOUSE_URL",
+        "CLICKHOUSE_READ_USER",
+        "CLICKHOUSE_READ_PASSWORD",
+    ):
+        monkeypatch.setenv(name, "configured")
+    monkeypatch.delenv(missing)
+
+    with pytest.raises(RuntimeError, match=missing):
+        worker._runtime("rocm", worker.SystemClock(), DeliveryMode.SHADOW)

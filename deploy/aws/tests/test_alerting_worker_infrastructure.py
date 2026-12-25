@@ -167,6 +167,35 @@ def test_daily_summary_timer_posts_at_nine_pacific_without_sensitive_data() -> N
         assert sensitive_name not in service + timer
 
 
+def test_selector_health_timers_follow_full_ci_collects_and_check_prs_hourly() -> None:
+    timer = read("systemd/alerting-selector-health.timer")
+    service = read("systemd/alerting-selector-health.service")
+    pr_timer = read("systemd/alerting-selector-health-pr.timer")
+    pr_service = read("systemd/alerting-selector-health-pr.service")
+
+    assert "OnCalendar=*-*-* 04:45:00 America/Los_Angeles" in timer
+    assert "OnCalendar=*-*-* 16:45:00 America/Los_Angeles" in timer
+    assert "Persistent=true" in timer
+    assert "Unit=alerting-selector-health.service" in timer
+    assert "run-worker selector-health\n" in service
+    assert "OnCalendar=*-*-* *:25:00 UTC" in pr_timer
+    assert "Persistent=true" in pr_timer
+    assert "Unit=alerting-selector-health-pr.service" in pr_timer
+    assert "run-worker selector-health-pr" in pr_service
+    for unit in (service, pr_service):
+        assert "StandardOutput=null" in unit
+        assert "StandardError=null" in unit
+        assert "OnFailure=alerting-failure-notify@%n.service" in unit
+    for sensitive_name in ("DATABASE_URL", "TOKEN", "PASSWORD"):
+        assert sensitive_name not in service + timer + pr_service + pr_timer
+
+
+def test_run_worker_maps_selector_consumers_to_their_own_control_path() -> None:
+    runner = read("bin/run-worker")
+
+    assert "selector-health|selector-health-pr) alert_path=selector ;;" in runner
+
+
 def test_main_ci_analysis_timer_runs_every_ten_minutes() -> None:
     timer = read("systemd/alerting-main-ci-analysis.timer")
 
@@ -322,6 +351,9 @@ def test_retention_timer_prunes_daily_without_sensitive_data() -> None:
         ("main-ci-backstop", "main_ci_backstop"),
         ("main-ci-analyze", "main_ci_analyze"),
         ("infra", "infra_scan"),
+        ("selector-health", "selector_health_scan"),
+        ("selector-health-pr", "selector_health_pr_scan"),
+        ("rocm", "rocm_evaluate"),
     ],
 )
 def test_timer_wake_up_creates_a_minute_stable_reconciliation_command(
@@ -593,6 +625,31 @@ def test_only_timeouts_of_the_frequent_units_wait(tmp_path: Path) -> None:
     assert _hold(tmp_path, "alerting-infra.service", "HTTP 401", held, T0 + 60) == (1, held)
 
 
+def test_triage_ingest_waits_out_a_github_outage_for_thirty_minutes(tmp_path: Path) -> None:
+    """GraphQL 502s failed three runs over 10 minutes, then the unit passed on
+    its own: a 10-minute hold would still have posted at the third run."""
+    unit = "alerting-triage-ingest.service"
+    state = None
+    for minutes, error in ((0, "GraphQL: HTTP 502"), (10, "GraphQL: HTTP 504"), (29, "GraphQL: HTTP 503")):
+        code, state = _hold(tmp_path, unit, error, state, T0 + minutes * 60)
+        assert code == 0, minutes
+    assert state["count"] == 3
+    assert _hold(tmp_path, unit, "GraphQL: HTTP 502", state, T0 + 1800) == (1, state)
+
+    # Other GitHub errors are not a blip, and other units don't hold a 5xx.
+    assert _hold(tmp_path, unit, "GraphQL: HTTP 401", None, T0) == (1, None)
+    assert _hold(tmp_path, unit, "GraphQL: Something went wrong", None, T0) == (1, None)
+    # Ingest holds only GitHub's 5xx, not the database timeouts the scans hold.
+    assert _hold(tmp_path, unit, TIMEOUT, None, T0) == (1, None)
+    assert _hold(tmp_path, unit, "GraphQL: The read operation timed out", None, T0) == (1, None)
+    # ...and the scans don't hold GitHub's 5xx.
+    assert _hold(tmp_path, "alerting-infra.service", "GraphQL: HTTP 502", None, T0) == (1, None)
+    assert _hold(tmp_path, "alerting-triage-route.service", "GraphQL: HTTP 502", None, T0) == (1, None)
+    # The 10-minute units keep their 10 minutes.
+    held = {"since": "2026-10-22 07:20 UTC", "since_epoch": T0, "count": 1}
+    assert _hold(tmp_path, "alerting-infra.service", TIMEOUT, held, T0 + 600) == (1, held)
+
+
 def test_an_open_message_is_always_updated(tmp_path: Path) -> None:
     posted = {"ts": "1.2", "channel": "C1", "text": "x", "since": "s", "count": 3}
     assert _hold(tmp_path, "alerting-infra.service", TIMEOUT, posted, T0) == (1, posted)
@@ -608,3 +665,57 @@ def test_the_notifier_holds_before_secrets_and_a_held_episode_resolves_silently(
     assert silent in script
     assert script.index(silent) < script.index("load-secrets")
     assert "bin/hold-failure /opt/alerting/bin/hold-failure" in read("install.sh")
+
+
+def test_triage_consumers_run_the_triage_module_under_their_own_control() -> None:
+    runner = read("bin/run-worker")
+    installer = read("install.sh")
+
+    assert "triage-ingest|triage-route|triage-digest) alert_path=triage ;;" in runner
+    assert "triage-*) module=triage.worker ;;" in runner
+    assert '-m "$module" "$consumer"' in runner
+    assert '"${source_root}/triage[postgres]"' in installer
+    # Timers are enabled by the S3 control reconciler, never by the installer,
+    # and the LLM extractor never runs on this worker.
+    assert "alerting-triage" not in installer
+    assert "claude" not in installer.lower()
+    for consumer in ("ingest", "route", "digest"):
+        service = read(f"systemd/alerting-triage-{consumer}.service")
+        timer = read(f"systemd/alerting-triage-{consumer}.timer")
+        assert f"run-worker triage-{consumer}\n" in service
+        assert "User=alerting" in service
+        assert "StandardOutput=null" in service
+        assert f"Unit=alerting-triage-{consumer}.service" in timer
+    # Hourly: each maintainer's digest goes out at their own local morning
+    # (triage.pipeline.DigestHandler picks who is due), the team digest once a day.
+    assert "OnCalendar=*-*-* *:00:00 UTC" in read("systemd/alerting-triage-digest.timer")
+
+
+def test_rocm_timer_runs_every_two_minutes_on_odd_minutes_without_sensitive_data() -> None:
+    timer = read("systemd/alerting-rocm.timer")
+    service = read("systemd/alerting-rocm.service")
+
+    # Off Main CI's even minutes; both read Buildkite.
+    assert "OnCalendar=*-*-* *:01/2:00 UTC" in timer
+    assert "OnBootSec=" in timer
+    assert "Persistent=true" in timer
+    assert "Unit=alerting-rocm.service" in timer
+    assert "ExecStart=/opt/alerting/bin/run-worker rocm\n" in service
+    assert "StandardOutput=null" in service
+    assert "StandardError=null" in service
+    assert "TimeoutStartSec=10min" in service
+    for sensitive_name in ("DATABASE_URL", "TOKEN", "PASSWORD", "SLACK"):
+        assert sensitive_name not in service + timer
+
+
+def test_run_worker_maps_rocm_to_its_own_control_path_and_holds_db_timeouts() -> None:
+    assert "  rocm) alert_path=rocm ;;" in read("bin/run-worker")
+    assert '"alerting-rocm.service": (600, DB_TIMEOUTS)' in read("bin/hold-failure")
+
+
+def test_rocm_timer_is_not_enabled_by_the_installer() -> None:
+    """The control reconciler enables it in shadow; install.sh only ships it."""
+    installer = read("install.sh")
+
+    assert "systemd/*.timer /etc/systemd/system/" in installer
+    assert "alerting-rocm" not in installer

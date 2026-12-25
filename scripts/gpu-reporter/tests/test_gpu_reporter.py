@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import time
 
+import pytest
+
 HOST_KEYS = {
     "cpu_util", "cpu_count", "ram_used_bytes",
     "ram_total_bytes", "ram_available_bytes", "disks",
@@ -169,7 +171,6 @@ def test_nvidia_smi_failure_posts_degraded_payload(reporter, monkeypatch):
     monkeypatch.setattr(reporter, "report", fake_report)
     monkeypatch.setattr(reporter, "query_gpus", boom)
     monkeypatch.setattr(reporter, "query_xids", lambda path: ([], None))
-    monkeypatch.setattr(reporter, "query_mig_slices", lambda: 0)
     monkeypatch.setattr(reporter, "find_root_owned_slots", lambda: [])
     monkeypatch.setattr(reporter, "check_docker",
                         lambda: (False, "the docker0 bridge is missing"))
@@ -185,12 +186,14 @@ def test_nvidia_smi_failure_posts_degraded_payload(reporter, monkeypatch):
     assert calls["last_error"] == "nvidia-smi failed: not found"
     assert calls["gpus"] == []
     assert set(calls["host"]) == HOST_KEYS
-    # nvidia-smi -L is skipped once nvidia-smi has failed; Xids still flow.
+    # DCGM (MIG utilization and the slice count) is skipped once nvidia-smi
+    # has failed; Xids still flow.
     # The failed query is a hang, sent as an explicit failing value.
     assert calls["faults"] == {
         "xids": [], "mig_slices": None, "root_owned_slots": [],
         "gpu_query_hung": True, "gpu_query_error": "nvidia-smi failed: not found",
         "docker_ok": False, "docker_error": "the docker0 bridge is missing",
+        "fabric_ok": None, "fabric_error": None,
         "network_probes": [],
     }
 
@@ -239,18 +242,6 @@ FAULT_QUERY_MIXED = "\n".join([
     "3, Node Reboot, 1, [N/A]",
 ])
 
-NVIDIA_SMI_L_MIG = "\n".join([
-    "GPU 0: NVIDIA H200 (UUID: GPU-8800a3cd-38c6-154e-6fa4-d736a65e5535)",
-    "  MIG 1g.35gb     Device  0: (UUID: MIG-a280c447-dfd8-519d-a151-88ac82b0a056)",
-    "  MIG 1g.35gb     Device  1: (UUID: MIG-495c7ac0-6b37-54e9-8508-47707b9ca404)",
-    "GPU 1: NVIDIA H200 (UUID: GPU-0f026f38-fd99-c806-7633-6f5cf38f5ade)",
-    "  MIG 1g.35gb     Device  0: (UUID: MIG-ead74451-97af-5b6d-9a86-3da61df40ba9)",
-])
-NVIDIA_SMI_L_PLAIN = "\n".join(
-    f"GPU {i}: NVIDIA H200 (UUID: GPU-{i})" for i in range(8)
-)
-
-
 def journal_line(message, usec, cursor):
     import json
 
@@ -295,9 +286,18 @@ def test_parse_fault_query_values_and_unreadable_cells(reporter):
     assert faults[3]["ecc_uncorrected"] is None
 
 
-def test_count_mig_slices(reporter):
-    assert reporter.count_mig_slices(NVIDIA_SMI_L_MIG) == 3
-    assert reporter.count_mig_slices(NVIDIA_SMI_L_PLAIN) == 0
+def test_fault_query_keeps_the_short_timeout(reporter, monkeypatch):
+    timeouts = []
+
+    def fake_run(cmd, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(cmd, 0, "0, None, no, 0\n", "")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_fault_fields() == {
+        0: {"recovery_action": "None", "remapped_rows_failure": False,
+            "ecc_uncorrected": 0}}
+    assert timeouts == [5]
 
 
 def test_parse_xid_events(reporter):
@@ -437,6 +437,412 @@ def test_find_root_owned_slots(reporter, tmp_path):
     assert reporter.find_root_owned_slots((str(tmp_path / "nope" / "*"),)) == []
 
 
+def test_root_owned_means_uid_0(reporter):
+    import inspect
+
+    # The default the production caller relies on: root is uid 0.
+    assert inspect.signature(
+        reporter.find_root_owned_slots).parameters["root_uid"].default == 0
+
+
+@pytest.fixture(autouse=True)
+def _isolated_unit_paths(reporter, monkeypatch, tmp_path):
+    """Never read the real host's unit files: a test that does not install
+    a fake unit must see no systemd override."""
+    monkeypatch.setattr(reporter, "AGENT_UNIT_PATHS",
+                        (str(tmp_path / "no-unit"),))
+    monkeypatch.setattr(reporter, "AGENT_UNIT_DROPIN_DIRS",
+                        (str(tmp_path / "no-dropins"),))
+
+
+def test_the_configured_build_path_is_scanned(reporter, tmp_path, monkeypatch):
+    """The build-path from the agent config is scanned, even when no
+    fallback glob would match it."""
+    import os
+
+    # Pinned so discovery reads the real config in production.
+    assert reporter.AGENT_CONFIG == "/etc/buildkite-agent/buildkite-agent.cfg"
+
+    builds = tmp_path / "novel-root" / "buildkite-agent" / "builds"
+    stuck = builds / "agent-1" / "vllm" / "ci"
+    (stuck / ".runtime-shard").mkdir(parents=True)
+    (stuck / ".runtime-shard" / "f").write_text("x")
+    deletable = builds / "agent-2" / "vllm" / "ci"
+    (deletable / ".fnrec").mkdir(parents=True)
+    (deletable / ".fnrec" / "f").write_text("x")
+    os.chmod(deletable / ".fnrec", 0o777)
+    config = tmp_path / "buildkite-agent.cfg"
+    # Other settings (the file also holds the agent token) are ignored.
+    config.write_text('name="agent-1"\nbuild-path="%s"\n' % builds)
+    monkeypatch.setattr(reporter, "AGENT_CONFIG", str(config))
+
+    # The test user stands in for root: the stuck slot is flagged, the
+    # agent-deletable one is not.
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+    # Standing in for the agent, everything here is owned by someone else,
+    # so nothing is flagged.
+    assert reporter.find_root_owned_slots(root_uid=os.getuid() + 1) == []
+
+
+def test_an_unquoted_build_path_with_trailing_whitespace_is_parsed(
+        reporter, tmp_path, monkeypatch):
+    import os
+
+    builds = tmp_path / "novel-root" / "buildkite-agent" / "builds"
+    stuck = builds / "agent-1" / "vllm" / "ci"
+    (stuck / ".runtime-shard").mkdir(parents=True)
+    (stuck / ".runtime-shard" / "f").write_text("x")
+    config = tmp_path / "buildkite-agent.cfg"
+    config.write_text("build-path=%s \n" % builds)
+    monkeypatch.setattr(reporter, "AGENT_CONFIG", str(config))
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_an_unreadable_agent_config_falls_back_to_the_known_globs(
+        reporter, tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setattr(reporter, "AGENT_CONFIG", str(tmp_path / "nope"))
+    stuck = tmp_path / "builds" / "agent-1" / "vllm" / "ci"
+    (stuck / ".runtime-shard").mkdir(parents=True)
+    (stuck / ".runtime-shard" / "f").write_text("x")
+    monkeypatch.setattr(reporter, "CHECKOUT_GLOBS",
+                        (str(tmp_path / "builds" / "*" / "vllm" / "ci"),))
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_an_agent_config_without_a_build_path_falls_back(
+        reporter, tmp_path, monkeypatch):
+    import os
+
+    config = tmp_path / "buildkite-agent.cfg"
+    config.write_text('name="agent-1"\n')
+    monkeypatch.setattr(reporter, "AGENT_CONFIG", str(config))
+    stuck = tmp_path / "builds" / "agent-1" / "vllm" / "ci"
+    (stuck / ".runtime-shard").mkdir(parents=True)
+    (stuck / ".runtime-shard" / "f").write_text("x")
+    monkeypatch.setattr(reporter, "CHECKOUT_GLOBS",
+                        (str(tmp_path / "builds" / "*" / "vllm" / "ci"),))
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def _stuck_slot(builds, name="agent-1"):
+    """A checkout with a directory the (test-user) agent can't empty."""
+    ci = builds / name / "vllm" / "ci"
+    (ci / ".runtime-shard").mkdir(parents=True)
+    (ci / ".runtime-shard" / "f").write_text("x")
+    return ci
+
+
+def _fake_agent_files(reporter, monkeypatch, tmp_path, cfg_builds,
+                      unit=None, dropins=None):
+    """Point the reporter at a fake agent cfg plus systemd unit layout."""
+    cfg = tmp_path / "buildkite-agent.cfg"
+    cfg.write_text('name="agent-1"\nbuild-path="%s"\n' % cfg_builds)
+    monkeypatch.setattr(reporter, "AGENT_CONFIG", str(cfg))
+    unit_file = tmp_path / "buildkite-agent.service"
+    if unit is not None:
+        unit_file.write_text(unit)
+    monkeypatch.setattr(reporter, "AGENT_UNIT_PATHS", (str(unit_file),))
+    dropin_dir = tmp_path / "buildkite-agent.service.d"
+    dropin_dir.mkdir()
+    for name, text in (dropins or {}).items():
+        (dropin_dir / name).write_text(text)
+    monkeypatch.setattr(reporter, "AGENT_UNIT_DROPIN_DIRS", (str(dropin_dir),))
+
+
+def test_the_systemd_build_path_override_wins_over_the_cfg(
+        reporter, tmp_path, monkeypatch):
+    """A BUILDKITE_BUILD_PATH drop-in overrides the cfg's build-path, like
+    systemd's environment does for the agent."""
+    import os
+
+    cfg_builds = tmp_path / "cfg-root" / "buildkite-agent" / "builds"
+    override_builds = tmp_path / "override-root" / "buildkite-agent" / "builds"
+    _stuck_slot(cfg_builds)
+    stuck = _stuck_slot(override_builds)
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, cfg_builds,
+        dropins={"10-build-path.conf": (
+            "[Service]\n"
+            "Environment=BUILDKITE_BUILD_PATH=%s\n" % override_builds)})
+
+    # Only the effective root is scanned; the stale cfg root is not, so its
+    # obsolete checkout does not raise a false alarm.
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_later_dropins_override_earlier_ones(reporter, tmp_path, monkeypatch):
+    """systemd applies drop-ins in name order; the last assignment wins."""
+    import os
+
+    early_builds = tmp_path / "early" / "buildkite-agent" / "builds"
+    late_builds = tmp_path / "late" / "buildkite-agent" / "builds"
+    _stuck_slot(early_builds)
+    stuck = _stuck_slot(late_builds)
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, tmp_path / "unused" / "builds",
+        dropins={
+            "10-a.conf": "[Service]\nEnvironment=BUILDKITE_BUILD_PATH=%s\n"
+                         % early_builds,
+            "20-b.conf": "[Service]\nEnvironment=BUILDKITE_BUILD_PATH=%s\n"
+                         % late_builds,
+            # Not a drop-in: ignored.
+            "old.conf.bak": "[Service]\nEnvironment=BUILDKITE_BUILD_PATH=%s\n"
+                            % (tmp_path / "backup" / "builds"),
+        })
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_a_build_path_set_in_the_main_unit_is_used(
+        reporter, tmp_path, monkeypatch):
+    import os
+
+    unit_builds = tmp_path / "unit-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(unit_builds)
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, tmp_path / "unused" / "builds",
+        unit='[Service]\nEnvironment="BUILDKITE_BUILD_PATH=%s"\n'
+             % unit_builds)
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_a_later_bare_environment_line_resets_the_override(
+        reporter, tmp_path, monkeypatch):
+    """systemd: a bare Environment= clears earlier assignments, so the cfg
+    value is effective again."""
+    import os
+
+    cfg_builds = tmp_path / "cfg-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(cfg_builds)
+    _stuck_slot(tmp_path / "unit-root" / "buildkite-agent" / "builds")
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, cfg_builds,
+        unit="[Service]\nEnvironment=BUILDKITE_BUILD_PATH=%s\n"
+             % (tmp_path / "unit-root" / "buildkite-agent" / "builds"),
+        dropins={"10-reset.conf": "[Service]\nEnvironment=\n"})
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_a_build_path_needing_expansion_is_not_trusted(
+        reporter, tmp_path, monkeypatch):
+    """A value with a specifier or variable reference is not a path the
+    reporter can check; the cfg value applies instead."""
+    import os
+
+    cfg_builds = tmp_path / "cfg-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(cfg_builds)
+    _stuck_slot(tmp_path / "expanded" / "buildkite-agent" / "builds")
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, cfg_builds,
+        dropins={"10-build-path.conf": (
+            "[Service]\n"
+            f"Environment=BUILDKITE_BUILD_PATH={tmp_path}/expanded-%n"
+            "/buildkite-agent/builds\n")})
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_a_missing_dropin_directory_does_not_stop_the_scan(
+        reporter, tmp_path, monkeypatch):
+    """Drop-in dirs that don't exist (the common case) are skipped, and
+    later dirs still apply."""
+    import os
+
+    override_builds = tmp_path / "override-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(override_builds)
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, tmp_path / "unused" / "builds",
+        dropins={"10-build-path.conf": (
+            "[Service]\n"
+            "Environment=BUILDKITE_BUILD_PATH=%s\n" % override_builds)})
+    monkeypatch.setattr(reporter, "AGENT_UNIT_DROPIN_DIRS", (
+        str(tmp_path / "nope.d"),
+        str(tmp_path / "buildkite-agent.service.d"),
+    ))
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_an_environment_line_outside_the_service_section_is_ignored(
+        reporter, tmp_path, monkeypatch):
+    import os
+
+    cfg_builds = tmp_path / "cfg-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(cfg_builds)
+    _stuck_slot(tmp_path / "wrong-root" / "buildkite-agent" / "builds")
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, cfg_builds,
+        unit="Environment=BUILDKITE_BUILD_PATH=%s\n[Install]\n"
+             % (tmp_path / "wrong-root" / "buildkite-agent" / "builds"))
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_a_quoted_build_path_with_a_space_is_one_value(
+        reporter, tmp_path, monkeypatch):
+    """systemd: double quotes keep a space inside the value."""
+    import os
+
+    unit_builds = tmp_path / "sp aced" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(unit_builds)
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, tmp_path / "unused" / "builds",
+        unit='[Service]\nEnvironment="BUILDKITE_BUILD_PATH=%s"\n'
+             % unit_builds)
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_an_environment_line_with_several_assignments_is_parsed(
+        reporter, tmp_path, monkeypatch):
+    """systemd allows several VAR=value assignments on one Environment=."""
+    import os
+
+    override_builds = tmp_path / "override-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(override_builds)
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, tmp_path / "unused" / "builds",
+        dropins={"10-build-path.conf": (
+            "[Service]\n"
+            "Environment=BUILDKITE_BUILD_PATH=%s OTHER=1\n"
+            % override_builds)})
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_other_service_lines_do_not_stop_the_parse(
+        reporter, tmp_path, monkeypatch):
+    """Real drop-ins mix Environment= with other settings (ExecStartPre)."""
+    import os
+
+    override_builds = tmp_path / "override-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(override_builds)
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, tmp_path / "unused" / "builds",
+        dropins={"10-build-path.conf": (
+            "[Service]\n"
+            "ExecStartPre=/usr/bin/install -d /x\n"
+            "Environment=BUILDKITE_BUILD_PATH=%s\n" % override_builds)})
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_a_reset_followed_by_a_new_assignment_uses_the_new_value(
+        reporter, tmp_path, monkeypatch):
+    """systemd: a bare Environment= clears, then a later line sets again."""
+    import os
+
+    override_builds = tmp_path / "override-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(override_builds)
+    _stuck_slot(tmp_path / "unit-root" / "buildkite-agent" / "builds")
+    _fake_agent_files(
+        reporter, monkeypatch, tmp_path, tmp_path / "unused" / "builds",
+        dropins={"10-a.conf": (
+            "[Service]\n"
+            f"Environment=BUILDKITE_BUILD_PATH={tmp_path}/unit-root"
+            "/buildkite-agent/builds\n"
+            "Environment=\n"
+            f"Environment=BUILDKITE_BUILD_PATH={override_builds}\n")})
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_a_custom_unit_file_masks_the_vendor_unit(
+        reporter, tmp_path, monkeypatch):
+    """systemd: a unit file in /etc fully replaces the vendor unit; the
+    vendor unit's assignments must not leak through."""
+    import os
+
+    cfg_builds = tmp_path / "cfg-root" / "buildkite-agent" / "builds"
+    stuck = _stuck_slot(cfg_builds)
+    _stuck_slot(tmp_path / "vendor-root" / "buildkite-agent" / "builds")
+    _fake_agent_files(reporter, monkeypatch, tmp_path, cfg_builds)
+    etc_unit = tmp_path / "etc.service"
+    etc_unit.write_text("[Service]\n")  # no Environment: nothing set
+    vendor_unit = tmp_path / "vendor.service"
+    vendor_unit.write_text(
+        "[Service]\nEnvironment=BUILDKITE_BUILD_PATH=%s\n"
+        % (tmp_path / "vendor-root" / "buildkite-agent" / "builds"))
+    monkeypatch.setattr(reporter, "AGENT_UNIT_PATHS",
+                        (str(etc_unit), str(vendor_unit)))
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_unit_search_paths_cover_the_real_unit_locations():
+    from conftest import load_module
+
+    # A fresh module: the autouse fixture points the fixture instance at
+    # fake paths, but production must read the real locations, with /etc
+    # last (highest precedence).
+    reporter = load_module("gpu_reporter_pins", "gpu-reporter.py")
+    assert reporter.AGENT_UNIT_PATHS == (
+        "/etc/systemd/system/buildkite-agent.service",
+        "/usr/lib/systemd/system/buildkite-agent.service",
+        "/lib/systemd/system/buildkite-agent.service",
+    )
+    assert reporter.AGENT_UNIT_DROPIN_DIRS == (
+        "/usr/lib/systemd/system/buildkite-agent.service.d",
+        "/lib/systemd/system/buildkite-agent.service.d",
+        "/run/systemd/system/buildkite-agent.service.d",
+        "/etc/systemd/system/buildkite-agent.service.d",
+    )
+
+
+def test_a_relative_build_path_in_the_cfg_falls_back(
+        reporter, tmp_path, monkeypatch):
+    """A cfg value that is not a plain absolute path is unusable."""
+    import os
+
+    config = tmp_path / "buildkite-agent.cfg"
+    config.write_text('build-path="relative/builds"\n')
+    monkeypatch.setattr(reporter, "AGENT_CONFIG", str(config))
+    stuck = _stuck_slot(tmp_path / "builds")
+    monkeypatch.setattr(reporter, "CHECKOUT_GLOBS",
+                        (str(tmp_path / "builds" / "*" / "vllm" / "ci"),))
+
+    assert reporter.find_root_owned_slots(root_uid=os.getuid()) == [str(stuck)]
+
+
+def test_checkout_globs_cover_the_var_lib_and_raid0_build_roots(
+        reporter, tmp_path):
+    """Hosts whose build-path is /var/lib or /raid0 must be scanned too."""
+    import os
+
+    for root in ("/var/lib", "/raid0"):
+        # The production constant must hold the root's glob, and the run
+        # below uses that glob, not a copy of it.
+        [pattern] = [p for p in reporter.CHECKOUT_GLOBS
+                     if p.startswith(root + "/")]
+
+        # The detector runs against a mirror of the root under tmp_path.
+        builds = tmp_path / root.lstrip("/") / "buildkite-agent" / "builds"
+        stuck = builds / "agent-1" / "vllm" / "ci"
+        (stuck / ".runtime-shard").mkdir(parents=True)
+        (stuck / ".runtime-shard" / "f").write_text("x")
+        deletable = builds / "agent-2" / "vllm" / "ci"
+        (deletable / ".fnrec").mkdir(parents=True)
+        (deletable / ".fnrec" / "f").write_text("x")
+        os.chmod(deletable / ".fnrec", 0o777)
+
+        local_pattern = str(tmp_path) + pattern
+        # The test user stands in for root: the stuck slot is flagged, the
+        # agent-deletable one is not.
+        assert reporter.find_root_owned_slots(
+            (local_pattern,), root_uid=os.getuid()) == [str(stuck)]
+        # Standing in for the agent, everything here is owned by someone
+        # else, so nothing is flagged.
+        assert reporter.find_root_owned_slots(
+            (local_pattern,), root_uid=os.getuid() + 1) == []
+
+
 def test_a_root_owned_directory_that_cant_be_read_is_an_unknown_reading(
         reporter, tmp_path):
     import os
@@ -474,15 +880,15 @@ def run_main(reporter, monkeypatch, tmp_path, post_ok=True, **queries):
     monkeypatch.setattr(reporter, "report", fake_report)
     monkeypatch.setattr(reporter, "NETWORK_PROBES", ())
     monkeypatch.setattr(reporter, "collect_host_metrics", lambda: {})
-    monkeypatch.setattr(reporter, "query_gpus", lambda: [
+    monkeypatch.setattr(reporter, "query_gpus", queries.get("gpus", lambda: [
         {"index": 0, "gpu_util": 10.0, "dead_proc_mem_mb": None, "recovery_action": None,
-         "remapped_rows_failure": None, "ecc_uncorrected": None}])
+         "remapped_rows_failure": None, "ecc_uncorrected": None}]))
     monkeypatch.setattr(reporter, "query_dead_proc_memory", lambda: {0: 0.0})
     monkeypatch.setattr(reporter, "query_fault_fields", queries.get("fault", lambda: {
         0: {"recovery_action": "None", "remapped_rows_failure": False,
             "ecc_uncorrected": 0}}))
     monkeypatch.setattr(reporter, "query_xids", queries.get("xids", boom))
-    monkeypatch.setattr(reporter, "query_mig_slices", queries.get("mig", boom))
+    monkeypatch.setattr(reporter, "query_mig_util", queries.get("dcgm", boom))
     monkeypatch.setattr(reporter, "find_root_owned_slots", queries.get("slots", boom))
     monkeypatch.setattr(reporter, "check_docker", queries.get("docker", boom))
     try:
@@ -492,15 +898,59 @@ def run_main(reporter, monkeypatch, tmp_path, post_ok=True, **queries):
     return sent
 
 
+def mig_host():
+    """One GPU with MIG enabled: nvidia-smi cannot read its utilization."""
+    return [{"index": 0, "gpu_util": None, "dead_proc_mem_mb": None,
+             "recovery_action": None, "remapped_rows_failure": None,
+             "ecc_uncorrected": None}]
+
+
+def test_main_reports_the_dcgm_slice_count_on_a_mig_host(reporter, monkeypatch, tmp_path):
+    sent = run_main(reporter, monkeypatch, tmp_path,
+                    gpus=mig_host,
+                    dcgm=lambda: ({0: 50.0}, 3),
+                    xids=lambda path: ([], None), slots=lambda: [],
+                    docker=lambda: (True, None))
+    assert sent["gpus"][0]["gpu_util"] == 50.0
+    assert sent["faults"]["mig_slices"] == 3
+
+
+def test_main_reports_zero_slices_when_dcgm_is_never_queried(reporter, monkeypatch, tmp_path):
+    # MIG mode is disabled, so DCGM is skipped and the count is a clean 0.
+    sent = run_main(reporter, monkeypatch, tmp_path,
+                    xids=lambda path: ([], None), slots=lambda: [],
+                    docker=lambda: (True, None))
+    assert sent["faults"]["mig_slices"] == 0
+
+
+def test_main_reports_null_slices_when_dcgm_fails(reporter, monkeypatch, tmp_path):
+    def boom():
+        raise RuntimeError("dcgmi not found")
+
+    sent = run_main(reporter, monkeypatch, tmp_path,
+                    gpus=mig_host,
+                    dcgm=boom,
+                    xids=lambda path: ([], None), slots=lambda: ["/x"],
+                    docker=lambda: (True, None))
+    assert sent["faults"]["mig_slices"] is None
+    assert sent["gpus"][0]["gpu_util"] is None
+    # The failure does not hurt the other readings.
+    assert sent["faults"]["xids"] == []
+    assert sent["faults"]["root_owned_slots"] == ["/x"]
+    assert sent["faults"]["docker_ok"] is True
+
+
 def test_each_failed_query_reports_null_independently(reporter, monkeypatch, tmp_path):
     def boom():
         raise RuntimeError("query failed")
 
     sent = run_main(reporter, monkeypatch, tmp_path, fault=boom,
-                    mig=lambda: 12)  # xids, slots and the Docker check fail
+                    gpus=mig_host,
+                    dcgm=lambda: ({0: 50.0}, 12))  # xids, slots and the Docker check fail
     assert sent["faults"] == {"xids": None, "mig_slices": 12, "root_owned_slots": None,
                               "gpu_query_hung": False, "gpu_query_error": None,
                               "docker_ok": None, "docker_error": None,
+                              "fabric_ok": None, "fabric_error": None,
                               "network_probes": []}
     gpu = sent["gpus"][0]
     assert gpu["recovery_action"] is None
@@ -513,7 +963,7 @@ def test_successful_queries_fill_the_payload(reporter, monkeypatch, tmp_path):
                     xids=lambda path: ([{"bus_id": "0000:7f:00", "xid": 48,
                                     "at": "2026-10-11T00:00:00.000000+00:00",
                                     "message": ""}], "c7"),
-                    mig=lambda: 0, slots=lambda: ["/mnt/x/vllm/ci"])
+                    slots=lambda: ["/mnt/x/vllm/ci"])
     assert sent["faults"]["xids"][0]["xid"] == 48
     assert sent["faults"]["mig_slices"] == 0
     assert sent["faults"]["root_owned_slots"] == ["/mnt/x/vllm/ci"]
@@ -524,7 +974,7 @@ def test_successful_queries_fill_the_payload(reporter, monkeypatch, tmp_path):
 
 def test_cursor_is_not_saved_when_the_post_fails(reporter, monkeypatch, tmp_path):
     run_main(reporter, monkeypatch, tmp_path, post_ok=False,
-             xids=lambda path: ([], "c7"), mig=lambda: 0, slots=lambda: [])
+             xids=lambda path: ([], "c7"), slots=lambda: [])
     assert reporter.read_cursor(reporter.JOURNAL_CURSOR_FILE) is None
 
 
@@ -649,46 +1099,47 @@ DCGM_DISCOVERY_FIXTURE = """\
 +===================+====================================================================+
 | GPU 0             | GPU GPU-5fb86225-82bd-0148-d092-f8c1dbec27bb (EntityID: 0)         |
 | -> I 0/3          | GPU Instance (EntityID: 0)                                         |
-|    -> CI 0/3/0    | Compute Instance (EntityID: 0)                                     |
+|    -> CI 0/3/0    | Compute Instance (EntityID: 10)                                    |
 | -> I 0/4          | GPU Instance (EntityID: 1)                                         |
-|    -> CI 0/4/0    | Compute Instance (EntityID: 1)                                     |
+|    -> CI 0/4/0    | Compute Instance (EntityID: 11)                                    |
 +-------------------+--------------------------------------------------------------------+
 | GPU 1             | GPU GPU-266fe323-3792-a07d-1d36-64de604676bd (EntityID: 1)         |
 | -> I 1/3          | GPU Instance (EntityID: 21)                                        |
-|    -> CI 1/3/0    | Compute Instance (EntityID: 21)                                    |
+|    -> CI 1/3/0    | Compute Instance (EntityID: 31)                                    |
 | -> I 1/4          | GPU Instance (EntityID: 22)                                        |
-|    -> CI 1/4/0    | Compute Instance (EntityID: 22)                                    |
+|    -> CI 1/4/0    | Compute Instance (EntityID: 32)                                    |
 +-------------------+--------------------------------------------------------------------+
 """
 
 DCGM_DMON_FIXTURE = """\
 #Entity   GRACT        SMACT        SMOCC        TENSO        DRAMA
 ID
-GPU-I 0   N/A          N/A          N/A          N/A          N/A
-GPU-I 1   N/A          N/A          N/A          N/A          N/A
-GPU-I 21  N/A          N/A          N/A          N/A          N/A
-GPU-I 22  N/A          N/A          N/A          N/A          N/A
-GPU-I 0   1.000        0.900        0.100        0.000        0.200
-GPU-I 1   0.000        0.000        0.000        0.000        0.000
-GPU-I 21  0.400        0.300        0.100        0.000        0.100
-GPU-I 22  N/A          N/A          N/A          N/A          N/A
-GPU-I 0   0.800        0.700        0.100        0.000        0.200
-GPU-I 1   0.200        0.100        0.000        0.000        0.000
-GPU-I 21  0.600        0.500        0.100        0.000        0.100
-GPU-I 22  N/A          N/A          N/A          N/A          N/A
+GPU-CI 10  N/A          N/A          N/A          N/A          N/A
+GPU-CI 11  N/A          N/A          N/A          N/A          N/A
+GPU-CI 31  N/A          N/A          N/A          N/A          N/A
+GPU-CI 32  N/A          N/A          N/A          N/A          N/A
+GPU-CI 10  1.000        0.900        0.100        0.000        0.200
+GPU-CI 11  0.000        0.000        0.000        0.000        0.000
+GPU-CI 31  0.400        0.300        0.100        0.000        0.100
+GPU-CI 32  N/A          N/A          N/A          N/A          N/A
+GPU-CI 10  0.800        0.700        0.100        0.000        0.200
+GPU-CI 11  0.200        0.100        0.000        0.000        0.000
+GPU-CI 31  0.600        0.500        0.100        0.000        0.100
+GPU-CI 32  N/A          N/A          N/A          N/A          N/A
 """
 
 
-def test_parse_dcgm_instances_maps_slices_to_gpus(reporter):
-    assert reporter.parse_dcgm_instances(DCGM_DISCOVERY_FIXTURE) == {
-        0: 0, 1: 0, 21: 1, 22: 1,
+def test_parse_dcgm_discovery_maps_compute_instances_to_gpus(reporter):
+    # Keyed by the compute-instance entity IDs, not the GPU-instance ones.
+    assert reporter.parse_dcgm_discovery(DCGM_DISCOVERY_FIXTURE)[0] == {
+        10: 0, 11: 0, 31: 1, 32: 1,
     }
 
 
 def test_mig_util_averages_each_gpus_slices(reporter):
-    instances = reporter.parse_dcgm_instances(DCGM_DISCOVERY_FIXTURE)
+    instances = reporter.parse_dcgm_discovery(DCGM_DISCOVERY_FIXTURE)[0]
     # GPU 0: slices average 0.9 and 0.1 over the samples after warm-up, so
-    # the GPU is 50% busy. GPU 1: slice 22 never warmed up and is left out.
+    # the GPU is 50% busy. GPU 1: slice 32 never warmed up and is left out.
     assert reporter.parse_mig_util(DCGM_DMON_FIXTURE, instances) == {
         0: 50.0, 1: 50.0,
     }
@@ -696,40 +1147,41 @@ def test_mig_util_averages_each_gpus_slices(reporter):
 
 def test_mig_util_omits_gpus_with_no_readable_slice(reporter):
     instances = {0: 0, 21: 1}
-    text = "GPU-I 0   0.250  0 0 0 0\nGPU-I 21  N/A  N/A N/A N/A N/A\n"
+    text = "GPU-CI 0   0.250  0 0 0 0\nGPU-CI 21  N/A  N/A N/A N/A N/A\n"
     assert reporter.parse_mig_util(text, instances) == {0: 25.0}
 
 
 def test_main_fills_mig_utilization_from_dcgm(reporter, monkeypatch):
     gpus = [{"index": 0, "gpu_util": None}, {"index": 1, "gpu_util": 30.0},
             {"index": 2, "gpu_util": None}]
-    monkeypatch.setattr(reporter, "query_mig_util", lambda: {0: 12.5, 1: 99.0})
-    reporter.fill_mig_util(gpus)
+    monkeypatch.setattr(reporter, "query_mig_util", lambda: ({0: 12.5, 1: 99.0}, 2))
+    assert reporter.query_mig(gpus) == 2
     # Only unreadable GPUs are filled; one DCGM has no reading for stays null.
     assert [g["gpu_util"] for g in gpus] == [12.5, 30.0, None]
 
 
-def test_fill_mig_util_skips_dcgm_when_every_gpu_reported(reporter, monkeypatch):
+def test_query_mig_reports_zero_without_dcgm_on_a_non_mig_host(reporter, monkeypatch):
     def boom():
         raise AssertionError("DCGM queried on a non-MIG host")
     monkeypatch.setattr(reporter, "query_mig_util", boom)
-    reporter.fill_mig_util([{"index": 0, "gpu_util": 5.0}])
+    # A complete utilization reading means no MIG and no DCGM call.
+    assert reporter.query_mig([{"index": 0, "gpu_util": 5.0}]) == 0
 
 
-def test_fill_mig_util_leaves_null_when_dcgm_fails(reporter, monkeypatch):
+def test_query_mig_leaves_null_when_dcgm_fails(reporter, monkeypatch):
     def fail():
         raise RuntimeError("dcgmi not found")
     monkeypatch.setattr(reporter, "query_mig_util", fail)
     gpus = [{"index": 0, "gpu_util": None}]
-    reporter.fill_mig_util(gpus)
+    assert reporter.query_mig(gpus) is None
     assert gpus[0]["gpu_util"] is None
 
 
 def test_mig_util_skips_short_and_partial_rows(reporter):
-    text = ("GPU-I 0   0.12345 0 0 0 0\n"
-            "GPU-I 0   0.5\n"                     # truncated row still counts
-            "GPU-I 0\n"                           # no value: skipped
-            "GPU-I 0   N/A    0.900 0 0 0\n"      # GRACT unread: skipped
+    text = ("GPU-CI 0   0.12345 0 0 0 0\n"
+            "GPU-CI 0   0.5\n"                    # truncated row still counts
+            "GPU-CI 0\n"                          # no value: skipped
+            "GPU-CI 0   N/A    0.900 0 0 0\n"     # GRACT unread: skipped
             "GPU 0     0.900  0 0 0 0\n")         # whole-GPU row: ignored
     assert reporter.parse_mig_util(text, {0: 0}) == {0: 31.17}
 
@@ -745,24 +1197,136 @@ def test_query_mig_util_runs_discovery_then_dmon_on_the_slices(reporter, monkeyp
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     monkeypatch.setattr(reporter.subprocess, "run", fake_run)
-    assert reporter.query_mig_util() == {0: 50.0, 1: 50.0}
+    assert reporter.query_mig_util() == ({0: 50.0, 1: 50.0}, 4)
     assert calls == [
         ["dcgmi", "discovery", "-c"],
         ["dcgmi", "dmon", "-e", "1001,1002,1003,1004,1005",
-         "-c", "3", "-d", "1000", "-i", "i:0,i:1,i:21,i:22"],
+         "-c", "3", "-d", "1000", "-i", "c:10,c:11,c:31,c:32"],
     ]
 
 
-def test_query_mig_util_without_slices_skips_dmon(reporter, monkeypatch):
+def test_query_mig_util_raises_when_discovery_has_no_gpu_rows(reporter, monkeypatch):
+    # An unrecognized discovery table is unknown, never a clean 0.
+    import pytest
+
     calls = []
 
     def fake_run(cmd, **kw):
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "| GPU 0 | GPU GPU-x (EntityID: 0) |\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "unexpected DCGM output\n", "")
 
     monkeypatch.setattr(reporter.subprocess, "run", fake_run)
-    assert reporter.query_mig_util() == {}
-    assert len(calls) == 1
+    with pytest.raises(RuntimeError) as exc:
+        reporter.query_mig_util()
+    assert str(exc.value) == "DCGM discovery output has no GPU rows"
+    assert len(calls) == 1  # dmon is never reached
+
+
+def test_query_mig_util_returns_zero_when_discovery_has_no_slices(reporter, monkeypatch):
+    # Valid GPU rows with no GPU instances mean the slices are gone.
+    discovery = "| GPU 0             | GPU GPU-x (EntityID: 0)         |\n"
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, discovery, "")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_mig_util() == ({}, 0)
+    assert calls == [["dcgmi", "discovery", "-c"]]
+
+
+def test_query_mig_util_returns_zero_without_compute_instances(reporter, monkeypatch):
+    # A GPU instance with no compute instances yet is valid during reconfiguration.
+    discovery = ("| GPU 0             | GPU GPU-x (EntityID: 0)         |\n"
+                 "| -> I 0/3          | GPU Instance (EntityID: 0)         |\n")
+    monkeypatch.setattr(reporter.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, discovery, ""))
+    assert reporter.query_mig_util() == ({}, 0)
+
+
+def test_query_mig_util_keeps_the_count_without_entity_ids(reporter, monkeypatch):
+    # The CI count is still known when the rows carry no entity IDs to query.
+    discovery = ("| GPU 0             | GPU GPU-x (EntityID: 0)         |\n"
+                 "|    -> CI 0/3/0    | Compute Instance                    |\n")
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, discovery, "")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_mig_util() == ({}, 1)
+    assert calls == [["dcgmi", "discovery", "-c"]]
+
+
+def test_parse_dcgm_discovery_ignores_text_outside_table_rows(reporter):
+    text = "description mentioning -> CI 0/3/0\n|    -> CI 0/3/0    | Compute Instance |\n"
+    assert reporter.parse_dcgm_discovery(text)[1] == 1
+
+
+def test_query_mig_util_counts_compute_instances_not_gpu_instances(reporter, monkeypatch):
+    # One GPU instance holding two compute instances: the slice count follows
+    # the CI entries (what the old query counted) and both are sampled.
+    discovery = (
+        "| GPU 0             | GPU GPU-x (EntityID: 0)         |\n"
+        "| -> I 0/3          | GPU Instance (EntityID: 0)         |\n"
+        "|    -> CI 0/3/0    | Compute Instance (EntityID: 10)     |\n"
+        "|    -> CI 0/3/1    | Compute Instance (EntityID: 11)     |\n"
+    )
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        out = discovery if cmd[1] == "discovery" else DCGM_DMON_FIXTURE
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_mig_util() == ({0: 50.0}, 2)
+    assert calls[1][-1] == "c:10,c:11"
+
+
+def test_mig_util_ignores_gpu_instance_rows(reporter):
+    # DCGM 4.7 started on driver 595 reads every GPU-instance field as N/A,
+    # so only compute-instance rows are queried and parsed.
+    text = "GPU-I 0   0.900  0 0 0 0\nGPU-CI 0   0.100  0 0 0 0\n"
+    assert reporter.parse_mig_util(text, {0: 0}) == {0: 10.0}
+
+
+def test_query_mig_util_dmon_failure_keeps_the_discovery_count(reporter, monkeypatch, capsys):
+    # Discovery succeeded, so the slice count is known even though the
+    # utilization sampling failed.
+    def fake_run(cmd, **kw):
+        if cmd[1] == "discovery":
+            return subprocess.CompletedProcess(cmd, 0, DCGM_DISCOVERY_FIXTURE, "")
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_mig_util() == ({}, 4)
+    assert capsys.readouterr().err.startswith("DCGM MIG utilization query failed: ")
+
+
+def test_query_mig_util_bad_dmon_output_keeps_the_discovery_count(reporter, monkeypatch):
+    def fake_run(cmd, **kw):
+        out = DCGM_DISCOVERY_FIXTURE if cmd[1] == "discovery" else "GPU-CI nope 0.5\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_mig_util() == ({}, 4)
+
+
+def test_main_keeps_the_slice_count_when_only_dmon_fails(reporter, monkeypatch, tmp_path):
+    sent = run_main(reporter, monkeypatch, tmp_path,
+                    gpus=mig_host,
+                    dcgm=lambda: ({}, 3),  # what query_mig_util returns then
+                    xids=lambda path: ([], None), slots=lambda: ["/x"],
+                    docker=lambda: (True, None))
+    assert sent["faults"]["mig_slices"] == 3
+    # Utilization stays unknown, and the rest of the report is unhurt.
+    assert sent["gpus"][0]["gpu_util"] is None
+    assert sent["faults"]["xids"] == []
+    assert sent["faults"]["root_owned_slots"] == ["/x"]
+    assert sent["faults"]["docker_ok"] is True
 
 
 def test_query_mig_util_raises_when_dcgmi_fails(reporter, monkeypatch):
@@ -776,23 +1340,23 @@ def test_query_mig_util_raises_when_dcgmi_fails(reporter, monkeypatch):
         raise AssertionError("expected RuntimeError")
 
 
-def test_fill_mig_util_fills_a_host_where_every_gpu_is_mig(reporter, monkeypatch, capsys):
-    monkeypatch.setattr(reporter, "query_mig_util", lambda: {0: 40.0, 1: 0.0})
+def test_query_mig_fills_a_host_where_every_gpu_is_mig(reporter, monkeypatch, capsys):
+    monkeypatch.setattr(reporter, "query_mig_util", lambda: ({0: 40.0, 1: 0.0}, 2))
     gpus = [{"index": 0, "gpu_util": None}, {"index": 1, "gpu_util": None}]
-    reporter.fill_mig_util(gpus)
+    assert reporter.query_mig(gpus) == 2
     assert [g["gpu_util"] for g in gpus] == [40.0, 0.0]
 
 
-def test_fill_mig_util_logs_dcgm_failures(reporter, monkeypatch, capsys):
+def test_query_mig_logs_dcgm_failures(reporter, monkeypatch, capsys):
     def fail():
         raise RuntimeError("dcgmi not found")
     monkeypatch.setattr(reporter, "query_mig_util", fail)
-    reporter.fill_mig_util([{"index": 0, "gpu_util": None}])
-    assert "DCGM MIG utilization query failed: dcgmi not found" in capsys.readouterr().err
+    reporter.query_mig([{"index": 0, "gpu_util": None}])
+    assert capsys.readouterr().err == "DCGM MIG query failed: dcgmi not found\n"
 
 
 def test_query_mig_util_shares_one_deadline_across_dcgmi_calls(reporter, monkeypatch):
-    # discovery uses 15 s of the budget, so dmon gets only what is left.
+    # Discovery uses 15 s of the shared budget, so dmon gets the remaining 10 s.
     clock = iter([100.0, 100.0, 115.0])
     monkeypatch.setattr(reporter.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(reporter, "RUN_START", 100.0)
@@ -816,11 +1380,12 @@ def test_query_mig_util_stops_at_the_run_deadline(reporter, monkeypatch):
 
     def fake_run(cmd, **kw):
         timeouts.append(kw["timeout"])
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        out = DCGM_DISCOVERY_FIXTURE if cmd[1] == "discovery" else DCGM_DMON_FIXTURE
+        return subprocess.CompletedProcess(cmd, 0, out, "")
 
     monkeypatch.setattr(reporter.subprocess, "run", fake_run)
     reporter.query_mig_util()
-    assert timeouts == [reporter.DCGM_RUN_DEADLINE - 40.0]
+    assert timeouts == [reporter.DCGM_RUN_DEADLINE - 40.0] * 2
 
 
 def test_query_mig_util_skips_dcgm_late_in_the_run(reporter, monkeypatch):
@@ -831,7 +1396,7 @@ def test_query_mig_util_skips_dcgm_late_in_the_run(reporter, monkeypatch):
     try:
         reporter.query_mig_util()
     except RuntimeError as e:
-        assert "no time left" in str(e)
+        assert str(e) == "no time left in this run for DCGM"
     else:
         raise AssertionError("expected RuntimeError")
 
@@ -906,3 +1471,277 @@ def test_dead_memory_starts_over_from_a_damaged_state_file(reporter, monkeypatch
                        live_pids=set())
     assert reporter.query_dead_proc_memory(str(state)) == {0: 40.0, 1: 0.0}
     assert state.read_text() == "GPU-a 7 1\nGPU-a 9 3"
+
+
+def test_parse_fabric_output_accepts_driver_570_prefixed_fields_and_mig(reporter):
+    smi_570 = "\n".join(
+        f"{i}, state  Completed, status Success" for i in range(8)
+    )
+    assert reporter.parse_fabric_output(10000, "", "", smi_570) == (True, None)
+
+
+def test_parse_fabric_output_accepts_driver_595_mig_output(reporter):
+    smi_595 = "\n".join(
+        f"{i}, Completed, Success, N/A, N/A, N/A, N/A, N/A" for i in range(8)
+    )
+    nvlink_mig = "\n".join(
+        f"GPU {i}: NVIDIA H200 (UUID: GPU-{i})\n"
+        "Nvlink queries are not supported for Devices in MIG mode"
+        for i in range(8)
+    )
+    assert reporter.parse_fabric_output(10000, "", nvlink_mig, smi_595) == (True, None)
+
+
+def test_parse_fabric_output_flags_bad_state_inactive_nvlink_and_recurring_fm_refusals(reporter):
+    smi = "0, state  In Progress, status N/A\n1, state  Completed, status Success\n"
+    nvlink = (
+        "GPU 0: NVIDIA H200 (UUID: GPU-0)\n"
+        "         Link 0: 50 GB/s\n"
+        "         Link 1: <inactive>\n"
+        "         Link 2: Sleep\n"
+    )
+    # Two refusals 120s apart inside the 1h window confirm a real FM loss.
+    journal = (
+        "1796940500.000000 gpu-node-1 kernel: NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940620.000000 gpu-node-1 kernel: NVRM: Fabric Manager is not loaded [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    ok, err = reporter.parse_fabric_output(1796941000, journal, nvlink, smi)
+    assert ok is False
+    assert "NV_ERR_FABRIC_MANAGER_NOT_PRESENT 6 min ago" in err
+    assert "GPU 0 1 of 3 NVLinks inactive" in err
+    assert "GPU 0 fabric state In Progress" in err
+
+
+def test_parse_fabric_output_ignores_single_fm_refusal_blip(reporter):
+    smi = "0, Completed, Success, Healthy, Full, False, False, False\n"
+    # Two lines 10s apart (< 60s span) do not trip the rule.
+    journal = (
+        "1796940900.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940910.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(1796941000, journal, "", smi) == (True, None)
+
+
+def test_parse_fabric_output_clears_refusals_followed_by_fm_allocation(reporter):
+    smi = "0, Completed, Success, Healthy, Full, False, False, False\n"
+    journal = (
+        "1796940775.672054 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796941038.190216 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    fm_ok = (
+        "[Dec 10 2026 22:17:13] [INFO] [tid 5260] successfully setup multicast "
+        "team for request id 1796941033000000."
+    )
+    # Refusal 1 cleared by fm_ok (default tz_offset="+0000"); refusal 2 alone has 0 s span -> healthy.
+    assert reporter.parse_fabric_output(
+        1796941040, journal, "", smi, fm_ok_line=fm_ok,
+    ) == (True, None)
+    # FM allocation before both refusals does NOT clear a real outage.
+    fm_before = (
+        "[Dec 10 2026 22:12:50] [INFO] [tid 5260] successfully setup multicast "
+        "team for request id 1796940770000000."
+    )
+    ok, err = reporter.parse_fabric_output(
+        1796941100, journal, "", smi, fm_ok_line=fm_before, tz_offset="+0000",
+    )
+    assert ok is False
+    assert err == "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 1 min ago"
+
+    # Same-second boundary: FM allocation at second S (22:12:55) has 1-second
+    # resolution, so refusals at S.999 and S+60.999 stay active; refusals
+    # strictly before S clear.
+    fm_at_s = "[Dec 10 2026 22:12:55] [INFO] [tid 5260] multicast group 7 is allocated."
+    same_sec = (
+        "1796940775.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940835.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1796940900, same_sec, "", smi, fm_ok_line=fm_at_s, tz_offset="+0000",
+    )[0] is False
+    before_sec = (
+        "1796940774.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940834.999000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1796940900, before_sec, "", smi, fm_ok_line=fm_at_s, tz_offset="+0000",
+    ) == (True, None)
+
+    # DST fall-back (2026-11-01 America/Los_Angeles): ambiguous 01:10 local must
+    # not discard refusals at 09:02/09:04 UTC when read at 01:20 PST (-0800),
+    # and 00:50 local uses its historical PDT (-0700) offset.
+    dst_refusals = (
+        "1793523720.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1793523840.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1793524800, dst_refusals, "", smi,
+        fm_ok_line="[Nov 01 2026 01:10:00] [INFO] [tid 1] allocated MLID 0xc001 successfully.",
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    )[0] is False
+    pre_dst_refusals = (
+        "1793521800.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1793521920.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(
+        1793524800, pre_dst_refusals, "", smi,
+        fm_ok_line="[Nov 01 2026 00:50:00] [INFO] [tid 1] allocated MLID 0xc001 successfully.",
+        tz_offset="-0800", tz_name="America/Los_Angeles",
+    )[0] is False
+
+    next_sec = (
+        "1796940776.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940836.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    # Exact 60 s span at exact 3600 s window edge confirms; 3601 s past clears.
+    assert reporter.parse_fabric_output(1796944436, next_sec, "", smi)[0] is False
+    assert reporter.parse_fabric_output(1796944437, next_sec, "", smi) == (True, None)
+    # Exact 0 min and 50 min formatting (3000 / 60 == 50, vs 3000 / 61 == 49).
+    assert reporter.parse_fabric_output(1796940836, next_sec, "", smi) == (
+        False, "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 0 min ago",
+    )
+    assert reporter.parse_fabric_output(1796943836, next_sec, "", smi) == (
+        False, "the driver logged NV_ERR_FABRIC_MANAGER_NOT_PRESENT 50 min ago",
+    )
+    # Future slack: +5 s accepted, +6 s ignored (fails safe).
+    fm_plus_5 = "[Dec 10 2026 22:14:05] [INFO] [tid 5260] multicast group 7 is allocated."
+    fm_plus_6 = "[Dec 10 2026 22:14:06] [INFO] [tid 5260] multicast group 7 is allocated."
+    assert reporter.parse_fabric_output(
+        1796940840, next_sec, "", smi, fm_ok_line=fm_plus_5, tz_offset="+0000",
+    ) == (True, None)
+    assert reporter.parse_fabric_output(
+        1796940840, next_sec, "", smi, fm_ok_line=fm_plus_6, tz_offset="+0000",
+    )[0] is False
+
+    # Window boundary and lo-advancement in _confirmed_refusal_time.
+    exact_hour_pair = (
+        "1796937236.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940836.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(1796940900, exact_hour_pair, "", smi)[0] is False
+    one_stale_then_pair = (
+        "1796935000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940900.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940990.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796941000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(1796941000, one_stale_then_pair, "", smi)[0] is False
+    two_stale_then_short = (
+        "1796935000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796936000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796940990.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        "1796941000.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    assert reporter.parse_fabric_output(1796941000, two_stale_then_short, "", smi) == (True, None)
+
+    # IANA timezones, DST spring-forward gap, missing/unknown tz_name, and all 12 months.
+    assert reporter._parse_fm_log_time(
+        "[Dec 10 2026 03:42:55] [INFO] ok", "+0530", tz_name="Asia/Kolkata",
+    ) == 1796854375
+    assert reporter._parse_fm_log_time(
+        "[Dec 10 2026 14:17:18] [INFO] ok", "-0800", tz_name="America/Los_Angeles",
+    ) == 1796941038
+    assert reporter._parse_fm_log_time(
+        "[Mar 08 2026 02:30:00] [INFO] ok", "-0700", tz_name="America/Los_Angeles",
+    ) is None
+    assert reporter._parse_fm_log_time("[Dec 10 2026 10:00:00] [INFO] ok", "-0800") is None
+    assert reporter._parse_fm_log_time(
+        "[Dec 10 2026 10:00:00] [INFO] ok", "+0000", tz_name="Mars/Olympus",
+    ) is None
+    expected_months = [
+        ("Jan", 1767225600), ("Feb", 1769904000), ("Mar", 1772323200),
+        ("Apr", 1775001600), ("May", 1777593600), ("Jun", 1780272000),
+        ("Jul", 1782864000), ("Aug", 1785542400), ("Sep", 1788220800),
+        ("Oct", 1790812800), ("Nov", 1793491200), ("Dec", 1796083200),
+    ]
+    for abbr, expected_ts in expected_months:
+        assert reporter._parse_fm_log_time(
+            f"[{abbr} 01 2026 00:00:00] [INFO] ok", "+0000",
+        ) == expected_ts
+
+
+def test_fabric_read_fm_last_ok_line_reads_newest_allocation_and_handles_missing(
+    reporter, monkeypatch, tmp_path,
+):
+    assert reporter.FM_LOG_PATH == "/var/log/fabricmanager.log"
+    assert reporter._read_fm_last_ok_line(str(tmp_path / "missing.log")) is None
+    tz_file = tmp_path / "timezone"
+    tz_file.write_text("America/Los_Angeles\n")
+    assert reporter._read_host_tz_name(
+        localtime_path=str(tmp_path / "plain-localtime"), timezone_path=str(tz_file),
+    ) == "America/Los_Angeles"
+    assert reporter._read_host_tz_name(
+        localtime_path=str(tmp_path / "plain-localtime"),
+        timezone_path=str(tmp_path / "missing-timezone"),
+    ) is None
+    fm_log = tmp_path / "fabricmanager.log"
+    # Byte 0 starts with "[" (catches seek(max(1, ...))) and includes invalid UTF-8 bytes.
+    first_line = "[Dec 10 2026 19:30:00] [INFO] [tid 4443] reduction manager allocated MLID 0xc001 successfully.\n"
+    fm_log.write_bytes(first_line.encode() + b"\xffnoise\n")
+    assert reporter._read_fm_last_ok_line(str(fm_log)) == first_line.strip()
+
+    # File larger than FM_LOG_TAIL_BYTES: match starts at exact size - tail_bytes.
+    target = "[Dec 10 2026 19:32:11] [INFO] [tid 4443] successfully setup multicast team for request id 1.\n"
+    fm_log.write_text(
+        "[Dec 10 2026 19:30:00] [INFO] [tid 4443] multicast group 4 is allocated.\n"
+        + target
+        + "[Dec 10 2026 19:35:46] [INFO] [tid 4443] multicast group 4 is freed.\n"
+        + "[Dec 10 2026 19:36:00] [ERROR] [tid 4443] failed to get MLID for multicast team\n"
+    )
+    tail_len = len(target) + len(
+        "[Dec 10 2026 19:35:46] [INFO] [tid 4443] multicast group 4 is freed.\n"
+        "[Dec 10 2026 19:36:00] [ERROR] [tid 4443] failed to get MLID for multicast team\n"
+    )
+    monkeypatch.setattr(reporter, "FM_LOG_TAIL_BYTES", tail_len)
+    line = reporter._read_fm_last_ok_line(str(fm_log))
+    assert line == target.strip()
+
+
+def test_query_fabric_falls_back_to_basic_fields_on_570_driver(reporter, monkeypatch, tmp_path):
+    fm_log = tmp_path / "fabricmanager.log"
+    now = reporter.datetime.datetime.now().astimezone()
+    now_s = int(now.timestamp())
+    # Two transient refusals 120 s apart, cleared by an FM allocation 5 s ago in local time.
+    fm_ts = (now - reporter.datetime.timedelta(seconds=5)).strftime("%b %d %Y %H:%M:%S")
+    fm_log.write_text(f"[{fm_ts}] [INFO] [tid 1] multicast group 3 is allocated.\n")
+    monkeypatch.setattr(reporter, "FM_LOG_PATH", str(fm_log))
+    journal_out = (
+        f"{now_s - 200}.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+        f"{now_s - 80}.000000 gpu-node-1 kernel: NVRM: [NV_ERR_FABRIC_MANAGER_NOT_PRESENT]\n"
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if cmd[0] == "journalctl":
+            assert cmd == [
+                "journalctl", "-k", "-b", "0", "--since", "2 hours ago",
+                "-o", "short-unix", "--no-pager",
+            ]
+            assert kwargs.get("capture_output") is True
+            assert kwargs.get("text") is True
+            return subprocess.CompletedProcess(cmd, 0, journal_out, "")
+        if cmd[:2] == ["nvidia-smi", "nvlink"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "fabric.health.summary" in cmd[1]:
+            return subprocess.CompletedProcess(
+                cmd, 2, 'Field "fabric.health.summary" is not a valid field to query.\n', ""
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, "0, state  Completed, status Success\n", ""
+        )
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    assert reporter.query_fabric() == (True, None)
+    assert len(calls) == 4
+    assert calls[0][0][0] == "journalctl"
+
+
+def test_query_fabric_raises_when_journalctl_fails(reporter, monkeypatch, tmp_path):
+    monkeypatch.setattr(reporter, "FM_LOG_PATH", str(tmp_path / "missing.log"))
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 2, "", "Operation not permitted\n")
+
+    monkeypatch.setattr(reporter.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="^journalctl failed: Operation not permitted$"):
+        reporter.query_fabric()

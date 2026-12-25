@@ -6,7 +6,7 @@ materializes the working files the instructions
 expect (`.logs/nightly_summary.json`, `.logs/nightly_full.json`,
 `.logs/failed_tests_cache.json`, and the agent-memory directory) from Postgres,
 Buildkite, and the latest referenced S3 checkpoint. After analysis it validates
-the skill's outputs, uploads a new immutable checkpoint, and transactionally
+the skill's outputs, computes the next failure baseline itself, uploads a new immutable checkpoint, and transactionally
 persists classifications, attribution, the rendered report, the checkpoint
 reference, and the Slack notification intent.
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import html
 import io
 import importlib.resources
 import json
@@ -29,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
@@ -37,6 +38,7 @@ from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from alerting.commands import ScheduledCommand, SCHEMA_VERSION
+from alerting.untrusted import safe_slack_mrkdwn
 from alerting.fast_ci import full_ci_slack_channel
 from alerting.full_ci import FullCIJobOutcome, FullCIRun
 from alerting.ports import (
@@ -76,6 +78,24 @@ ANALYZER_AGENT_FILE = Path(".claude/agents/vllm-ci-failure-analyzer.md")
 
 class AnalyzerError(Exception):
     """The analyzer failed or produced an invalid result. Nothing persists."""
+
+
+class ReportTooLongError(AnalyzerError):
+    """The normalized report is over the Slack character limit."""
+
+    def __init__(
+        self,
+        *,
+        raw_report: str,
+        normalized_len: int,
+        attributions: Mapping[str, ReportAttribution],
+    ) -> None:
+        self.raw_report = raw_report
+        self.normalized_len = normalized_len
+        self.attributions = attributions
+        super().__init__(
+            f"report exceeds {REPORT_CHAR_LIMIT} characters: {normalized_len}"
+        )
 
 
 class CheckpointUnavailable(AnalyzerError):
@@ -206,6 +226,12 @@ class AnalyzerRunner(Protocol):
 
     def run(self, working_dir: Path) -> None:
         """Raise AnalyzerError on any LLM failure."""
+        ...
+
+    def shorten_report(
+        self, report: str, *, raw_limit: int, normalized_len: int
+    ) -> str:
+        """Condense report text without tools or access to other analysis files."""
         ...
 
 
@@ -486,7 +512,9 @@ def _amd_failure_payload(
     if not failed:
         return None
 
-    failure_lines = "\n".join(f"• ✗ {job.name}" for job in failed)
+    failure_lines = "\n".join(
+        f"• ✗ {html.escape(job.name, quote=False)}" for job in failed
+    )
     passed = len(amd_jobs) - len(failed)
     body = (
         f"{failure_lines}\n\n"
@@ -673,37 +701,28 @@ def _read_outputs(
     report_path = workdir / REPORT_FILE
     if not report_path.is_file():
         raise AnalyzerError("analyzer wrote no report")
-    report_text = report_path.read_text()
-    if not report_text.strip():
+    raw_report = report_path.read_text()
+    if not raw_report.strip():
         raise AnalyzerError("analyzer wrote an empty report")
-    if report_text.strip() == "SKIP":
+    if raw_report.strip() == "SKIP":
         raise AnalyzerError("analyzer skipped a comparison the adapter deemed ready")
-    report_text = _plain_bullet_names(report_text)
+    report_text = _plain_bullet_names(raw_report)
     report_text = _authoritative_stats(report_text, stats)
     report_text = _canonical_sections(report_text)
+    report_text = safe_slack_mrkdwn(report_text)
     if len(report_text) > REPORT_CHAR_LIMIT:
-        raise AnalyzerError(
-            f"report exceeds {REPORT_CHAR_LIMIT} characters: {len(report_text)}"
+        raise ReportTooLongError(
+            raw_report=raw_report,
+            normalized_len=len(report_text),
+            attributions=parse_report_attributions(report_text),
         )
 
-    raw_cache = _read_json_file(workdir / CACHE_FILE, "failure cache")
-    if not isinstance(raw_cache, dict):
-        raise AnalyzerError("failure cache is not an object")
-    raw_tests = raw_cache.get("failed_tests")
-    if not isinstance(raw_tests, list):
-        raise AnalyzerError("failure cache has no failed_tests list")
-    failed_tests = tuple(sorted({str(name) for name in raw_tests}))
-    if set(failed_tests) != expected_failures:
-        raise AnalyzerError(
-            "failure cache does not match the durable failure baseline: "
-            f"cache={sorted(failed_tests)} expected={sorted(expected_failures)}"
-        )
-    if raw_cache.get("build_number") != build_number:
-        raise AnalyzerError("failure cache names the wrong build")
+    # The next baseline comes from the build, never from the model's copy of
+    # it: a copy that added or dropped one name used to reject the whole run.
     cache = FailureCache(
         build_number=build_number,
         commit=commit_sha,
-        failed_tests=failed_tests,
+        failed_tests=tuple(sorted(expected_failures)),
     )
 
     raw_suspicious = _read_json_file(workdir / SUSPICIOUS_PRS_FILE, "suspicious PRs")
@@ -884,13 +903,34 @@ class FullCIAnalysisHandler:
                 memory_files=memory_files,
             )
             self._runner.run(workdir)
-            outputs = _read_outputs(
-                workdir,
-                expected_failures=expected_failures,
-                build_number=context.current.build_number,
-                commit_sha=commit_sha,
-                stats=summary["stats"],
-            )
+            try:
+                outputs = _read_outputs(
+                    workdir,
+                    expected_failures=expected_failures,
+                    build_number=context.current.build_number,
+                    commit_sha=commit_sha,
+                    stats=summary["stats"],
+                )
+            except ReportTooLongError as error:
+                raw_limit = REPORT_CHAR_LIMIT - (
+                    error.normalized_len - len(error.raw_report)
+                )
+                shortened = self._runner.shorten_report(
+                    error.raw_report,
+                    raw_limit=raw_limit,
+                    normalized_len=error.normalized_len,
+                )
+                (workdir / REPORT_FILE).write_text(shortened)
+                outputs = _read_outputs(
+                    workdir,
+                    expected_failures=expected_failures,
+                    build_number=context.current.build_number,
+                    commit_sha=commit_sha,
+                    stats=summary["stats"],
+                )
+                if set(error.attributions) != set(outputs.attributions):
+                    raise AnalyzerError("report rewrite changed failure bullet names")
+                outputs = replace(outputs, attributions=error.attributions)
             conditions = self._classify(context, jobs, cache, outputs)
             checkpoint = self._checkpoints.upload(_read_memory(workdir))
             report_text = outputs.report_text

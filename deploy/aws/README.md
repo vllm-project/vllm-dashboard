@@ -11,9 +11,15 @@ Create both Secrets Manager secrets before deploying the stack. Secret values
 must be JSON objects whose keys are environment-variable names.
 
 - `WorkerSecretArn` supplies `DATABASE_URL`, `BUILDKITE_TOKEN`,
-  `DATABRICKS_HOST`, `DATABRICKS_TOKEN`, `DATABRICKS_WAREHOUSE_ID`, and
-  `SLACK_BOT_TOKEN`, plus `KIMI_API_KEY`, the Kimi credential used by the
-  Full CI analyzer.
+  `CLICKHOUSE_URL`, `CLICKHOUSE_READ_USER`, `CLICKHOUSE_READ_PASSWORD` (Fast
+  CI's read-only ClickHouse Cloud access; use the port-443 HTTPS URL, since the
+  security group allows no egress on 8443), and `SLACK_BOT_TOKEN`, plus
+  `KIMI_FULL_CI_API_KEY`, `KIMI_FULL_CI_BASE_URL`, and `KIMI_FULL_CI_MODEL`
+  for Full CI, and `KIMI_API_KEY` for Main CI. The old
+  `DATABRICKS_*` keys are no longer read and can be removed. ROCm CI alerts
+  (`alerting/docs/rocm.md`) read the same `BUILDKITE_TOKEN` (which needs
+  GraphQL API access for them) and ClickHouse keys, plus the optional
+  `SLACK_CI_ROCM_ALERT_CHANNEL`, `SLACK_CI_ROCM_PAGE_GROUP` and `SLACK_CI_ROCM_OWNER`.
 - `GitHubReadOnlySecretArn` supplies `GITHUB_TOKEN`. Use a fine-grained token
   limited to read-only metadata and contents for required repositories. The
   worker must have no repository write permission.
@@ -39,9 +45,10 @@ them briefly under `/run/alerting`, removes the file before starting Python,
 and suppresses worker stdout and stderr so credentials, CI logs, model output,
 and Slack payloads do not enter the journal.
 
-The Full CI analyzer calls the Kimi API using `KIMI_API_KEY` from
-`WorkerSecretArn`, with a bundled read-only analyzer definition and the stack
-checkpoint bucket. It does not receive a GitHub write credential.
+The Full CI analyzer calls its dedicated Kimi connection using
+`KIMI_FULL_CI_API_KEY` from `WorkerSecretArn`, with a bundled read-only
+analyzer definition and the stack checkpoint bucket. It does not receive a
+GitHub write credential.
 
 Two stack parameters tune the Kimi analyzers and are written to
 `/etc/alerting/worker.env` by `install.sh`:
@@ -115,6 +122,18 @@ observations and rendered Slack payloads without leasing them for delivery.
 Main CI writes dashboard lifecycle and renders Slack payloads only for image
 builds red on two main builds in a row (see `alerting/docs/main-ci.md`); its
 mode controls those posts and the independent two-minute timer.
+
+CI selector health (`alerting/docs/selector-health.md`) has its own control,
+`s3://CHECKPOINT_BUCKET/control/selector.mode`, applied to
+`alerting-selector-health.timer` and `alerting-selector-health-pr.timer`.
+After `install.sh` ships the units, the control reconciler creates the
+missing object as `shadow` and enables both timers; write `live` to post.
+
+ROCm CI alerts (`alerting/docs/rocm.md`) have their own control,
+`s3://CHECKPOINT_BUCKET/control/rocm.mode`, applied to
+`alerting-rocm.timer`. They stay in shadow until that control is `live`. Apply migration 0054 before deploying
+them: the outbox lease of every path reads its new columns. Write `disabled`
+to the control first to keep even the reads off.
 
 Run the repeatable operator wizard from the repository root:
 

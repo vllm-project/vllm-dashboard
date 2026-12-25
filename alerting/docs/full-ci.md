@@ -31,7 +31,8 @@ in a separate failure-only Slack message.
 ## Configuration
 
 - `BUILDKITE_TOKEN` (source reads), `GITHUB_TOKEN` (PR attribution),
-  `KIMI_API_KEY` plus optional `KIMI_BASE_URL`, `KIMI_MODEL`,
+  `KIMI_FULL_CI_API_KEY`, `KIMI_FULL_CI_BASE_URL`, and
+  `KIMI_FULL_CI_MODEL` set the dedicated Kimi connection (the endpoint must use HTTPS);
   `KIMI_TIMEOUT_SECONDS` (whole-analysis budget, default 3600),
   `KIMI_REQUEST_TIMEOUT_SECONDS` (single completion read timeout, default
   900), `KIMI_REASONING_EFFORT`. Transient request failures — read timeouts,
