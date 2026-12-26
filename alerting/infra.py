@@ -2187,7 +2187,7 @@ def plan_infra_scan(
 
 
 def _escape(value: Any) -> str:
-    return html.escape(str(value or ""), quote=False)
+    return html.escape("" if value is None else str(value), quote=False)
 
 
 def _code(value: Any) -> str:

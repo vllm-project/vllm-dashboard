@@ -706,7 +706,8 @@ def test_disabled_disk_threshold_suppresses_alerts() -> None:
     assert [episode.status for episode in store.episodes()] == ["open"]
 
 
-def test_gpu_temperature_requires_sustained_breach_across_scans() -> None:
+@pytest.mark.parametrize("gpu_index", [0, 3])
+def test_gpu_temperature_requires_sustained_breach_across_scans(gpu_index: int) -> None:
     snapshots = FixtureSnapshots()
     snapshots.threshold_rows.append(
         threshold(InfraAlertType.GPU_TEMPERATURE, 85, "celsius")
@@ -714,7 +715,7 @@ def test_gpu_temperature_requires_sustained_breach_across_scans() -> None:
     snapshots.temps = [
         GpuTemperatureObservation(
             hostname="gpu-h100-01",
-            gpu_index=3,
+            gpu_index=gpu_index,
             temperature_c=92.0,
             reported_at=START,
         )
@@ -731,17 +732,17 @@ def test_gpu_temperature_requires_sustained_breach_across_scans() -> None:
 
     [episode] = store.episodes()
     assert episode.alert_type == "gpu_temperature"
-    assert episode.subject_key == "gpu:gpu-h100-01:3"
+    assert episode.subject_key == f"gpu:gpu-h100-01:{gpu_index}"
     assert episode.status == "open"
     text = slack.deliveries[0].payload["text"]
-    assert "GPU 3" in text
+    assert f"GPU {gpu_index} on" in text
     assert "gpu-h100-01" in text
     assert "92.0°C" in text
 
     snapshots.temps = [
         GpuTemperatureObservation(
             hostname="gpu-h100-01",
-            gpu_index=3,
+            gpu_index=gpu_index,
             temperature_c=70.0,
             reported_at=clock.now(),
         )
