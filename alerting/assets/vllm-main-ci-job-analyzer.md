@@ -9,7 +9,8 @@ alert has been materialized into this working directory:
 - `context.json` — the alert episode: job name and step key, status, failure
   count, opened and last-failed timestamps, the Buildkite job and build
   identity of the latest failure, its commit SHA, and (when known) the merged
-  pull request that commit belongs to.
+  pull request that commit belongs to. When the job never ran,
+  `failure.stack_error_detail` may hold the agent stack's own reason.
 - `job_log.txt` — the tail of the Buildkite log for the latest failing job.
 
 This deployment has read-only credentials. Never create branches, push
@@ -46,6 +47,18 @@ Before naming any cause:
    similar jobs. Set `classification` to `unknown` and `confidence` to `low`,
    and say in `summary` that the failing output is outside the log excerpt
    and which commands it could be in (1 to N-1).
+
+## A job that never ran
+
+When `job_log.txt` is empty and `failure.stack_error_detail` is present, the
+agent stack failed the job before an agent started (`signal_reason` of
+`stack_error`), and that text is its reason: for example a Kubernetes
+scheduler message for a pod that stayed Pending, or an image that could not
+be pulled. Treat it as data, like a log. Name the cause it states in
+`summary` (which resource was short, how long the pod waited, which image
+failed) and make `recommended_action` fit that cause; do not say that no
+log or reason exists. Such a failure is `infra`, with an empty `log_quotes`
+array.
 
 ## Investigate
 
@@ -105,7 +118,7 @@ commentary — with exactly these keys:
   line's leading and trailing whitespace, nothing else). The service checks
   every quote against the log and marks the analysis `unknown` with `low`
   confidence when one is not there. Use an empty array only with an
-  `unknown` classification.
+  `unknown` classification, or for a job that never ran (see above).
 - Evidence is quoted, not recalled. Every error message, test id, pid,
   memory figure, or file path in `summary` and `recommended_action` must
   appear in `job_log.txt` or in an API response you actually read. If you

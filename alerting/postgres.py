@@ -2980,6 +2980,7 @@ def build_main_ci_analysis_runtime(
     from alerting.kimi import KimiCodeRunner
     from alerting.main_ci_analysis import (
         BuildkiteJobLogClient,
+        BuildkiteStackErrorClient,
         MainCIAnalysisHandler,
     )
 
@@ -2987,6 +2988,7 @@ def build_main_ci_analysis_runtime(
     handler = MainCIAnalysisHandler(
         store=store,
         logs=BuildkiteJobLogClient(token=buildkite_token),
+        stack_errors=BuildkiteStackErrorClient(),
         github=GitHubRestClient(token=github_token),
         runner=runner
         if runner is not None
