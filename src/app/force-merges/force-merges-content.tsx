@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import {
@@ -16,6 +17,7 @@ import {
 } from "recharts";
 import { SegmentedControl } from "@/components/segmented-control";
 import { StatCard } from "@/components/stat-card";
+import { forceMergeFreshness } from "@/lib/force-merge-freshness";
 import {
   bucketOptions,
   FORCE_MERGE_RANGES,
@@ -26,6 +28,13 @@ import {
 } from "@/lib/force-merge-range";
 
 const fetcher = (url: string) => fetch(url).then((r) => r.json());
+
+const RANGE_DAYS: Record<ForceMergeRange, number> = {
+  "7d": 7,
+  "30d": 30,
+  "90d": 90,
+  "1y": 365,
+};
 
 interface WindowStat {
   days: number;
@@ -161,6 +170,12 @@ export default function ForceMergesContent() {
   const range = parseForceMergeRange(searchParams.get("range"));
   const bucket = parseForceMergeBucket(searchParams.get("bucket"), range);
 
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const updateParams = (next: { range?: ForceMergeRange; bucket?: ForceMergeBucket }) => {
     const params = new URLSearchParams(searchParams.toString());
     if (next.range) {
@@ -175,7 +190,7 @@ export default function ForceMergesContent() {
   const { data, error, isLoading } = useSWR<ForceMergeResponse>(
     `/api/force-merges?range=${range}&bucket=${bucket}`,
     fetcher,
-    { keepPreviousData: true },
+    { keepPreviousData: true, refreshInterval: 10 * 60_000 },
   );
 
   if (isLoading && !data) {
@@ -197,13 +212,16 @@ export default function ForceMergesContent() {
 
   const {
     windows = [],
-    series = [],
+    series: allSeries = [],
     topAuthors = [],
     recent = [],
     rangeTotals,
     summary,
   } = data ?? {};
   const hasData = (summary?.records ?? 0) > 0;
+  const freshness = forceMergeFreshness(summary?.refreshedAt, now);
+  const series = allSeries.filter((point) => freshness.hasBucket(point.bucket));
+  const rangeCovered = freshness.covers(RANGE_DAYS[range]);
   const volumeData = series.map((point) => ({
     ...point,
     normal: point.total - point.forced,
@@ -248,15 +266,29 @@ export default function ForceMergesContent() {
 
       {hasData && (
         <>
+          {freshness.stale && summary?.refreshedAt && (
+            <p
+              role="alert"
+              className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-300"
+            >
+              This data stopped updating on {dateLabel(summary.refreshedAt)}.
+              Later merges are missing.
+            </p>
+          )}
+
           {/* Rate cards */}
           <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
             {windows.map((w) => (
               <StatCard
                 key={w.days}
                 label={WINDOW_LABELS[w.days] ?? `Last ${w.days} days`}
-                value={`${w.rate.toFixed(1)}%`}
-                detail={`${w.forced} of ${w.total} PRs`}
-                color="red"
+                value={freshness.covers(w.days) ? `${w.rate.toFixed(1)}%` : "—"}
+                detail={
+                  freshness.covers(w.days)
+                    ? `${w.forced} of ${w.total} PRs`
+                    : "Not enough recent data"
+                }
+                color={freshness.covers(w.days) ? "red" : "default"}
               />
             ))}
           </div>
@@ -265,11 +297,17 @@ export default function ForceMergesContent() {
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200 pt-5 dark:border-zinc-800">
             <p className="text-sm text-zinc-500 dark:text-zinc-400">
               Last {rangeLabel}:{" "}
-              <span className="font-semibold text-red-500 tabular-nums dark:text-red-400">
-                {(rangeTotals?.rate ?? 0).toFixed(1)}%
-              </span>{" "}
-              force-merged ({rangeTotals?.forced ?? 0} of{" "}
-              {rangeTotals?.total ?? 0} PRs)
+              {rangeCovered ? (
+                <>
+                  <span className="font-semibold text-red-500 tabular-nums dark:text-red-400">
+                    {(rangeTotals?.rate ?? 0).toFixed(1)}%
+                  </span>{" "}
+                  force-merged ({rangeTotals?.forced ?? 0} of{" "}
+                  {rangeTotals?.total ?? 0} PRs)
+                </>
+              ) : (
+                "not enough recent data"
+              )}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <SegmentedControl<ForceMergeRange>
