@@ -23,7 +23,6 @@ import {
  */
 interface ClassificationStyle {
   dot: string;
-  rail: string;
   badge: string;
 }
 
@@ -33,39 +32,32 @@ const CLASSIFICATION_STYLES: Record<
 > = {
   infra: {
     dot: "bg-amber-500",
-    rail: "border-l-amber-400 dark:border-l-amber-500",
     badge:
       "bg-amber-50 text-amber-800 ring-amber-200/80 dark:bg-amber-900/30 dark:text-amber-200 dark:ring-amber-800/60",
   },
   flaky: {
     dot: "bg-violet-500",
-    rail: "border-l-violet-400 dark:border-l-violet-500",
     badge:
       "bg-violet-50 text-violet-800 ring-violet-200/80 dark:bg-violet-900/30 dark:text-violet-200 dark:ring-violet-800/60",
   },
   code: {
     dot: "bg-rose-500",
-    rail: "border-l-rose-500 dark:border-l-rose-500",
     badge:
       "bg-rose-50 text-rose-800 ring-rose-200/80 dark:bg-rose-900/30 dark:text-rose-200 dark:ring-rose-800/60",
   },
   test: {
     dot: "bg-sky-500",
-    rail: "border-l-sky-400 dark:border-l-sky-500",
     badge:
       "bg-sky-50 text-sky-800 ring-sky-200/80 dark:bg-sky-900/30 dark:text-sky-200 dark:ring-sky-800/60",
   },
   unknown: {
     dot: "bg-zinc-400",
-    rail: "border-l-zinc-400 dark:border-l-zinc-500",
     badge:
       "bg-zinc-100 text-zinc-700 ring-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:ring-zinc-700",
   },
 };
 
 const UNANALYZED_DOT = "bg-zinc-300 dark:bg-zinc-600";
-const UNANALYZED_RAIL = "border-l-zinc-300 dark:border-l-zinc-700";
-const RESOLVED_RAIL = "border-l-emerald-300 dark:border-l-emerald-800";
 
 type StatusFilter = "open" | "resolved" | "all";
 /** A classification, or the pseudo-value for alerts with no analysis yet. */
@@ -189,7 +181,7 @@ function SortHeader({
           ? `, currently ${direction === "asc" ? "ascending" : "descending"}`
           : ""
       }`}
-      className={`dashboard-control group/sort inline-flex items-center gap-1 rounded text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase ${
+      className={`dashboard-control group/sort inline-flex items-center gap-1 rounded text-[11px] font-semibold whitespace-nowrap ${
         align === "right" ? "justify-self-end" : "justify-self-start"
       } ${
         active
@@ -287,12 +279,6 @@ const ROW_GRID =
 
 const LINK_CLASSES = "text-blue-600 hover:underline dark:text-blue-400";
 
-function railFor(alert: MainCiJobAlert): string {
-  if (alert.status === "resolved") return RESOLVED_RAIL;
-  if (alert.analysis === null) return UNANALYZED_RAIL;
-  return CLASSIFICATION_STYLES[alert.analysis.classification].rail;
-}
-
 function ReasonSelect({
   value,
   counts,
@@ -359,15 +345,19 @@ function ReasonBadge({ analysis }: { analysis: MainCiJobAnalysis }) {
   const style = CLASSIFICATION_STYLES[analysis.classification];
   return (
     <>
-      <span
-        className={`inline-flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${style.badge}`}
-      >
+      {analysis.classification === "unknown" ? (
+        <span className="text-xs text-zinc-500 dark:text-zinc-400">unknown</span>
+      ) : (
         <span
-          aria-hidden="true"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full ${style.dot}`}
-        />
-        {analysis.classification}
-      </span>
+          className={`inline-flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${style.badge}`}
+        >
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${style.dot}`}
+          />
+          {analysis.classification}
+        </span>
+      )}
       {analysis.stale && (
         <span
           className="rounded bg-amber-100 px-1 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
@@ -398,9 +388,14 @@ function currentFixPrs(alert: MainCiJobAlert): MainCiSuspectedFixPr[] {
  * when there is one (an older revision's update still shows, flagged), else
  * the automated analysis' recommendation, else nothing.
  */
-interface SolutionView {
+interface SolutionBadge {
   label: string;
-  tone: "update" | "older" | "analysis";
+  tone: "update" | "older" | "suspected";
+}
+
+interface SolutionView {
+  /** Null for the automated analysis, which is the default case. */
+  badge: SolutionBadge | null;
   message: string;
   by: string;
   at: string;
@@ -413,8 +408,9 @@ function solutionFor(alert: MainCiJobAlert): SolutionView | null {
   if (update) {
     const current = currentFixPrs(alert);
     return {
-      label: update.stale ? "Older" : UPDATE_KIND_LABELS[update.kind],
-      tone: update.stale ? "older" : "update",
+      badge: update.stale
+        ? { label: "Older", tone: "older" }
+        : { label: UPDATE_KIND_LABELS[update.kind], tone: "update" },
       message: update.message,
       by: update.author,
       at: update.createdAt,
@@ -425,10 +421,9 @@ function solutionFor(alert: MainCiJobAlert): SolutionView | null {
     alert.analysis && !alert.analysis.stale ? alert.analysis : null;
   if (analysis) {
     return {
-      label: "Suggested",
-      tone: "analysis",
+      badge: null,
       message: analysis.recommendedAction,
-      by: "analysis",
+      by: "AI suggestion",
       at: analysis.analyzedAt,
       fixPrs: analysis.suspectedFixPrs,
     };
@@ -437,35 +432,36 @@ function solutionFor(alert: MainCiJobAlert): SolutionView | null {
 }
 
 /**
- * Who is speaking in a Solution cell. Responder updates are solid, a message
- * about an older failure revision is amber, and the automated analysis'
- * suggestion is outlined so it never reads as a human commitment.
+ * Who is speaking in a Solution cell. Responder updates are solid and a
+ * message about an older failure revision is amber. The automated analysis has
+ * no badge; its byline says "AI suggestion" so it never reads as a human
+ * commitment.
  */
-const SOLUTION_LABEL_STYLES: Record<SolutionView["tone"], string> = {
+const SOLUTION_LABEL_STYLES: Record<SolutionBadge["tone"], string> = {
   update: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300",
   older: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200",
-  analysis:
+  suspected:
     "text-zinc-500 ring-1 ring-zinc-300 ring-inset dark:text-zinc-400 dark:ring-zinc-700",
 };
 
-const SOLUTION_LABEL_TITLES: Record<SolutionView["tone"], string> = {
+const SOLUTION_LABEL_TITLES: Record<SolutionBadge["tone"], string> = {
   update: "Posted by a responder for the current failure",
   older:
     "Posted for an older failure revision; a newer failure has happened since",
-  analysis:
-    "Recommended by the automated analysis; no responder has posted yet",
+  suspected:
+    "Linked by the automated analysis; no responder has confirmed it",
 };
 
 function SolutionLabel({
   tone,
   children,
 }: {
-  tone: SolutionView["tone"];
+  tone: SolutionBadge["tone"];
   children: ReactNode;
 }) {
   return (
     <span
-      className={`shrink-0 rounded px-1 py-px text-[10px] font-semibold tracking-wide uppercase ${SOLUTION_LABEL_STYLES[tone]}`}
+      className={`shrink-0 rounded px-1 py-px text-[10px] font-semibold ${SOLUTION_LABEL_STYLES[tone]}`}
       title={SOLUTION_LABEL_TITLES[tone]}
     >
       {children}
@@ -498,15 +494,19 @@ function SolutionSummary({
   return (
     <span className="hidden min-w-0 sm:block">
       <span
-        className="block truncate text-xs text-zinc-700 dark:text-zinc-300"
+        className="line-clamp-2 text-xs text-zinc-700 dark:text-zinc-300"
         title={solution.message}
       >
         {solution.message}
       </span>
       <span className="mt-1 flex min-w-0 items-center gap-x-1.5 text-[11px] text-zinc-400 dark:text-zinc-500">
-        <SolutionLabel tone={solution.tone}>{solution.label}</SolutionLabel>
+        {solution.badge && (
+          <SolutionLabel tone={solution.badge.tone}>
+            {solution.badge.label}
+          </SolutionLabel>
+        )}
         <span className="truncate">
-          {solution.by} ·{" "}
+          {solution.by},{" "}
           <time dateTime={solution.at} title={formatAlertDateTime(solution.at)}>
             {formatRelativeTime(solution.at, now)}
           </time>
@@ -541,7 +541,7 @@ function failureCountClasses(count: number): string {
 
 function SectionLabel({ children }: { children: ReactNode }) {
   return (
-    <h4 className="text-[11px] font-semibold tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
+    <h4 className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
       {children}
     </h4>
   );
@@ -663,7 +663,7 @@ function Timeline({ alert }: { alert: MainCiJobAlert }) {
 function LinkList({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[11px] font-semibold tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
+      <dt className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
         {label}
       </dt>
       <dd className="mt-1">
@@ -704,7 +704,7 @@ function AnalysisPanel({ analysis }: { analysis: MainCiJobAnalysis | null }) {
         {analysis.summary}
       </p>
       <div className="rounded-md border border-zinc-200 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-950">
-        <p className="text-[11px] font-semibold tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
+        <p className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
           Recommended action
         </p>
         <p className="mt-1 text-[13px] leading-relaxed text-zinc-800 dark:text-zinc-200">
@@ -853,7 +853,7 @@ export function MainCiAlertRow({
     alert.failureCount === 1 ? "run" : "runs"
   }`;
   return (
-    <details className={`group border-l-[3px] ${railFor(alert)}`}>
+    <details className="group">
       <summary
         className={`${ROW_GRID} cursor-pointer list-none px-3 py-2.5 hover:bg-zinc-50 dark:hover:bg-zinc-900/60 [&::-webkit-details-marker]:hidden`}
       >
@@ -1112,7 +1112,7 @@ function AlertGroupBand({ group }: { group: MainCiAlertGroup }) {
     group.alerts.length === 1 ? "job" : "jobs"
   }`;
   return (
-    <div className="flex min-h-8 min-w-0 items-center gap-2 border-b border-l-[3px] border-zinc-200/80 border-l-transparent bg-zinc-50/80 px-3 py-1.5 dark:border-zinc-800 dark:bg-zinc-900/50">
+    <div className="flex min-h-8 min-w-0 items-center gap-2 border-b border-zinc-200/80 bg-zinc-50/80 px-3 py-1.5 dark:border-zinc-800 dark:bg-zinc-900/50">
       {group.fixPr ? (
         <>
           <PullRequestIcon />
@@ -1140,7 +1140,7 @@ function AlertGroupBand({ group }: { group: MainCiAlertGroup }) {
               </SolutionLabel>
             </span>
           ) : (
-            <SolutionLabel tone="analysis">Suspected</SolutionLabel>
+            <SolutionLabel tone="suspected">Suspected</SolutionLabel>
           )}
         </>
       ) : (
@@ -1338,7 +1338,7 @@ export function MainCIAlerts({
           <div
             role="group"
             aria-label="Sort alerts"
-            className={`${ROW_GRID} hidden border-b border-zinc-200 border-l-[3px] border-l-transparent px-3 py-2 text-[11px] font-semibold tracking-wide text-zinc-500 uppercase sm:grid dark:border-zinc-800 dark:text-zinc-400`}
+            className={`${ROW_GRID} hidden border-b border-zinc-200 px-3 py-2 text-[11px] font-semibold text-zinc-500 sm:grid dark:border-zinc-800 dark:text-zinc-400`}
           >
             <span />
             <SortHeader columnKey="job" sort={sort} onSort={toggleSort} />

@@ -366,7 +366,7 @@ export function GpuDashboard({
           <div>
             <h1 className="text-3xl font-semibold tracking-[-0.03em]">GPU Metrics</h1>
             <p className="mt-1.5 text-sm text-zinc-500 dark:text-zinc-400">
-              {filteredHosts.length.toLocaleString()} hosts · {filtered.length.toLocaleString()} GPUs ·{" "}
+              {filteredHosts.length.toLocaleString()} hosts, {filtered.length.toLocaleString()} GPUs,{" "}
               {formatCapacityGb(totalCapacityGb)} total memory
             </p>
           </div>
@@ -375,52 +375,23 @@ export function GpuDashboard({
             role="status"
             aria-live="polite"
           >
-            <span
-              className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 font-medium ${
-                latestIsValidating
-                  ? "border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900/80 dark:bg-blue-950/50 dark:text-blue-300"
-                  : latestError
-                    ? "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/80 dark:bg-amber-950/50 dark:text-amber-300"
-                    : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/80 dark:bg-emerald-950/50 dark:text-emerald-300"
-              }`}
-            >
-              {latestIsValidating ? (
-                <span className="relative flex h-2 w-2" aria-hidden="true">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-70 motion-reduce:animate-none" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-blue-500" />
-                </span>
-              ) : (
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    latestError ? "bg-amber-500" : "bg-emerald-500"
-                  }`}
-                  aria-hidden="true"
-                />
-              )}
-              {latestIsValidating
-                ? latest.length > 0
-                  ? "Checking for fresh readings"
-                  : "Loading GPU readings"
-                : latestError
-                  ? latest.length > 0
-                    ? "Refresh paused"
-                    : "Live readings unavailable"
-                  : `Checked ${formatCheckedAgo(latestCheckedAt, now)}`}
-            </span>
-            <span className="text-zinc-500 dark:text-zinc-400">
-              {latestIsValidating && latest.length > 0
-                ? "Showing the last update while new data loads."
-                : latestError
-                  ? latest.length > 0
-                    ? `Showing readings checked ${formatCheckedAgo(latestCheckedAt, now)}.`
-                    : "Retry to load the current GPU state."
-                  : "Automatically refreshes every 30 seconds."}
-            </span>
+            {latestError ? (
+              <span className="font-medium text-amber-700 dark:text-amber-300">
+                {latest.length > 0
+                  ? `Refresh failed. Showing readings from ${formatCheckedAgo(latestCheckedAt, now)}.`
+                  : "GPU readings could not be loaded."}
+              </span>
+            ) : latest.length === 0 && latestIsValidating ? (
+              <span className="text-zinc-500 dark:text-zinc-400">
+                Loading GPU readings
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={() => void refreshLatest()}
               disabled={latestIsValidating}
               className="dashboard-control inline-flex min-h-11 items-center gap-1.5 rounded-md px-3 py-2 font-medium text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 disabled:cursor-wait disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 sm:min-h-10"
+              title={latestCheckedAt ? `Checked ${formatCheckedAgo(latestCheckedAt, now)}` : undefined}
               aria-label={latestError ? "Retry GPU data refresh" : "Refresh GPU data now"}
             >
               <svg
@@ -438,7 +409,7 @@ export function GpuDashboard({
             </button>
           </div>
         </div>
-        <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-950 sm:p-5">
+        <div>
           <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
             <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
               <SearchableSelect

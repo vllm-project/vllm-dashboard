@@ -13,7 +13,6 @@ import {
   durationStats,
   formatMinutes,
   rangeEndMs,
-  rangeSpanMs,
   redTime,
 } from "@/lib/build-stats";
 
@@ -195,13 +194,11 @@ export default function BuildsPage() {
   );
 
   const headline = useMemo(() => {
-    const span = rangeSpanMs(startDate, endDate, now);
     return {
       duration: durationStats(chartBuilds),
       red: branch ? redTime(chartBuilds, rangeEndMs(endDate, now)) : null,
-      perDay: span ? (summary.total / span) * 86_400_000 : null,
     };
-  }, [chartBuilds, branch, startDate, endDate, summary.total, now]);
+  }, [chartBuilds, branch, endDate, now]);
 
   if (isLoading && !data) {
     return (
@@ -252,30 +249,20 @@ export default function BuildsPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
-        <StatCard
-          label="Builds"
-          value={summary.total.toLocaleString()}
-          detail={
-            headline.perDay === null
-              ? undefined
-              : headline.perDay >= 24
-                ? `${Math.round(headline.perDay).toLocaleString()} per day`
-                : `${(headline.perDay / 24).toFixed(1)} per hour`
-          }
-        />
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
         <StatCard
           label="Pass rate"
+          className="col-span-2 sm:col-span-1"
           value={`${summary.passRate}%`}
           color={summary.passRate >= 80 ? "green" : summary.passRate >= 50 ? "yellow" : "red"}
-          detail={`${summary.passed.toLocaleString()} passed · ${summary.failed.toLocaleString()} failed`}
+          detail={`${summary.passed.toLocaleString()} passed, ${summary.failed.toLocaleString()} failed`}
         />
         <StatCard
-          label="Build duration"
+          label="Median build duration"
           value={headline.duration ? formatMinutes(headline.duration.p50) : "—"}
           detail={
             headline.duration
-              ? `median · p90 ${formatMinutes(headline.duration.p90)}`
+              ? `p90 ${formatMinutes(headline.duration.p90)}`
               : "No finished builds"
           }
         />
@@ -305,8 +292,6 @@ export default function BuildsPage() {
 
       <BuildChart
         data={chartBuilds}
-        startDate={startDate}
-        endDate={endDate}
         hideOutliers={hideOutliers}
         onRangeSelect={(start, end) => {
           setZoomHistory((history) => [

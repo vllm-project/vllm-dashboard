@@ -151,7 +151,7 @@ function HistoryPanel({ test }: { test: TestRecord }) {
     <div className="grid gap-5 px-5 py-5 sm:px-7 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
       <div className="min-w-0">
         <div className="mb-2 flex items-center justify-between gap-4">
-          <p className="font-mono text-[11px] font-medium uppercase tracking-[0.12em] text-zinc-500 dark:text-zinc-400">
+          <p className="text-[11px] font-medium  text-zinc-500 dark:text-zinc-400">
             Results in this window
           </p>
           <p className="text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
@@ -181,7 +181,7 @@ function HistoryPanel({ test }: { test: TestRecord }) {
       </div>
       <div className="flex flex-wrap items-end gap-x-6 gap-y-3 lg:justify-end">
         <div>
-          <p className="font-mono text-[10px] uppercase tracking-[0.1em] text-zinc-400">Duration range</p>
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Duration range</p>
           <p className="mt-1 text-sm font-medium tabular-nums">
             {formatDuration(test.duration_min)} – {formatDuration(test.duration_max)}
           </p>
@@ -197,6 +197,23 @@ function HistoryPanel({ test }: { test: TestRecord }) {
         </a>
       </div>
     </div>
+  );
+}
+
+/** Where a test lives. The scope is shown only when the path leaves it out. */
+function testPlace(scope?: string | null, path?: string | null): string {
+  if (!path) return scope || "Location not reported";
+  return !scope || path.startsWith(scope) ? path : scope;
+}
+
+function ExecutionCount({ total, failed }: { total: number; failed: number }) {
+  if (failed === 0) {
+    return <span className="font-medium">{total.toLocaleString()}</span>;
+  }
+  return (
+    <span className="font-medium text-rose-600 dark:text-rose-400">
+      {failed.toLocaleString()} of {total.toLocaleString()} failed
+    </span>
   );
 }
 
@@ -230,10 +247,10 @@ function MobileTestCard({
           </span>
           <span className="min-w-0">
             <span className="line-clamp-2 break-words text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              {test.scope ? `${test.scope} · ` : ""}{test.name}
+              {test.name}
             </span>
             <span className="mt-1 block truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-              {test.location || test.file_name || "Location not reported"}
+              {testPlace(test.scope, test.location || test.file_name)}
             </span>
             {test.labels.length > 0 && (
               <span className="mt-2 flex flex-wrap gap-1">
@@ -246,21 +263,20 @@ function MobileTestCard({
         </span>
         <span className="mt-4 grid grid-cols-3 gap-3 pl-6.5">
           <span>
-            <span className="block font-mono text-[9px] uppercase tracking-[0.08em] text-zinc-400">Reliability</span>
+            <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Reliability</span>
             <span className="mt-1 flex items-center gap-2 text-sm font-semibold tabular-nums">
               <span className={`h-4 w-1 rounded-full ${reliabilityTone(test.reliability)}`} />
               {formatReliability(test.reliability)}
             </span>
           </span>
           <span>
-            <span className="block font-mono text-[9px] uppercase tracking-[0.08em] text-zinc-400">Executions</span>
+            <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Executions</span>
             <span className="mt-1 block text-sm font-medium tabular-nums">
-              {test.executions_count.toLocaleString()}
-              {failed > 0 && <span className="ml-1 text-[10px] text-rose-600 dark:text-rose-400">· {failed} failed</span>}
+              <ExecutionCount total={test.executions_count} failed={failed} />
             </span>
           </span>
           <span>
-            <span className="block font-mono text-[9px] uppercase tracking-[0.08em] text-zinc-400">Average</span>
+            <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Average</span>
             <span className="mt-1 block text-sm font-medium tabular-nums">{formatDuration(test.duration_avg)}</span>
           </span>
         </span>
@@ -297,13 +313,13 @@ function MobileGroupCard({
           </span>
           <span className="min-w-0">
             <span className="line-clamp-2 break-words text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              {group.scope ? `${group.scope} · ` : ""}{group.name}
+              {group.name}
             </span>
             <span className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
               <span className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-                {group.file || "Location not reported"}
+                {testPlace(group.scope, group.file)}
               </span>
-              <LabelChip label={`${group.tests.length} variants`} />
+              <span className="shrink-0 text-xs text-zinc-500 dark:text-zinc-400">{group.tests.length} variants</span>
             </span>
             {group.labels.length > 0 && (
               <span className="mt-2 flex flex-wrap gap-1">
@@ -316,21 +332,20 @@ function MobileGroupCard({
         </span>
         <span className="mt-4 grid grid-cols-3 gap-3 pl-6.5">
           <span>
-            <span className="block font-mono text-[9px] uppercase tracking-[0.08em] text-zinc-400">Worst reliability</span>
+            <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Worst reliability</span>
             <span className="mt-1 flex items-center gap-2 text-sm font-semibold tabular-nums">
               <span className={`h-4 w-1 rounded-full ${reliabilityTone(group.reliability)}`} />
               {formatReliability(group.reliability)}
             </span>
           </span>
           <span>
-            <span className="block font-mono text-[9px] uppercase tracking-[0.08em] text-zinc-400">Executions</span>
+            <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Executions</span>
             <span className="mt-1 block text-sm font-medium tabular-nums">
-              {group.executionsCount.toLocaleString()}
-              {group.failedCount > 0 && <span className="ml-1 text-[10px] text-rose-600 dark:text-rose-400">· {group.failedCount} failed</span>}
+              <ExecutionCount total={group.executionsCount} failed={group.failedCount} />
             </span>
           </span>
           <span>
-            <span className="block font-mono text-[9px] uppercase tracking-[0.08em] text-zinc-400">Average</span>
+            <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Average</span>
             <span className="mt-1 block text-sm font-medium tabular-nums">{formatDuration(group.durationAvg)}</span>
           </span>
         </span>
@@ -374,10 +389,10 @@ function DesktopTestRows({
             <span className="mt-1 text-zinc-400 group-hover:text-zinc-700 dark:group-hover:text-zinc-200"><Chevron open={isOpen} /></span>
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                {test.scope ? `${test.scope} · ` : ""}{test.name}
+                {test.name}
               </span>
               <span className="mt-1 flex min-w-0 items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                <span className="truncate font-mono">{test.location || test.file_name || "Location not reported"}</span>
+                <span className="truncate font-mono">{testPlace(test.scope, test.location || test.file_name)}</span>
                 {test.labels.map((label) => (
                   <LabelChip key={label} label={label} />
                 ))}
@@ -386,8 +401,7 @@ function DesktopTestRows({
           </button>
         </td>
         <td className="px-4 py-4 text-sm tabular-nums">
-          <span className="font-medium">{test.executions_count.toLocaleString()}</span>
-          {failed > 0 && <span className="ml-2 text-xs text-rose-600 dark:text-rose-400">· {failed} failed</span>}
+          <ExecutionCount total={test.executions_count} failed={failed} />
         </td>
         <td className="px-4 py-4">
           <div className="flex items-center gap-3">
@@ -432,11 +446,11 @@ function DesktopGroupRows({
             <span className="mt-1 text-zinc-400 group-hover:text-zinc-700 dark:group-hover:text-zinc-200"><Chevron open={isOpen} /></span>
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                {group.scope ? `${group.scope} · ` : ""}{group.name}
+                {group.name}
               </span>
               <span className="mt-1 flex min-w-0 items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                <span className="truncate font-mono">{group.file || "Location not reported"}</span>
-                <LabelChip label={`${group.tests.length} variants`} />
+                <span className="truncate font-mono">{testPlace(group.scope, group.file)}</span>
+                <span className="shrink-0 text-xs text-zinc-500 dark:text-zinc-400">{group.tests.length} variants</span>
                 {group.labels.map((label) => (
                   <LabelChip key={label} label={label} />
                 ))}
@@ -445,8 +459,7 @@ function DesktopGroupRows({
           </button>
         </td>
         <td className="px-4 py-4 text-sm tabular-nums">
-          <span className="font-medium">{group.executionsCount.toLocaleString()}</span>
-          {group.failedCount > 0 && <span className="ml-2 text-xs text-rose-600 dark:text-rose-400">· {group.failedCount} failed</span>}
+          <ExecutionCount total={group.executionsCount} failed={group.failedCount} />
         </td>
         <td className="px-4 py-4">
           <div className="flex items-center gap-3">
@@ -558,16 +571,9 @@ export default function TestsPage() {
 
   return (
     <div className="space-y-6">
-      <header className="flex flex-col gap-5 border-b border-zinc-200 pb-6 dark:border-zinc-800 lg:flex-row lg:items-end lg:justify-between">
+      <header className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
-          <div className="mb-2 flex items-center gap-2 font-mono text-[11px] font-medium uppercase tracking-[0.12em] text-blue-600 dark:text-blue-400">
-            <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
-            CI · Test Engine
-          </div>
-          <h1 className="text-2xl font-semibold sm:text-3xl">Tests</h1>
-          <p className="mt-2 max-w-2xl text-sm text-zinc-500 dark:text-zinc-400">
-            Find unreliable tests and inspect their results over time.
-          </p>
+          <h1 className="text-2xl font-semibold">Tests</h1>
         </div>
         <div className="inline-flex w-fit rounded-lg border border-zinc-200 bg-white p-1 shadow-sm dark:border-zinc-800 dark:bg-zinc-950" aria-label="History window">
           {periods.map((item) => (
@@ -760,11 +766,11 @@ export default function TestsPage() {
               <p className="text-zinc-500 dark:text-zinc-400">
                 {data?.tests.length ? `Tests ${firstItem.toLocaleString()}–${lastItem.toLocaleString()}` : "No tests"}
                 {debouncedQuery && data?.pagination.totalMatches != null &&
-                  ` · ${data.pagination.totalMatches.toLocaleString()} match${data.pagination.totalMatches === 1 ? "" : "es"}`}
+                  `, ${data.pagination.totalMatches.toLocaleString()} match${data.pagination.totalMatches === 1 ? "" : "es"}`}
                 {debouncedQuery && data?.pagination.truncated &&
-                  " · search covers the first 1,000 tests in this view"}
+                  ", search covers the first 1,000 tests in this view"}
                 {grouped && data?.pagination.hasNext &&
-                  " · parametrized groups may continue on the next page"}
+                  ", parametrized groups may continue on the next page"}
                 {isValidating && <span className="ml-2 text-blue-600 dark:text-blue-400">Refreshing…</span>}
               </p>
               <div className="flex gap-2">

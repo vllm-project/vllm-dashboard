@@ -16,9 +16,8 @@ export type DashboardNavEntry = DashboardNavItem | DashboardNavGroup;
 export interface DashboardSection {
   href: string;
   label: string;
-  description: string;
   links: readonly DashboardNavEntry[];
-  /** Reference pages shown beside the section heading, outside the tabs. */
+  /** Reference pages shown at the end of the tab row. */
   referenceLinks?: readonly DashboardNavItem[];
 }
 
@@ -40,8 +39,6 @@ export const DASHBOARD_SECTIONS = [
   {
     href: "/",
     label: "Health",
-    description:
-      "Build outcomes, job runs, test reliability, runner queues, alert history, and CI metrics.",
     links: [
       { href: "/", label: "Builds" },
       { href: "/jobs", label: "Jobs" },
@@ -62,7 +59,6 @@ export const DASHBOARD_SECTIONS = [
   {
     href: "/gpu",
     label: "Infra",
-    description: "GPU fleet capacity, utilization, and infrastructure cost.",
     links: [
       { href: "/gpu", label: "GPU" },
       { href: "/cost", label: "Cost" },
@@ -71,8 +67,6 @@ export const DASHBOARD_SECTIONS = [
   {
     href: "/perf",
     label: "Perf Eval",
-    description:
-      "Nightly performance benchmarks, model accuracy evaluations, and side-by-side image comparisons.",
     links: [
       { href: "/perf", label: "Performance" },
       { href: "/eval", label: "Evaluation" },
@@ -90,8 +84,6 @@ export const DASHBOARD_SECTIONS = [
 export const TRIAGE_SECTION = {
   href: "/triage",
   label: "Triage",
-  description:
-    "Incoming vLLM issues and PRs, scored by impact and routed to maintainers.",
   links: [
     { href: "/triage", label: "Queue", exact: true },
     { href: "/triage/me", label: "My list" },

@@ -573,7 +573,7 @@ export default function QueueTraffic() {
       )}
 
       {(highlight || (busiest && busiest[averageField]! > 0)) && (
-        <div className="rounded-lg border-l-2 border-violet-400 bg-violet-50/70 px-4 py-3 text-sm leading-relaxed text-zinc-600 dark:bg-violet-950/20 dark:text-zinc-300">
+        <div className="rounded-lg bg-zinc-100 px-4 py-3 text-sm leading-relaxed text-zinc-600 dark:bg-zinc-900 dark:text-zinc-300">
           {highlight ? (
             <>
               <button

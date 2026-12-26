@@ -95,7 +95,7 @@ export function JobQueueChart({
         {queues.map((q) => (
           <Line
             key={q}
-            type="monotone"
+            type="linear"
             dataKey={`${q}_jobs_${metric}`}
             name={q}
             stroke={colors[q]}
