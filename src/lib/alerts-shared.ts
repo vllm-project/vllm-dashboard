@@ -86,10 +86,10 @@ export const ALERT_TIME_WINDOWS: readonly {
   value: AlertTimeWindow;
   label: string;
 }[] = [
-  { value: "1h", label: "Past 1h" },
-  { value: "3h", label: "Past 3h" },
-  { value: "1d", label: "Past 1d" },
-  { value: "7d", label: "Past 7d" },
+  { value: "1h", label: "1h" },
+  { value: "3h", label: "3h" },
+  { value: "1d", label: "24h" },
+  { value: "7d", label: "7d" },
 ];
 
 const ALERT_WINDOW_MS: Record<AlertTimeWindow, number> = {
