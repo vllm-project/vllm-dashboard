@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useState, useMemo } from "react";
 import useSWR from "swr";
 import { useUrlFilters } from "@/components/use-url-filters";
+import { OpenFailures } from "@/components/open-failures";
 import { StatCard } from "@/components/stat-card";
 import { BuildChart, BuildDuration } from "@/components/build-chart";
 import { BuildsTable, Build } from "@/components/builds-table";
@@ -251,6 +252,8 @@ function BuildsContent() {
           />
         </div>
       </div>
+
+      {pipeline === "CI" && branch === "main" && <OpenFailures />}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
         <StatCard
