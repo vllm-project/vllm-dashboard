@@ -5,7 +5,7 @@ import {
   buildsInRange,
   durationStats,
   formatMinutes,
-  rangeSpanMs,
+  rangeEndMs,
   redTime,
   type FinishedBuild,
 } from "./build-stats";
@@ -52,15 +52,15 @@ test("redTime: no outcomes, or nothing before `until`, gives null", () => {
   assert.equal(redTime([build("failed", 5)], t0 + 2 * HOUR), null);
 });
 
-test("rangeSpanMs reads date ends as inclusive and stops at now", () => {
+test("rangeEndMs reads date ends as inclusive and stops at now", () => {
   const now = Date.parse("2026-10-28T12:00:00Z");
-  assert.equal(rangeSpanMs("2026-10-14", "2026-10-27", now), 14 * 24 * HOUR);
-  assert.equal(rangeSpanMs("2026-10-28", "2026-10-28", now), 12 * HOUR);
+  assert.equal(rangeEndMs("2026-10-26", now), Date.parse("2026-10-27T00:00:00Z"));
+  assert.equal(rangeEndMs("2026-10-28", now), now);
   assert.equal(
-    rangeSpanMs("2026-10-20T10:00:00.000Z", "2026-10-20T16:00:00.000Z", now),
-    6 * HOUR,
+    rangeEndMs("2026-10-20T16:00:00.000Z", now),
+    Date.parse("2026-10-20T16:00:00Z"),
   );
-  assert.equal(rangeSpanMs("", "", now), null);
+  assert.equal(rangeEndMs("", now), now);
 });
 
 test("formatMinutes", () => {

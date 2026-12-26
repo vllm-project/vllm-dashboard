@@ -235,36 +235,29 @@ export default function QueueContent() {
   const busyAgents = savedBusyAgents;
   const idleAgents = savedIdleAgents;
   const currentWaitingJobs = savedWaitingJobs;
-  const waitingJobsDetail = !queue
-    ? "Select a queue"
-    : queueJobsQuery.error
-      ? "Buildkite snapshot · details unavailable"
-      : "Buildkite snapshot";
+  const waitingJobsDetail =
+    queue && queueJobsQuery.error ? "Job details unavailable" : undefined;
 
   function waitMetric(
-    savedField: "p50_wait_secs" | "p95_wait_secs" | "p99_wait_secs",
+    savedField: "p50_wait_secs" | "p95_wait_secs",
   ): { seconds: number | null; detail?: string } {
     const withWait = filtered.filter((metric) => metric[savedField] != null);
     if (withWait.length === 0) return { seconds: null };
     const worst = withWait.reduce((a, b) => (a[savedField]! > b[savedField]! ? a : b));
     return {
       seconds: worst[savedField],
-      detail: queue ? "Buildkite snapshot" : worst.queue,
+      detail: queue ? undefined : worst.queue,
     };
   }
 
   const p50Wait = waitMetric("p50_wait_secs");
   const p95Wait = waitMetric("p95_wait_secs");
-  const p99Wait = waitMetric("p99_wait_secs");
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold">Queue Metrics</h1>
-          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-            Buildkite API · refreshes every 5 minutes
-          </p>
         </div>
         <div className="flex gap-3">
           <SearchableSelect
@@ -293,11 +286,11 @@ export default function QueueContent() {
       </div>
 
       {/* Stat cards */}
-      <div ref={metricsRef} className="grid scroll-mt-20 grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3 xl:grid-cols-6">
+      <div ref={metricsRef} className="grid scroll-mt-20 grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3 xl:grid-cols-5">
         <StatCard
           label="Total Agents"
           value={totalAgents}
-          detail={`${busyAgents} busy / ${idleAgents} idle`}
+          detail={`${busyAgents} busy, ${idleAgents} idle`}
         />
         <StatCard
           label="Waiting Jobs"
@@ -312,7 +305,6 @@ export default function QueueContent() {
         {([
           ["P50 Wait", p50Wait],
           ["P95 Wait", p95Wait],
-          ["P99 Wait", p99Wait],
         ] as const).map(([label, metric]) => {
           const seconds = metric.seconds == null ? null : Math.round(metric.seconds);
           return (

@@ -139,7 +139,7 @@ export function GpuMemChart({
             <Legend itemSorter={null} wrapperStyle={{ fontSize: 12 }} />
             {selectedHost ? (
               <Line
-                type="monotone"
+                type="linear"
                 dataKey={hosts[0]}
                 name={hosts[0]}
                 stroke="#3b82f6"
@@ -152,7 +152,7 @@ export function GpuMemChart({
             ) : (
               <>
                 <Line
-                  type="monotone"
+                  type="linear"
                   dataKey="Typical (P50)"
                   name="Typical (P50)"
                   stroke="#3b82f6"
@@ -163,7 +163,7 @@ export function GpuMemChart({
                   isAnimationActive={false}
                 />
                 <Line
-                  type="monotone"
+                  type="linear"
                   dataKey="High (P90)"
                   name="High (P90)"
                   stroke="#8b5cf6"
@@ -174,7 +174,7 @@ export function GpuMemChart({
                   isAnimationActive={false}
                 />
                 <Line
-                  type="monotone"
+                  type="linear"
                   dataKey="Peak"
                   name="Peak"
                   stroke="#f59e0b"
@@ -229,7 +229,7 @@ export function GpuMemChart({
             {hosts.map((host, i) => (
               <Area
                 key={host}
-                type="monotone"
+                type="linear"
                 dataKey={host}
                 name={host}
                 stackId="gpu-memory"
@@ -270,7 +270,7 @@ export function GpuMemChart({
           {hosts.map((host, i) => (
             <Line
               key={host}
-              type="monotone"
+              type="linear"
               dataKey={host}
               name={host}
               stroke={HOST_COLORS[i % HOST_COLORS.length]}

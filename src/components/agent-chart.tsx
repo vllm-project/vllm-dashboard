@@ -101,7 +101,7 @@ export function AgentChart({ data, queues, colors, formatXTick, tickInterval }: 
         {queues.map((q) => (
           <Area
             key={`${q}_busy`}
-            type="monotone"
+            type="linear"
             dataKey={`${q}_agents_busy`}
             name={`${q} (busy)`}
             stackId={q}
@@ -115,7 +115,7 @@ export function AgentChart({ data, queues, colors, formatXTick, tickInterval }: 
         {queues.map((q) => (
           <Area
             key={`${q}_idle`}
-            type="monotone"
+            type="linear"
             dataKey={`${q}_agents_idle`}
             name={`${q} (idle)`}
             stackId={q}

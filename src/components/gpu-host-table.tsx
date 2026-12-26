@@ -588,7 +588,7 @@ function HostDrillDown({
         </div>
         <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
           <div>
-            <div className="text-xs font-medium tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
+            <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
               Disks
             </div>
             <DiskDetail disks={host?.disks ?? null} />

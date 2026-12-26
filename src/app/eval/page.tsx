@@ -210,7 +210,7 @@ function ScoreChart({ rows }: { rows: EvalRow[] }) {
         },
         mode: "lines+markers",
         name: task,
-        line: { color, width: 2, shape: "spline" },
+        line: { color, width: 2 },
         marker: { color, size: 8, line: { color: dark ? "#18181b" : "#ffffff", width: 1.5 } },
         customdata: points.map((p) => [
           shortCommit(p.r),

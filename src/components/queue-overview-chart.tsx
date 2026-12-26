@@ -185,7 +185,7 @@ export function QueueOverviewChart({
         )}
         <Line
 
-          type="monotone"
+          type="linear"
           dataKey="agents"
           name="Connected Agents"
           stroke="#3b82f6"

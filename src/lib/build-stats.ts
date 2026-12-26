@@ -85,18 +85,6 @@ export function rangeEndMs(endDate: string, now: number): number {
   return Number.isFinite(end) ? Math.min(end, now) : now;
 }
 
-/** The time the range covers, for a builds-per-day rate. */
-export function rangeSpanMs(
-  startDate: string,
-  endDate: string,
-  now: number,
-): number | null {
-  if (!startDate || !endDate) return null;
-  const start = parseRangeDate(startDate);
-  const end = rangeEndMs(endDate, now);
-  return Number.isFinite(start) && end > start ? end - start : null;
-}
-
 /**
  * The builds created within [startDate, endDate), read as the API reads the
  * range. Lets the chart redraw a zoomed-in range at once from builds it

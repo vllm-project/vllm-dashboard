@@ -180,7 +180,7 @@ test("responder updates surface fix PRs and older failure revisions", () => {
   // failure, credits its author, and keeps the PR link because the row is
   // not grouped under that PR.
   assert.match(markup, />Older<\/span>/);
-  assert.match(markup, /Sherlock · /);
+  assert.match(markup, /Sherlock, <time/);
   assert.doesNotMatch(markup, /1 fix PR/);
   assert.match(markup, /Responder updates/);
   assert.match(markup, /Sherlock/);

@@ -16,7 +16,6 @@ import {
   ComposedChart,
 } from "recharts";
 import { useChartDragSelect } from "@/components/chart-drag-select";
-import { formatDisplayLabel } from "@/components/date-range-picker";
 
 export interface BuildDuration {
   id: string;
@@ -214,7 +213,7 @@ function RunTooltip({
   return (
     <div className="rounded-lg border border-zinc-200 bg-white px-3 py-2.5 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
       <p className={`font-medium ${point.failed ? "text-red-600 dark:text-red-400" : "text-emerald-600 dark:text-emerald-400"}`}>
-        {point.failed ? "Failed" : "Passed"} · {formatDuration(point.duration)}
+        {point.failed ? "Failed" : "Passed"} in {formatDuration(point.duration)}
       </p>
       <p className="mt-1 text-zinc-500 dark:text-zinc-400">{point.date}</p>
     </div>
@@ -223,8 +222,6 @@ function RunTooltip({
 
 interface BuildChartProps {
   data: BuildDuration[];
-  startDate?: string;
-  endDate?: string;
   hideOutliers?: boolean;
   /**
    * Called with a new time range when the user drags across the chart: exact
@@ -238,14 +235,11 @@ interface BuildChartProps {
 
 export function BuildChart({
   data,
-  startDate,
-  endDate,
   hideOutliers,
   onRangeSelect,
   onZoomOut,
 }: BuildChartProps) {
   const [mode, setMode] = useState<ChartMode>("runs");
-  const rangeLabel = formatDisplayLabel(startDate ?? "", endDate ?? "");
 
   const filteredData = useMemo(
     () => (hideOutliers ? data.filter((build) => !isOutlier(build)) : data),
@@ -334,7 +328,7 @@ export function BuildChart({
     return (
       <div className="rounded-lg border border-zinc-200 bg-white p-4 sm:p-5 dark:border-zinc-800 dark:bg-zinc-950">
         <h3 className="text-sm font-medium text-zinc-500 dark:text-zinc-400">
-          Build Duration · {rangeLabel}
+          Build duration
         </h3>
         <div className="flex h-[240px] items-center justify-center text-sm text-zinc-400">
           No build data
@@ -369,17 +363,16 @@ export function BuildChart({
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h3 className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-            Build Duration
+            Build duration
           </h3>
-          <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-            {rangeLabel} · {filteredData.length} builds
-            {hideOutliers && filteredData.length !== data.length && (
-              <span> ({data.length - filteredData.length} outliers hidden)</span>
-            )}
-            {onRangeSelect && (
-              <span className="hidden sm:inline"> · Drag across the chart to zoom in</span>
-            )}
+          <p className="mt-0.5 hidden text-xs text-zinc-500 sm:block dark:text-zinc-400">
+            {onRangeSelect && "Drag across the chart to zoom in"}
           </p>
+          {hideOutliers && filteredData.length !== data.length && (
+            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+              {data.length - filteredData.length} outliers hidden
+            </p>
+          )}
         </div>
         <div className="flex items-center gap-2">
           {onZoomOut && (
@@ -474,7 +467,7 @@ export function BuildChart({
               {/* Transparent base that stacks under the band so the fill spans P50–P90 */}
               <Area
                 yAxisId="duration"
-                type="monotone"
+                type="linear"
                 dataKey="bandBase"
                 stackId="p50p90"
                 stroke="none"
@@ -484,7 +477,7 @@ export function BuildChart({
               />
               <Area
                 yAxisId="duration"
-                type="monotone"
+                type="linear"
                 dataKey="band"
                 name="P50–P90 range"
                 stackId="p50p90"
@@ -495,7 +488,7 @@ export function BuildChart({
               />
               <Line
                 yAxisId="duration"
-                type="monotone"
+                type="linear"
                 dataKey="p50"
                 name="Typical (P50)"
                 stroke="#3b82f6"
@@ -506,7 +499,7 @@ export function BuildChart({
               />
               <Line
                 yAxisId="duration"
-                type="monotone"
+                type="linear"
                 dataKey="p90"
                 name="High (P90)"
                 stroke="#f59e0b"
@@ -517,7 +510,7 @@ export function BuildChart({
               />
               <Line
                 yAxisId="passRate"
-                type="monotone"
+                type="linear"
                 dataKey="passRate"
                 name="Pass rate"
                 stroke="#10b981"
