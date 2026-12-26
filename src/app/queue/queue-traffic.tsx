@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import useSWR from "swr";
+import { SegmentedControl } from "@/components/segmented-control";
 import { SearchableSelect } from "@/components/searchable-select";
 import {
   QueueActivityHeatmap,
@@ -396,21 +397,17 @@ export default function QueueTraffic() {
         />
         <div className="sm:ml-auto">
           <span className="mb-1 block text-xs font-medium text-zinc-500">
-            History
+            Time range
           </span>
-          <div className="flex gap-1 rounded-lg bg-zinc-100 p-1 dark:bg-zinc-900">
-            {RANGES.map((range) => (
-              <button
-                type="button"
-                key={range.hours}
-                aria-pressed={hours === range.hours}
-                onClick={() => navigate({ range: String(range.hours) })}
-                className={`min-h-8 rounded-md px-3 text-xs font-medium ${hours === range.hours ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-700 dark:text-white" : "text-zinc-500"}`}
-              >
-                {range.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            label="Time range"
+            value={String(hours)}
+            onChange={(value) => navigate({ range: value })}
+            options={RANGES.map((range) => ({
+              value: String(range.hours),
+              label: range.label,
+            }))}
+          />
         </div>
       </div>
 

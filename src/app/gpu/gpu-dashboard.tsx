@@ -3,6 +3,8 @@
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useState } from "react";
 import useSWR from "swr";
+import { SegmentedControl } from "@/components/segmented-control";
+import { useUrlFilters } from "@/components/use-url-filters";
 import { SearchableSelect } from "@/components/searchable-select";
 import { GpuHostTable } from "@/components/gpu-host-table";
 import type { GpuChartMode } from "@/components/gpu-util-chart";
@@ -15,6 +17,7 @@ import type {
   HostLatest,
 } from "@/lib/gpu-types";
 import { buildHostRows } from "@/lib/gpu-host-view";
+import { urlChoice } from "@/lib/url-filters";
 
 const GpuMemChart = dynamic(
   () => import("@/components/gpu-util-chart").then((module) => module.GpuMemChart),
@@ -105,11 +108,27 @@ export function GpuDashboard({
   initialLatestCheckedAt,
   initialNow,
 }: GpuDashboardProps) {
-  const [gpuTypeFilter, setGpuTypeFilter] = useState("");
-  const [hostFilter, setHostFilter] = useState("");
-  const [hours, setHours] = useState(24);
-  const [metric, setMetric] = useState<GpuMetric>("memory");
-  const [chartMode, setChartMode] = useState<GpuChartMode>("overview");
+  const [filters, setFilters] = useUrlFilters();
+  const gpuTypeFilter = filters.get("type") ?? "";
+  const hostFilter = filters.get("host") ?? "";
+  const hours =
+    HOURS_OPTIONS.find((option) => String(option.value) === filters.get("range"))
+      ?.value ?? 24;
+  const metric = urlChoice<GpuMetric>(
+    filters.get("metric"),
+    ["memory", "utilization"],
+    "memory",
+  );
+  const requestedMode = urlChoice<GpuChartMode>(
+    filters.get("chart"),
+    ["overview", "hosts", "stacked"],
+    "overview",
+  );
+  // Stacked memory has no utilization equivalent.
+  const chartMode =
+    metric === "utilization" && requestedMode === "stacked"
+      ? "overview"
+      : requestedMode;
   const [now, setNow] = useState(initialNow);
 
   useEffect(() => {
@@ -415,14 +434,14 @@ export function GpuDashboard({
               <SearchableSelect
                 label="Host"
                 value={hostFilter}
-                onChange={setHostFilter}
+                onChange={(host) => setFilters({ host: host || null })}
                 options={allHostnames}
                 allLabel="All Hosts"
               />
               <SearchableSelect
                 label="GPU Type"
                 value={gpuTypeFilter}
-                onChange={setGpuTypeFilter}
+                onChange={(type) => setFilters({ type: type || null })}
                 options={gpuTypes}
                 allLabel="All Types"
               />
@@ -431,29 +450,17 @@ export function GpuDashboard({
               <div className="mb-1 block text-xs font-medium tracking-[0.01em] text-zinc-500 dark:text-zinc-400">
                 Time Range
               </div>
-              <div className="scrollbar-hidden -mx-1 overflow-x-auto px-1">
-                <div
-                  className="flex min-w-max gap-1 rounded-md border border-zinc-200 p-0.5 dark:border-zinc-700"
-                  role="group"
-                  aria-label="GPU history time range"
-                >
-                  {HOURS_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => setHours(opt.value)}
-                      aria-pressed={hours === opt.value}
-                      className={`dashboard-control min-h-11 rounded px-3 py-2 text-sm font-medium sm:min-h-10 ${
-                        hours === opt.value
-                          ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                          : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <SegmentedControl
+                label="Time range"
+                value={String(hours)}
+                onChange={(value) =>
+                  setFilters({ range: value === "24" ? null : value })
+                }
+                options={HOURS_OPTIONS.map((option) => ({
+                  value: String(option.value),
+                  label: option.label,
+                }))}
+              />
             </div>
           </div>
         </div>
@@ -503,12 +510,13 @@ export function GpuDashboard({
                 <button
                   key={option.value}
                   type="button"
-                  onClick={() => {
-                    setMetric(option.value);
-                    if (option.value === "utilization" && chartMode === "stacked") {
-                      setChartMode("overview");
-                    }
-                  }}
+                  onClick={() =>
+                    setFilters({
+                      metric: option.value === "memory" ? null : option.value,
+                      ...(option.value === "utilization" &&
+                        chartMode === "stacked" && { chart: null }),
+                    })
+                  }
                   aria-pressed={metric === option.value}
                   className={`dashboard-control min-h-11 rounded px-3 py-2 text-sm font-medium sm:min-h-10 ${
                     metric === option.value
@@ -535,7 +543,11 @@ export function GpuDashboard({
                   <button
                     key={option.value}
                     type="button"
-                    onClick={() => setChartMode(option.value)}
+                    onClick={() =>
+                      setFilters({
+                        chart: option.value === "overview" ? null : option.value,
+                      })
+                    }
                     aria-pressed={chartMode === option.value}
                     className={`dashboard-control min-h-11 rounded px-3 py-2 text-sm font-medium sm:min-h-10 ${
                       chartMode === option.value

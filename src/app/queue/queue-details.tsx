@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import { StatCard } from "@/components/stat-card";
+import { SegmentedControl } from "@/components/segmented-control";
 import { SearchableSelect } from "@/components/searchable-select";
 import { QueueOverviewChart } from "@/components/queue-overview-chart";
 import { QueueWaitingJobs, useQueueWaitingJobs } from "@/components/queue-waiting-jobs";
@@ -259,29 +260,22 @@ export default function QueueContent() {
         <div>
           <h1 className="text-2xl font-semibold">Queue Metrics</h1>
         </div>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap items-end gap-3">
           <SearchableSelect
             label="Queue"
             value={queue}
             onChange={(nextQueue) => navigate(nextQueue, metricsHours)}
             options={metricsQueuesForFilter}
           />
-          <div className="flex gap-1 rounded-md border border-zinc-200 p-0.5 dark:border-zinc-700">
-            {METRICS_HOURS_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                onClick={() => navigate(queue, opt.value)}
-                aria-pressed={metricsHours === opt.value}
-                className={`min-h-11 min-w-11 rounded px-2 text-xs font-medium transition-colors active:scale-[0.97] sm:min-h-10 ${
-                  metricsHours === opt.value
-                    ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                    : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            label="Time range"
+            value={String(metricsHours)}
+            onChange={(hours) => navigate(queue, Number(hours))}
+            options={METRICS_HOURS_OPTIONS.map((option) => ({
+              value: String(option.value),
+              label: option.label,
+            }))}
+          />
         </div>
       </div>
 

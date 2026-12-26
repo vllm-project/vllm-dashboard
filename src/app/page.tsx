@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { Suspense, useEffect, useState, useMemo } from "react";
 import useSWR from "swr";
+import { useUrlFilters } from "@/components/use-url-filters";
 import { StatCard } from "@/components/stat-card";
 import { BuildChart, BuildDuration } from "@/components/build-chart";
 import { BuildsTable, Build } from "@/components/builds-table";
@@ -15,6 +16,7 @@ import {
   rangeEndMs,
   redTime,
 } from "@/lib/build-stats";
+import { urlDate, urlPage } from "@/lib/url-filters";
 
 const fetcher = async (url: string) => {
   const response = await fetch(url);
@@ -73,17 +75,20 @@ interface BuildGroupsResponse {
   error?: string;
 }
 
-export default function BuildsPage() {
-  const [pipeline, setPipeline] = useState("CI");
-  const [branch, setBranch] = useState("main");
-  const [startDate, setStartDate] = useState(daysAgo(14));
-  const [endDate, setEndDate] = useState(today());
-  const [page, setPage] = useState(0);
-  const [hideSoftFail, setHideSoftFail] = useState(false);
-  const [hideOptional, setHideOptional] = useState(false);
-  const [hideOutliers, setHideOutliers] = useState(false);
-  const [selectedGroups, setSelectedGroups] = useState<Set<string>>(new Set());
-  const [selectedJobs, setSelectedJobs] = useState<Set<string>>(new Set());
+function BuildsContent() {
+  const [filters, setFilters] = useUrlFilters();
+  // Fixed when the page opens, so the range does not shift at midnight.
+  const [defaultRange] = useState(() => ({ start: daysAgo(14), end: today() }));
+  const pipeline = filters.get("pipeline") ?? "CI";
+  const branch = filters.get("branch") ?? "main";
+  const startDate = urlDate(filters.get("startDate"), defaultRange.start);
+  const endDate = urlDate(filters.get("endDate"), defaultRange.end);
+  const page = urlPage(filters.get("page"), 0);
+  const hideSoftFail = filters.get("hideSoftFail") === "1";
+  const hideOptional = filters.get("hideOptional") === "1";
+  const hideOutliers = filters.get("hideOutliers") === "1";
+  const selectedGroups = useMemo(() => new Set(filters.getAll("group")), [filters]);
+  const selectedJobs = useMemo(() => new Set(filters.getAll("job")), [filters]);
   // Ranges to return to, newest last: each drag-zoom on the chart pushes the
   // range it replaced, and "Zoom out" pops one. Picking a range clears it.
   const [zoomHistory, setZoomHistory] = useState<
@@ -91,9 +96,7 @@ export default function BuildsPage() {
   >([]);
 
   function setRange(start: string, end: string) {
-    setStartDate(start);
-    setEndDate(end);
-    setPage(0);
+    setFilters({ startDate: start, endDate: end, page: null });
   }
 
   const params = new URLSearchParams();
@@ -110,7 +113,7 @@ export default function BuildsPage() {
   const queryString = params.toString();
   const apiUrl = `/api/builds?${queryString}`;
 
-  const { data: filters } = useSWR<FiltersResponse>(
+  const { data: filterOptions } = useSWR<FiltersResponse>(
     "/api/builds/filters",
     fetcher
   );
@@ -227,15 +230,15 @@ export default function BuildsPage() {
           <SearchableSelect
             label="Pipeline"
             value={pipeline}
-            onChange={(v) => { setPipeline(v); setPage(0); }}
-            options={filters?.pipelines ?? []}
+            onChange={(v) => setFilters({ pipeline: v === "CI" ? null : v, page: null })}
+            options={filterOptions?.pipelines ?? []}
             allLabel="All Pipelines"
           />
           <SearchableSelect
             label="Branch"
             value={branch}
-            onChange={(v) => { setBranch(v); setPage(0); }}
-            options={filters?.branches ?? []}
+            onChange={(v) => setFilters({ branch: v === "main" ? null : v, page: null })}
+            options={filterOptions?.branches ?? []}
             allLabel="All Branches"
           />
           <DateRangePicker
@@ -316,19 +319,14 @@ export default function BuildsPage() {
           <MultiSelect
             label="Job Groups"
             selected={selectedGroups}
-            onChange={(v) => {
-              setSelectedGroups(v);
-              setPage(0);
-              setSelectedJobs((prev) => {
-                if (v.size === 0) return prev;
-                const valid = new Set<string>();
-                for (const option of groupData?.jobOptions ?? []) {
-                  if (v.has(option.group) && prev.has(option.name)) {
-                    valid.add(option.name);
-                  }
-                }
-                return valid;
-              });
+            onChange={(groups) => {
+              const jobs =
+                groups.size === 0
+                  ? [...selectedJobs]
+                  : [...selectedJobs].filter((name) =>
+                      groups.has(jobToGroup.get(name) ?? ""),
+                    );
+              setFilters({ group: [...groups], job: jobs, page: null });
             }}
             options={allGroupNames}
             placeholder="All Groups"
@@ -337,14 +335,12 @@ export default function BuildsPage() {
             label="Jobs"
             selected={selectedJobs}
             onChange={(v) => {
-              setSelectedJobs(v);
-              setPage(0);
               const groups = new Set(selectedGroups);
               for (const name of v) {
                 const group = jobToGroup.get(name);
                 if (group) groups.add(group);
               }
-              if (groups.size !== selectedGroups.size) setSelectedGroups(groups);
+              setFilters({ group: [...groups], job: [...v], page: null });
             }}
             options={availableJobNames}
             placeholder="All Jobs"
@@ -355,7 +351,7 @@ export default function BuildsPage() {
             <input
               type="checkbox"
               checked={hideSoftFail}
-              onChange={(e) => setHideSoftFail(e.target.checked)}
+              onChange={(e) => setFilters({ hideSoftFail: e.target.checked ? "1" : null })}
               className="rounded border-zinc-300"
             />
             Hide soft fail
@@ -364,7 +360,7 @@ export default function BuildsPage() {
             <input
               type="checkbox"
               checked={hideOptional}
-              onChange={(e) => setHideOptional(e.target.checked)}
+              onChange={(e) => setFilters({ hideOptional: e.target.checked ? "1" : null })}
               className="rounded border-zinc-300"
             />
             Hide optional
@@ -373,7 +369,7 @@ export default function BuildsPage() {
             <input
               type="checkbox"
               checked={hideOutliers}
-              onChange={(e) => setHideOutliers(e.target.checked)}
+              onChange={(e) => setFilters({ hideOutliers: e.target.checked ? "1" : null })}
               className="rounded border-zinc-300"
             />
             Hide outliers (≥6h)
@@ -402,14 +398,14 @@ export default function BuildsPage() {
           </p>
           <div className="flex gap-2">
             <button
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              onClick={() => setFilters({ page: page > 1 ? String(page - 1) : null })}
               disabled={page === 0}
               className="min-h-11 rounded-md border border-zinc-200 px-3 text-sm font-medium transition-colors hover:bg-zinc-100 active:scale-[0.98] disabled:opacity-40 disabled:hover:bg-transparent sm:min-h-10 dark:border-zinc-700 dark:hover:bg-zinc-800"
             >
               Previous
             </button>
             <button
-              onClick={() => setPage((p) => p + 1)}
+              onClick={() => setFilters({ page: String(page + 1) })}
               disabled={page + 1 >= pagination.totalPages}
               className="min-h-11 rounded-md border border-zinc-200 px-3 text-sm font-medium transition-colors hover:bg-zinc-100 active:scale-[0.98] disabled:opacity-40 disabled:hover:bg-transparent sm:min-h-10 dark:border-zinc-700 dark:hover:bg-zinc-800"
             >
@@ -419,5 +415,19 @@ export default function BuildsPage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function BuildsPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex h-64 items-center justify-center text-zinc-400">
+          Loading builds...
+        </div>
+      }
+    >
+      <BuildsContent />
+    </Suspense>
   );
 }

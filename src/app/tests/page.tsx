@@ -1,8 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 
+import { SegmentedControl } from "@/components/segmented-control";
+import { useUrlFilters } from "@/components/use-url-filters";
+import { urlChoice, urlPage } from "@/lib/url-filters";
 import { groupParametrizedTests, type TestGroupRow } from "@/lib/test-groups";
 
 type Period = "1hour" | "4hours" | "1day" | "7days" | "14days" | "28days";
@@ -43,7 +46,7 @@ interface TestsResponse {
 const periods: Array<{ value: Period; label: string }> = [
   { value: "1hour", label: "1h" },
   { value: "4hours", label: "4h" },
-  { value: "1day", label: "1d" },
+  { value: "1day", label: "24h" },
   { value: "7days", label: "7d" },
   { value: "14days", label: "14d" },
   { value: "28days", label: "28d" },
@@ -499,30 +502,60 @@ function LoadingRows() {
   );
 }
 
-export default function TestsPage() {
-  const [period, setPeriod] = useState<Period>("1day");
-  const [state, setState] = useState<TestState>("all");
-  const [label, setLabel] = useState<TestLabel>("all");
-  const [sortBy, setSortBy] = useState<SortBy>("reliability");
-  const [order, setOrder] = useState<"asc" | "desc">("asc");
-  const [page, setPage] = useState(1);
-  const [query, setQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [grouped, setGrouped] = useState(true);
+function defaultOrder(sortBy: SortBy): "asc" | "desc" {
+  return sortBy === "reliability" ? "asc" : "desc";
+}
+
+function TestsContent() {
+  const [filters, setFilters] = useUrlFilters();
+  const period = urlChoice(
+    filters.get("period"),
+    periods.map((item) => item.value),
+    "1day",
+  );
+  const state = urlChoice<TestState>(
+    filters.get("state"),
+    ["all", "enabled", "muted", "skipped"],
+    "all",
+  );
+  const label = urlChoice<TestLabel>(filters.get("label"), ["all", "flaky"], "all");
+  const sortBy = urlChoice<SortBy>(filters.get("sort"), ["reliability", "duration_avg"], "reliability");
+  const order = urlChoice(
+    filters.get("order"),
+    ["asc", "desc"] as const,
+    defaultOrder(sortBy),
+  );
+  const page = urlPage(filters.get("page"), 1);
+  const search = filters.get("q") ?? "";
+  const grouped = filters.get("grouped") !== "0";
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
   const [expandedTest, setExpandedTest] = useState<string | null>(null);
 
+  const searchInput = useRef<HTMLInputElement>(null);
+  const searchTimer = useRef<number | undefined>(undefined);
+  // The last search this page wrote to the URL. Any other value came from
+  // navigation, so the search box has to follow it.
+  const writtenSearch = useRef(search);
+  useEffect(() => {
+    if (search === writtenSearch.current) return;
+    writtenSearch.current = search;
+    window.clearTimeout(searchTimer.current);
+    if (searchInput.current) searchInput.current.value = search;
+  }, [search]);
+  useEffect(() => () => window.clearTimeout(searchTimer.current), []);
+
   // Debounce the search box before hitting the server-side search.
   // A new search starts back on page one with everything collapsed.
-  useEffect(() => {
-    const handle = setTimeout(() => {
-      setDebouncedQuery(query.trim());
-      setPage(1);
-      setExpandedGroup(null);
-      setExpandedTest(null);
+  function changeSearch(value: string) {
+    window.clearTimeout(searchTimer.current);
+    searchTimer.current = window.setTimeout(() => {
+      const next = value.trim();
+      if (next === writtenSearch.current) return;
+      writtenSearch.current = next;
+      setFilters({ q: next || null, page: null });
+      collapseAll();
     }, 300);
-    return () => clearTimeout(handle);
-  }, [query]);
+  }
 
   function collapseAll() {
     setExpandedGroup(null);
@@ -537,7 +570,7 @@ export default function TestsPage() {
   });
   if (state !== "all") params.set("state", state);
   if (label !== "all") params.set("label", label);
-  if (debouncedQuery) params.set("q", debouncedQuery);
+  if (search) params.set("q", search);
 
   const { data, error, isLoading, isValidating } = useSWR<TestsResponse>(
     `/api/tests?${params.toString()}`,
@@ -549,19 +582,18 @@ export default function TestsPage() {
   const groups = useMemo(() => groupParametrizedTests(tests), [tests]);
 
   function changePeriod(next: Period) {
-    setPeriod(next);
-    setPage(1);
+    setFilters({ period: next === "1day" ? null : next, page: null });
     collapseAll();
   }
 
   function changeSort(next: SortBy) {
-    if (sortBy === next) {
-      setOrder((current) => (current === "asc" ? "desc" : "asc"));
-    } else {
-      setSortBy(next);
-      setOrder(next === "reliability" ? "asc" : "desc");
-    }
-    setPage(1);
+    const nextOrder =
+      sortBy !== next ? defaultOrder(next) : order === "asc" ? "desc" : "asc";
+    setFilters({
+      sort: next === "reliability" ? null : next,
+      order: nextOrder === defaultOrder(next) ? null : nextOrder,
+      page: null,
+    });
     collapseAll();
   }
 
@@ -575,23 +607,12 @@ export default function TestsPage() {
         <div>
           <h1 className="text-2xl font-semibold">Tests</h1>
         </div>
-        <div className="inline-flex w-fit rounded-lg border border-zinc-200 bg-white p-1 shadow-sm dark:border-zinc-800 dark:bg-zinc-950" aria-label="History window">
-          {periods.map((item) => (
-            <button
-              key={item.value}
-              type="button"
-              aria-pressed={period === item.value}
-              onClick={() => changePeriod(item.value)}
-              className={`dashboard-control min-h-9 min-w-10 rounded-md px-2.5 text-sm font-medium tabular-nums sm:min-w-11 ${
-                period === item.value
-                  ? "bg-blue-50 text-blue-700 shadow-sm ring-1 ring-blue-100 dark:bg-blue-500/15 dark:text-blue-300 dark:ring-blue-400/20"
-                  : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          label="Time range"
+          value={period}
+          options={periods}
+          onChange={changePeriod}
+        />
       </header>
 
       <section className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-950">
@@ -602,8 +623,8 @@ export default function TestsPage() {
               id="test-state"
               value={state}
               onChange={(event) => {
-                setState(event.target.value as TestState);
-                setPage(1);
+                const next = event.target.value;
+                setFilters({ state: next === "all" ? null : next, page: null });
                 collapseAll();
               }}
               className="dashboard-control min-h-10 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
@@ -618,8 +639,8 @@ export default function TestsPage() {
               id="test-label"
               value={label}
               onChange={(event) => {
-                setLabel(event.target.value as TestLabel);
-                setPage(1);
+                const next = event.target.value;
+                setFilters({ label: next === "all" ? null : next, page: null });
                 collapseAll();
               }}
               className="dashboard-control min-h-10 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
@@ -632,7 +653,7 @@ export default function TestsPage() {
               aria-pressed={grouped}
               title="Collapse parametrized variants (test_foo[...]) into one row per test"
               onClick={() => {
-                setGrouped((value) => !value);
+                setFilters({ grouped: grouped ? "0" : null });
                 collapseAll();
               }}
               className="dashboard-control min-h-10 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
@@ -647,8 +668,9 @@ export default function TestsPage() {
             </span>
             <input
               type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              ref={searchInput}
+              defaultValue={search}
+              onChange={(event) => changeSearch(event.target.value)}
               placeholder="Search tests"
               className="dashboard-control min-h-10 w-full rounded-md border border-zinc-200 bg-white py-2 pl-9 pr-3 text-sm shadow-sm placeholder:text-zinc-400 dark:border-zinc-700 dark:bg-zinc-900"
             />
@@ -756,7 +778,7 @@ export default function TestsPage() {
                 <div>
                   <h2 className="text-sm font-semibold">No tests match this view</h2>
                   <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
-                    {debouncedQuery ? "Clear the search or change the filters." : "Try a longer history window or another filter."}
+                    {search ? "Clear the search or change the filters." : "Try a longer history window or another filter."}
                   </p>
                 </div>
               </div>
@@ -765,9 +787,9 @@ export default function TestsPage() {
             <footer className="flex flex-col gap-3 border-t border-zinc-200 px-5 py-4 text-sm dark:border-zinc-800 sm:flex-row sm:items-center sm:justify-between sm:px-7">
               <p className="text-zinc-500 dark:text-zinc-400">
                 {data?.tests.length ? `Tests ${firstItem.toLocaleString()}–${lastItem.toLocaleString()}` : "No tests"}
-                {debouncedQuery && data?.pagination.totalMatches != null &&
+                {search && data?.pagination.totalMatches != null &&
                   `, ${data.pagination.totalMatches.toLocaleString()} match${data.pagination.totalMatches === 1 ? "" : "es"}`}
-                {debouncedQuery && data?.pagination.truncated &&
+                {search && data?.pagination.truncated &&
                   ", search covers the first 1,000 tests in this view"}
                 {grouped && data?.pagination.hasNext &&
                   ", parametrized groups may continue on the next page"}
@@ -777,7 +799,7 @@ export default function TestsPage() {
                 <button
                   type="button"
                   disabled={page === 1}
-                  onClick={() => { setPage((value) => Math.max(1, value - 1)); collapseAll(); }}
+                  onClick={() => { setFilters({ page: page > 2 ? String(page - 1) : null }); collapseAll(); }}
                   className="dashboard-control min-h-10 rounded-md border border-zinc-200 bg-white px-3 font-medium shadow-sm hover:border-zinc-300 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:border-zinc-600"
                 >
                   Previous
@@ -785,7 +807,7 @@ export default function TestsPage() {
                 <button
                   type="button"
                   disabled={!data?.pagination.hasNext}
-                  onClick={() => { setPage((value) => value + 1); collapseAll(); }}
+                  onClick={() => { setFilters({ page: String(page + 1) }); collapseAll(); }}
                   className="dashboard-control min-h-10 rounded-md border border-zinc-200 bg-white px-3 font-medium shadow-sm hover:border-zinc-300 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:border-zinc-600"
                 >
                   Next
@@ -796,5 +818,13 @@ export default function TestsPage() {
         )}
       </section>
     </div>
+  );
+}
+
+export default function TestsPage() {
+  return (
+    <Suspense fallback={<LoadingRows />}>
+      <TestsContent />
+    </Suspense>
   );
 }
