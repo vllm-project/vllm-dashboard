@@ -193,12 +193,25 @@ Where the rule text left a choice, the code reads it as follows.
   ran.
 - **A pass** is taken from a Buildkite pass check of the build when one was
   read, each job by its latest attempt (attempts with `retried` are
-  skipped). Without a check the ledger knows only failed jobs, so it gives
-  a pass only for a label with no shard part, only on a good evaluation,
-  and only when no job of the group on that build stands failed.
-- **Pass checks** are asked for only where the ledger cannot decide: a
-  passed shard of a group with a failure after its last pass, or a main
-  failure after main's last pass (section 11 #3b). A request is kept in rule
+  skipped), also for a group whose failure is not settled yet. Without a
+  check it comes from pass spans: a label with no shard part when its job
+  passed, a `Shard k/N` group once all N shards of the build passed
+  (shards read so far wait 2 hours for the rest); only on a good
+  evaluation (a pass read on another waits up to 2 hours for the next good
+  one), and only when no job of the group on that build stands failed
+  (several parallel jobs with one label count as one job, and a failed
+  one Buildkite shows as not retried stands failed). A label like
+  "Shard 2" without its total still needs a check.
+- **The pass memory** keeps each group's newest pass and newest main pass
+  of the look-back from those spans, for every group, failing or not. A
+  group with a failure stores both, so a pass seen before its failure
+  settled still ends a count, and K's and R's "Last pass" and "Main's last
+  pass" name the real ones. The memory starts empty: until it is 96 hours
+  old, "none" reads "none since <when it began>".
+- **Pass checks** are asked for a passed shard of a group with a failure
+  after its last pass, or a main failure after main's last pass (section
+  11 #3b); the shards' spans usually decide first, and a build whose
+  groups all have a pass stored is no longer asked for. A request is kept in rule
   memory until a check of that build is read or it leaves the 96 hours,
   main builds first, then the longest waiting, at most 30 per evaluation; a
   check over the point budget waits for the next evaluation. A pass span

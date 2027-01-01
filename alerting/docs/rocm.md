@@ -237,19 +237,16 @@ with `retry` linked to the passing retry). For example:
   · <main build 113163> · never started: exit -1, STACK_ERROR after 1 min · pods cannot pull their
   images (...): `The following containers could not be created ...` · recovered by <retry> at 19:28 UTC
 18:39 *Count* · :amd: (MI355 DPX) V1 Executor + Worker · MI355 DPX · failed its tests on 3 pull
-  requests or main builds since its last pass · <build 113236> (<PR #65880>), <main build 113237>,
-  <build 113235> (<PR #77578>) · newest: exit 1 after 14 min · `failed: tests/v1/worker/
-  test_late_interaction_runner.py::test_score_flash_matches_fp64_oracle - KeyError: torch.float64`
+  requests or main builds since <main build 113234> passed it at 17:28 UTC · <build 113236>
+  (<PR #65880>), <main build 113237>, <build 113235> (<PR #77578>) · newest: exit 1 after 14 min
+  · `failed: tests/v1/worker/test_late_interaction_runner.py::test_score_flash_matches_fp64_oracle
+  - KeyError: torch.float64`
 ```
 
-The *Count* line names no pass, because the newest recorded pass can be
-hours older than the real one, or missing. A group's passes are recorded
-only while it has a failure in the look-back. A sharded group's
-(`Shard k/N`) are recorded only through pass checks, which are asked for
-only until a pass follows its newest failure (after a main failure, until
-a main pass does). The count is the same either way, since no failure
-falls between those passes. Without a recorded pass the line says the
-count covers the look-back (96 h) at most.
+The *Count* line names the group's last pass, and main's when the last was
+not on main (docs/rocm-rules.md, "A pass" and "The pass memory"). With no
+pass in the look-back it says so; while the pass memory is younger than
+the look-back it says "since its last pass (96 h at most)" instead.
 
 The log line read for a job without a known infrastructure line is, in
 this order: a supporting line whose fields agree with the job (then the

@@ -132,11 +132,25 @@ def _checks_memory(episodes: Sequence[EpisodeRow]) -> tuple[dict[str, Any], dict
     )
 
 
+def _pass_memory(episodes: Sequence[EpisodeRow]) -> dict[str, Any]:
+    """The pass spans remembered in the checks episode (`facts.remember_passes`)."""
+    ep = next(
+        (e for e in episodes if e.rule == "T" and e.subject == "checks" and e.status == "open"),
+        None,
+    )
+    details = ep.details if ep is not None else {}
+    memory = details.get("passes")
+    return copy.deepcopy(dict(memory)) if isinstance(memory, dict) else {}
+
+
 def _checks_wanted(
     state: EngineState, passes: Sequence[JobAttempt], checked: Mapping[str, Any]
 ) -> dict[str, dict[str, Any]]:
     """Builds to check: a passed shard of a group whose count or main streak
-    is open. A label without a shard part is decided by the ledger."""
+    is open. A label without a shard part is decided by its pass span, and a
+    `Shard k/N` group usually by its shards' spans first (`remember_passes`);
+    the check stays for the rest ("Shard 2" without a total, a span not
+    read)."""
     groups = _check_groups(state)
     stored = {(g.grp, g.build_number) for g in state.group_results if g.result == "passed"}
     out: dict[str, dict[str, Any]] = {}
@@ -244,6 +258,8 @@ class Recorded:
     results: dict[str, list[facts.Result]]
     group_rows: list[GroupResultRow]
     perf_jobs: dict[tuple[int, str], facts.Job]
+    # `facts.remember_passes`, kept in the checks episode.
+    pass_memory: dict[str, Any]
 
     def split(self) -> tuple[dict[str, AttemptRow], dict[str, AttemptRow]]:
         """ci's rows and the perf-eval pools' rows."""
@@ -345,8 +361,22 @@ class RocmRules:
         relevant = {f.grp for f in group_failures.values()} | {
             g.grp for g in ev.state.group_results if g.result == "failed"
         }
+        # Every other group with a row in the ledger (a failure whose log or
+        # retry is not settled yet, among others): a pass check answered now
+        # still counts for them.
+        pending = frozenset(r.grp for r in rows.values() if not config.is_perf(r.pool)) - relevant
         checks = {c.build_number: c for c in ev.obs.pass_checks}
-        passes = facts.pass_results(ev.obs, jobs, relevant, checks, ledger=ev.good)
+        memory, complete = facts.remember_passes(
+            _pass_memory(ev.state.episodes), ev.obs.passes, ev.now, ev.cfg.lookback, good=ev.good
+        )
+        # A pass already stored keeps its row unless this one is newer (a
+        # later retry of the build passed).
+        seen = [
+            p
+            for p in [*complete, *facts.newest_passes(memory["newest"], relevant)]
+            if (old := stored.get((p.grp, p.build_number, "passed"))) is None or old.at < p.at
+        ]
+        passes = facts.pass_results(ev.obs, jobs, relevant, checks, ledger=ev.good, pending=pending, seen=seen)
         new_rows = [
             r
             for r in [*facts.failure_rows(group_failures.values()), *passes]
@@ -365,6 +395,7 @@ class RocmRules:
             results=dict(results),
             group_rows=new_rows,
             perf_jobs=perf_jobs,
+            pass_memory=memory,
         )
         self._cache = (ev, recorded)
         return recorded
@@ -387,7 +418,8 @@ class RocmRules:
     def _checks(self, ev: Evaluation) -> EpisodeRow:
         """Every evaluation: drop the pass checks read, remember the pass
         spans they covered, count the failed tries of the others, and keep
-        asking for them until they leave the look-back."""
+        asking for them until they leave the look-back; and keep the pass
+        memory of `facts.remember_passes`."""
         now = ev.now
         pending, checked = _checks_memory(ev.state.episodes)
         answered = {str(c.build_number) for c in ev.obs.pass_checks}
@@ -405,10 +437,19 @@ class RocmRules:
             if build != health.name and not health.ok and isinstance(entry, dict):
                 entry["failed"] = _tries_failed(entry) + 1
         horizon = now - ev.cfg.lookback
+        # A build whose groups all have a pass stored (from its pass spans)
+        # needs no check.
+        have_pass = {
+            (g.grp, g.build_number)
+            for g in (*ev.state.group_results, *self._record(ev).group_rows)
+            if g.result == "passed"
+        }
         pending = {
             b: e
             for b, e in pending.items()
-            if isinstance(e, dict) and (parse(e.get("at")) or now) >= horizon
+            if isinstance(e, dict)
+            and (parse(e.get("at")) or now) >= horizon
+            and not (b.isdigit() and e.get("groups") and all((str(g), int(b)) in have_pass for g in e["groups"]))
         }
         checked = {
             u: t for u, t in checked.items() if (parse(t) or now) >= now - _CHECKED_KEEP
@@ -417,7 +458,10 @@ class RocmRules:
             (e for e in ev.state.episodes if e.rule == "T" and e.subject == "checks" and e.status == "open"),
             EpisodeRow("T:checks", "T", "checks", "open", now, now),
         )
-        return replace(ep, details={"pending": pending, "checked": checked}, last_evidence_at=now)
+        passes = self._record(ev).pass_memory
+        return replace(
+            ep, details={"pending": pending, "checked": checked, "passes": passes}, last_evidence_at=now
+        )
 
     def _monitor(
         self, ev: Evaluation, rec: Recorded
@@ -559,6 +603,7 @@ class RocmRules:
             unreadable_checks=unreadable_checks(ev.state.episodes),
             perf_rows=perf_rows,
             perf_jobs=rec.perf_jobs,
+            passes_since=parse(rec.pass_memory.get("since")),
         )
         remember_retries(ctx)
         found = self.findings(ctx)

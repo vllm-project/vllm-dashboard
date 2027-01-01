@@ -64,6 +64,9 @@ class Context:
     # (with its pods lines) and U read both (`all_rows`, `job_of`).
     perf_rows: Mapping[str, AttemptRow] = field(default_factory=dict)
     perf_jobs: Mapping[tuple[int, str], Job] = field(default_factory=dict)
+    # When the pass memory began (`facts.remember_passes`): before then no
+    # pass was seen, so "none" can only be said since then.
+    passes_since: datetime | None = None
 
     def check_lines(self, grp: str) -> list[Line]:
         return [
@@ -376,6 +379,7 @@ def remember_retries(ctx: Context) -> dict[str, Any]:
                 r
                 for r in by_job.get((passed.build_number, passed.label), ())
                 if r.attempt.finished_at is not None and r.attempt.finished_at <= passed.finished_at
+                and r.attempt.retried is not False
             ]
             target = max(earlier, key=lambda r: (r.attempt.finished_at or EPOCH, r.job_uuid), default=None)
         # Only the pass that recovered it (`facts.annotate` keeps the first).

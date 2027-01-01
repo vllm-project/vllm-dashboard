@@ -47,6 +47,23 @@ def _amd_cpu(results: list[Result]) -> bool:
     return any(r.failure is not None and r.failure.amd_cpu for r in results)
 
 
+def _pass_link(r: Result) -> BuildLink:
+    return BuildLink(r.build_number, f"{'main build' if r.is_main else 'build'} {r.build_number}")
+
+
+def _no_pass(ctx: Context) -> str:
+    """No pass remembered: in the look-back, or since the memory began."""
+    since = ctx.passes_since
+    if since is not None and since > ctx.now - ctx.p.look_back:
+        return f"none since {hhmm(since)}"
+    return "none in the look-back"
+
+
+def _pass_words(r: Result | None, ctx: Context) -> tuple[str | BuildLink, ...]:
+    """`main build 113234 at 12-26 17:28`, linked, or why there is none."""
+    return (_pass_link(r), f" at {hhmm(r.at)}") if r is not None else (_no_pass(ctx),)
+
+
 def _jobs(failures: list[Result]) -> list[Job]:
     return [job for r in failures if r.failure for job in r.failure.jobs]
 
@@ -142,21 +159,11 @@ def k_findings(ctx: Context) -> list[Finding]:
                 + (f"; {nxt[1]} needs {nxt[0] - count} more" if nxt else "")
             )
         )
-        lines.append(
-            text(
-                "Last pass: "
-                + (f"build {last_pass.build_number} at {hhmm(last_pass.at)}" if last_pass else "none in the look-back")
-            )
-        )
+        lines.append(text("Last pass: ", *_pass_words(last_pass, ctx)))
+        main_pass = last_main_pass(results, now)
         if not amd_cpu:
-            main_pass = last_main_pass(results, now)
-            lines.append(
-                text(
-                    "Main's last pass: "
-                    + (f"build {main_pass.build_number} at {hhmm(main_pass.at)}" if main_pass else "none in the look-back")
-                    + (f"; red on main since {hhmm(_red_since(results, now, ctx))}" if red else "")
-                )
-            )
+            red_words = (f"; red on main since {hhmm(_red_since(results, now, ctx))}",) if red else ()
+            lines.append(text("Main's last pass: ", *_pass_words(main_pass, ctx), *red_words))
             hint = look_hint(reversed(_jobs(window)))
             if hint:
                 lines.append(text(f"Look at: {hint}"))
@@ -189,30 +196,43 @@ def k_findings(ctx: Context) -> list[Finding]:
                 notes=notes,
                 streak=streak_id,
                 details={"main_seen": main_seen, "count": count, "amd_cpu": amd_cpu},
-                count_line=_count_line(
-                    name, count, window, amd_cpu=amd_cpu, look_back=None if last_pass else p.look_back
-                ),
+                count_line=_count_line(ctx, name, count, window, last_pass, main_pass, amd_cpu=amd_cpu),
             )
         )
     return out
 
 
 def _count_line(
-    name: str, count: int, window: list[Result], *, amd_cpu: bool, look_back: timedelta | None
+    ctx: Context,
+    name: str,
+    count: int,
+    window: list[Result],
+    last_pass: Result | None,
+    main_pass: Result | None,
+    *,
+    amd_cpu: bool,
 ) -> Line:
-    """Rule K's P2 line: the group, the count since its last pass, links
-    to the newest failed jobs, and what the newest one ended with. It names
-    no pass, as the newest recorded one can be hours older than the real
-    one (docs/rocm.md, "The daily message"). `look_back` when no pass is
-    recorded: the count then stops there."""
+    """Rule K's P2 line: the group, the count since its last pass (linked,
+    with main's when the last was not on main), links to the newest failed
+    jobs, and what the newest one ended with."""
     hits = [job.hit or job.rows[-1] for job in _jobs(window)]
     newest = hits[-1] if hits else None
-    bound = f" ({int(look_back.total_seconds() // 3600)} h at most)" if look_back else ""
+    ref = newest.attempt.finished_at if newest else ctx.now
+    what = f"failed {'' if amd_cpu else 'its tests '}on {count} pull requests or main builds"
+    if last_pass is not None:
+        since = text(f"{what} since ", _pass_link(last_pass), f" passed it at {utc(last_pass.at, ref)}")
+        if main_pass is not None and not last_pass.is_main:
+            since = (*since, Text("; main last passed it on "), _pass_link(main_pass), Text(f" at {utc(main_pass.at, ref)}"))
+    elif _no_pass(ctx) == "none in the look-back":
+        since = text(f"{what}, with no pass in the last {int(ctx.p.look_back.total_seconds() // 3600)} h")
+    else:
+        # The pass memory is younger than the look-back: a pass may be older.
+        since = text(f"{what} since its last pass ({int(ctx.p.look_back.total_seconds() // 3600)} h at most)")
     return daily(
         "Count",
         clip(name),
         _pool(hits),
-        f"failed {'' if amd_cpu else 'its tests '}on {count} pull requests or main builds since its last pass{bound}",
+        since,
         job_refs(hits),
         text(f"newest: {ended(newest.attempt)}") if newest else None,
         read_line(newest) if newest else None,
@@ -292,7 +312,7 @@ def f_findings(ctx: Context, wide: frozenset[int]) -> list[Finding]:
             text("Newest failure: ", *job_line(_jobs(fails)[-1])) if _jobs(fails) else text("No failure in the last 24 h."),
             text(
                 f"Failed its tests on {plural(len(units), 'pull request or main build', 'pull requests or main builds')}"
-                f" ({plural(len(mains), 'main build')}) in the last 24 h; main passed it {main_passes} times in between."
+                f" ({plural(len(mains), 'main build')}) in the last 24 h; main passed it {plural(main_passes, 'time')} in between."
             ),
         ]
         hint = look_hint(reversed(_jobs(fails)))
@@ -353,8 +373,8 @@ def r_findings(ctx: Context) -> list[Finding]:
             text(
                 f"{plural(len(run), 'main build')} in a row failed its tests"
                 + (f", red on main since {hhmm(run[0].at)}" if run else "")
-                + "; main's last pass: "
-                + (f"build {last_pass.build_number} at {hhmm(last_pass.at)}" if last_pass else "none in the look-back")
+                + "; main's last pass: ",
+                *_pass_words(last_pass, ctx),
             )
         ]
         if run:

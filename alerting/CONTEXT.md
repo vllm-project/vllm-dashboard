@@ -161,6 +161,14 @@ from the job's own retry rules. A job whose automatic retry passed is
 recovered by retry; a pass after a manual retry is not.
 _Avoid_: Hard failure, final failure
 
+**Group Pass**:
+A build on which every job of a ROCm Group finished and none stands failed:
+from a pass check, or from pass spans (the group's job passed, or all N
+shards of a `Shard k/N` group did) when no job of the group on the build
+stands failed. The pass memory keeps each group's newest Group Pass and
+newest main one, so messages name the real last pass.
+_Avoid_: Green build, passing shard
+
 **ROCm Incident**:
 Jobs whose logs or fields show one infrastructure class (credentials,
 Docker Hub, DNS, hardware, pods, Hugging Face) on one thread key, with gaps

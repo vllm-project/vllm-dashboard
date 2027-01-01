@@ -119,11 +119,14 @@ def test_a_pass_on_any_branch_resets_the_count() -> None:
     w.add(fail(T + m(30), unit=2), fail(T + m(40), unit=3))
     run(w, 2)
     assert w.day_lines() == []
-    # Three more after the pass: counted since it, with no 96 h bound.
+    # Three more after the pass: counted since it, which the line names.
     w.add(fail(T + h(2) + m(10), unit=4))
     run(w, 3)
-    [line] = w.day_lines()
-    assert " · failed its tests on 3 pull requests or main builds since its last pass · " in line
+    [line] = w.day_mrkdwn()
+    assert (
+        f" · failed its tests on 3 pull requests or main builds since <{BK}/555|build 555> passed it at 00:26 UTC · "
+        in line
+    )
 
 
 def test_a_failed_build_counts_for_96_hours() -> None:
@@ -499,7 +502,9 @@ def test_a_pass_check_where_every_shard_passed_resets_red_on_main() -> None:
     assert not any("red on main" in s[5] for s in w.slack())
 
 
-def test_a_ledger_pass_seen_on_a_bad_evaluation_is_not_stored() -> None:
+def test_a_pass_seen_on_a_bad_evaluation_is_stored_by_the_next_good_one() -> None:
+    """A bad evaluation's ledger may miss rows, so it stores no pass; the
+    span is read only once, so the pass waits for the next good one."""
     w = World(T)
     f = fail(T + m(10))
     w.add(f)
@@ -511,7 +516,10 @@ def test_a_ledger_pass_seen_on_a_bad_evaluation_is_not_stored() -> None:
     w.bad = False
     w.passes.append(passed(f, T + m(26), build=f.build_number + 2))
     w.run(T + m(28))
-    assert [g.build_number for g in w.state.group_results if g.result == "passed"] == [f.build_number + 2]
+    assert [g.build_number for g in w.state.group_results if g.result == "passed"] == [
+        f.build_number + 1,
+        f.build_number + 2,
+    ]
 
 
 def _red_on_main_with_a_sharded_main_pass(w: World, noise: int) -> None:
@@ -596,6 +604,21 @@ def test_a_pass_check_that_keeps_failing_stops_being_required_after_3_tries() ->
 
 
 def test_a_pass_check_that_keeps_failing_is_named_in_the_group_ledger() -> None:
+    """Only a check can tell whether main build 400001 passed the group:
+    one of its two shards' spans was never read."""
+    w = World(T, followups=True, failing_checks={400001})
+    w.add(job(T + m(10), group=SHARD.format(1), build=400000, step_key="lora"))
+    w.passes.append(passed(job(T + h(1), group=SHARD.format(1), build=400001, step_key="lora"), T + h(1) + m(1)))
+    w.add(job(T + h(2), group=SHARD.format(1), build=400002, step_key="lora"))
+    w.add(job(T + h(3), group=SHARD.format(1), build=400003, step_key="lora"))
+    run(w, 4)
+    red = [a for _, a in w.actions if "red on main" in a.message.title]
+    assert red and "Pass check of build 400001 failed to load" in str(red[0].message.lines)
+
+
+def test_a_sharded_pass_is_known_from_its_shards_spans_when_its_check_fails() -> None:
+    """Both shards of main build 400001 passed: that is the group's pass, so
+    main is not red three builds in a row, though the check never loads."""
     w = World(T, followups=True, failing_checks={400001})
     w.add(job(T + m(10), group=SHARD.format(1), build=400000, step_key="lora"))
     for k in (1, 2):
@@ -603,8 +626,8 @@ def test_a_pass_check_that_keeps_failing_is_named_in_the_group_ledger() -> None:
     w.add(job(T + h(2), group=SHARD.format(1), build=400002, step_key="lora"))
     w.add(job(T + h(3), group=SHARD.format(1), build=400003, step_key="lora"))
     run(w, 4)
-    red = [a for _, a in w.actions if "red on main" in a.message.title]
-    assert red and "Pass check of build 400001 failed to load" in str(red[0].message.lines)
+    assert not [a for _, a in w.actions if "red on main" in a.message.title]
+    assert [(g.build_number, g.is_main) for g in w.state.group_results if g.result == "passed"] == [(400001, True)]
 
 
 def test_a_main_failure_after_mains_last_pass_asks_for_a_sharded_main_check() -> None:
@@ -634,6 +657,196 @@ def test_r_ends_when_its_last_main_failure_leaves_the_look_back() -> None:
     tests = [s for s in w.slack() if s[2] == "tests"]
     assert tests[0][:5] == ("11-02 03:01", "post", "tests", "", "P1")
     assert tests[-1][:2] == ("11-02 09:33", "reply") and "96 h without a main failure" in tests[-1][5]
+
+
+# ---------------------------------------------------------------------------
+# Passes from pass spans (facts.remember_passes)
+# ---------------------------------------------------------------------------
+
+
+def _shards_pass(w: World, when, build: int, unit: int | None = None) -> None:  # type: ignore[no-untyped-def]
+    for k in (1, 2):
+        shard = job(when, group=SHARD.format(k), build=build, step_key="lora",
+                    branch=pr_branch(unit) if unit else "main", pr=90000 + unit if unit else None)
+        w.passes.append(passed(shard, when))
+
+
+def _shard_fails(when, build: int, unit: int | None = None):  # type: ignore[no-untyped-def]
+    return job(when, group=SHARD.format(2), build=build, step_key="lora",
+               branch=pr_branch(unit) if unit else "main", pr=90000 + unit if unit else None)
+
+
+def _root_lines(w: World, rule_title: str) -> list[str]:
+    root = next(a for _, a in w.actions if isinstance(a, Post) and rule_title in a.message.title)
+    return [render.plain(line) for line in root.message.lines]
+
+
+def test_a_sharded_groups_thread_names_its_newest_pass_and_mains() -> None:
+    """Every pass of a `Shard k/N` group counts once all N shards passed,
+    not only the first pass a check found after a failure."""
+    w = World(T, followups=True)
+    w.add(_shard_fails(T + m(10), 500001, unit=1))
+    _shards_pass(w, T + h(1), 500002)
+    _shards_pass(w, T + h(3), 500003)
+    _shards_pass(w, T + h(4), 500004, unit=9)
+    w.add(*(_shard_fails(T + h(5) + m(10 * i), 500011 + i, unit=2 + i) for i in range(5)))
+    run(w, 7)
+    lines = _root_lines(w, "failed its tests on 5")
+    assert "Last pass: build 500004 at 11-02 04:01" in lines
+    assert "Main's last pass: main build 500003 at 11-02 03:01" in lines
+
+
+def test_a_pass_before_a_groups_first_failure_is_its_last_pass() -> None:
+    """The group had no failure when main passed it, so that pass was not
+    stored then; the thread still names it, and the Count line too."""
+    w = World(T)
+    w.passes.append(passed(fail(T + h(1)), T + h(1)))
+    w.add(*(fail(T + h(2) + m(10 * i), unit=1 + i) for i in range(5)))
+    run(w, 4)
+    lines = _root_lines(w, "failed its tests on 5")
+    assert any(line.startswith("Last pass: main build ") and line.endswith(" at 11-02 01:01") for line in lines)
+    assert "since main build" in w.day_lines()[0]
+
+
+def test_a_pass_read_before_its_groups_failure_settles_still_counts() -> None:
+    """Pull request 6 fails at 00:11, but its log cannot be read yet; main
+    passes the group at 00:12. Once the failure settles, that pass ends its
+    count, so two later failures are a count of 2: no Count line."""
+    w = World(T, followups=True, reread=True)
+    first = _shard_fails(T + m(10), 700301, unit=6)
+    w.add(first)
+    w.unreadable.add(first.job_uuid)
+    _shards_pass(w, T + m(11), 700302)
+    w.add(_shard_fails(T + m(30), 700303, unit=7), _shard_fails(T + m(50), 700304, unit=8))
+    w.run(T + m(12))
+    w.unreadable.clear()
+    run(w, 2)
+    assert w.day_lines() == []
+
+
+def test_f_counts_every_main_pass_of_a_sharded_group() -> None:
+    w = World(T, followups=True)
+    for i, (hour, unit) in enumerate(((0, 1), (3, None), (5, 2), (8, None), (10, 3))):
+        w.add(_shard_fails(T + h(hour) + m(10), 600101 + 10 * i, unit=unit))
+    for i, hour in enumerate((1, 2, 4, 6, 7, 9)):
+        _shards_pass(w, T + h(hour) + m(20), 600200 + i)
+    run(w, 11)
+    root = _root_lines(w, "failing often")
+    assert any("main passed it 6 times in between" in line for line in root)
+
+
+def test_a_thread_says_since_when_no_pass_was_seen_while_the_memory_is_new() -> None:
+    w = World(T)
+    w.add(*(fail(T + m(10 + 10 * i), unit=1 + i) for i in range(5)))
+    run(w, 2)
+    assert "Last pass: none since 11-02 00:01" in _root_lines(w, "failed its tests on 5")
+
+
+def test_the_pass_memory_completes_a_build_only_when_every_shard_passed() -> None:
+    from alerting.rocm.facts import SHARDS_KEEP, remember_passes
+
+    def span(label: str, minute: int):  # type: ignore[no-untyped-def]
+        return passed(job(T, group=label, build=800001, step_key="lora"), T + m(minute))
+
+    memory, done = remember_passes({}, [span(SHARD.format(1), 1)], T + m(2), h(96), good=True)
+    assert done == [] and list(memory["seen"]) == [f"{GROUP}|800001"]
+    memory, done = remember_passes(memory, [span(SHARD.format(2), 3), span(f"{GROUP} Shard 3", 3)], T + m(4), h(96), good=False)
+    assert [(p.build_number, p.at) for p in done] == [(800001, T + m(3))] and memory["seen"]
+    memory, done = remember_passes(memory, [], T + m(6), h(96), good=True)
+    assert len(done) == 1 and memory["seen"] == {}
+    assert memory["newest"][GROUP] == {"pass": [800001, (T + m(3)).isoformat(), "main:800001"], "main": [800001, (T + m(3)).isoformat(), "main:800001"]}
+    # The span read overlaps the last one: a shard of a build taken is skipped.
+    memory, done = remember_passes(memory, [span(SHARD.format(2), 3)], T + m(8), h(96), good=True)
+    assert done == [] and memory["seen"] == {}
+    # A lone shard waits SHARDS_KEEP from when it was read.
+    lone = passed(job(T, group=SHARD.format(1), build=800002, step_key="lora"), T + m(9))
+    memory, _ = remember_passes(memory, [lone], T + m(10), h(96), good=True)
+    memory, _ = remember_passes(memory, [], T + m(10) + SHARDS_KEEP + m(1), h(96), good=True)
+    assert memory["seen"] == {}
+
+
+def test_a_catch_up_read_of_old_passes_still_counts_them() -> None:
+    """After an outage the first read holds hours of spans: passes are taken
+    however old (within the look-back), and a new memory begins at the
+    oldest one it read."""
+    from alerting.rocm.facts import remember_passes
+
+    old = [
+        passed(fail(T), T - h(7)),
+        *(passed(job(T, group=SHARD.format(k), build=800003, step_key="lora"), T - h(7) + m(k)) for k in (1, 2)),
+    ]
+    memory, done = remember_passes({}, old, T, h(96), good=True)
+    assert sorted(p.at for p in done) == [T - h(7), T - h(7) + m(2)]
+    assert memory["since"] == (T - h(7)).isoformat()
+    assert memory["newest"][GROUP]["pass"][1] == (T - h(7) + m(2)).isoformat()
+
+
+def test_a_later_retry_that_passes_moves_the_builds_pass() -> None:
+    """Main build 800001 passes at 01:01, a manual retry fails at 02:01 and
+    the next passes at 03:01: the build's pass is at 03:01, so the failure
+    in between is no red on main."""
+    w = World(T, followups=True)
+    w.add(fail(T + m(10), build=800000))
+    first = fail(T + h(1), build=800001)
+    w.passes.append(passed(first, T + h(1)))
+    again = fail(T + h(2), build=800001, retried=True, retry_type="manual")
+    w.add(again)
+    w.passes.append(passed(again, T + h(3), retry_of=True))
+    w.add(fail(T + h(4), build=800002), fail(T + h(5), build=800003))
+    run(w, 6)
+    assert sorted((g.at, g.result) for g in w.state.group_results if g.build_number == 800001) == [
+        (T + h(2), "failed"),
+        (T + h(3), "passed"),
+    ]
+    assert not [s for s in w.slack() if "red on main" in s[5]]
+
+
+def test_a_check_is_no_longer_asked_for_once_the_shards_spans_gave_the_pass() -> None:
+    """Both shards of main build 400001 passed, so its pass is stored; its
+    check never loads, but the thread does not say the pass is missing."""
+    w = World(T, followups=True, failing_checks={400001})
+    w.add(job(T + m(10), group=SHARD.format(2), build=400000, step_key="lora"))
+    _shards_pass(w, T + h(1), 400001)
+    w.add(*(_shard_fails(T + h(2) + m(10 * i), 400011 + i, unit=1 + i) for i in range(5)))
+    run(w, 4)
+    lines = _root_lines(w, "failed its tests on 5")
+    assert "Last pass: main build 400001 at 11-02 01:01" in lines
+    assert not any("failed to load" in line for line in lines)
+
+
+def test_a_pass_check_counts_for_a_group_whose_failure_is_not_settled() -> None:
+    """Labels without a shard total: only a check tells the group's pass.
+    It is read while pull request 6's failure is still unread, and counts."""
+    w = World(T, followups=True, reread=True)
+    label = ":amd: (MI300) LoRA Shard {}"
+    first = job(T + m(10), group=label.format(2), build=700301, step_key="lora", branch=pr_branch(6), pr=90006)
+    w.add(first)
+    w.unreadable.add(first.job_uuid)
+    for k in (1, 2):
+        w.passes.append(passed(job(T + m(11), group=label.format(k), build=700302, step_key="lora"), T + m(11)))
+    for i, unit in enumerate((7, 8)):
+        w.add(job(T + m(30 + 20 * i), group=label.format(2), build=700303 + i, step_key="lora",
+                  branch=pr_branch(unit), pr=90000 + unit))
+    w.run(T + m(14))
+    w.unreadable.clear()
+    run(w, 2)
+    assert w.day_lines() == []
+
+
+def test_a_parallel_siblings_pass_is_no_pass_of_a_group_with_a_failed_job() -> None:
+    """A nightly step of parallel jobs sharing one label: one job fails (not
+    retried) while another passes. That build did not pass the group, so
+    three such nightlies are red on main."""
+    w = World(T, followups=True)
+    pp = ":amd: (MI300) [Nightly] PP Equivalence"
+    for i in range(3):
+        start = T + h(8 * i)
+        w.add(job(start + m(10), group=pp, queue="amd_mi300_4", build=900001 + i, step_key="amd-pp-equivalence"))
+        sibling = job(start + m(20), group=pp, queue="amd_mi300_4", build=900001 + i, step_key="amd-pp-equivalence")
+        w.passes.append(passed(sibling, start + m(20)))
+    run(w, 18)
+    assert not [g for g in w.state.group_results if g.result == "passed"]
+    assert any("red on main" in s[5] for s in w.slack())
 
 
 # ---------------------------------------------------------------------------

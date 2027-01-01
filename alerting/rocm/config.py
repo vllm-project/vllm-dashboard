@@ -58,6 +58,7 @@ PERF_POOLS = frozenset(PERF_QUEUES.values())
 
 # "Shard 2/4" or "Shard 2", at the end or before a size tag ("Shard 1 (mi355_2)").
 _SHARD_SUFFIX = re.compile(r"(?i)\s+shard\s+\d+(?:/\d+)?(?=\s|$)")
+_SHARD_OF = re.compile(r"(?i)\s+shard\s+(\d+)/(\d+)(?=\s|$)")
 
 
 @dataclass(frozen=True)
@@ -182,6 +183,12 @@ def group_of(*, label: str, queue: str, step_key: str | None) -> str:
 def is_shard(label: str) -> bool:
     """One shard of a group that runs as several jobs on a build."""
     return _SHARD_SUFFIX.search(label) is not None
+
+
+def shard_of(label: str) -> tuple[int, int] | None:
+    """`(k, N)` of a `Shard k/N` label; None for "Shard 2" without its total."""
+    found = _SHARD_OF.search(label)
+    return (int(found.group(1)), int(found.group(2))) if found else None
 
 
 def is_main(branch: str) -> bool:
