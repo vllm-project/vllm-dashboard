@@ -7,6 +7,9 @@ evaluations (`evaluate`) then run the rules and the board:
 - K, F, R, W (`failures`): test groups and gate steps failing;
 - I, U, N (`infra`): infrastructure lines, pools not starting, lost agents;
 - Q, H, S, S per pool, A, B, C (`queues`): waiting and starting;
+- the perf-eval pools: S per pool, A, U and I's pods lines only (their jobs
+  are kept apart from ci's, so no ci count includes them), and a P2 line
+  when one cannot be scanned (not rule M: ci is still checked);
 - the P2 lines of the daily message;
 - threads, paging and lifecycle (`threads`).
 """
@@ -23,7 +26,7 @@ from typing import Any
 
 from alerting.rocm import config, facts, failures, infra, queues, signatures
 from alerting.rocm.config import Config, Params
-from alerting.rocm.context import Context
+from alerting.rocm.context import Context, remember_retries
 from alerting.rocm.engine import Evaluation, RuleOutcome
 from alerting.rocm.findings import Finding, hhmm, minutes, parse, text
 from alerting.rocm.model import (
@@ -231,12 +234,24 @@ def _read_failures(
 
 @dataclass(frozen=True)
 class Recorded:
+    """Every ledger row, and ci's jobs and group results apart from the
+    perf-eval pools' jobs."""
+
     rows: dict[str, AttemptRow]
     changed: dict[str, AttemptRow]
     jobs: dict[tuple[int, str], facts.Job]
     failures: dict[tuple[str, int], facts.GroupFailure]
     results: dict[str, list[facts.Result]]
     group_rows: list[GroupResultRow]
+    perf_jobs: dict[tuple[int, str], facts.Job]
+
+    def split(self) -> tuple[dict[str, AttemptRow], dict[str, AttemptRow]]:
+        """ci's rows and the perf-eval pools' rows."""
+        ci: dict[str, AttemptRow] = {}
+        perf: dict[str, AttemptRow] = {}
+        for uuid, row in self.rows.items():
+            (perf if config.is_perf(row.pool) else ci)[uuid] = row
+        return ci, perf
 
 
 class RocmRules:
@@ -278,7 +293,9 @@ class RocmRules:
             for exhausted, _, _, number, entry in order[:_PASS_CHECKS_PER_EVALUATION]
         }
         done = _builds_done(state, obs)
-        jobs = facts.jobs_of(state.attempts, obs.now, done)
+        # Build states are read from ci only.
+        ci_rows = [r for r in state.attempts if not config.is_perf(r.pool)]
+        jobs = facts.jobs_of(ci_rows, obs.now, done)
         builds = sorted(facts.waiting_for_retry(jobs.values(), obs.now) - set(done))
         gate_log = None
         open_eps = {(e.rule, e.subject): e for e in state.episodes if e.status == "open"}
@@ -309,12 +326,20 @@ class RocmRules:
         changed = facts.annotate(rows, ev.obs)
         rows.update(changed)
         done = _builds_done(ev.state, ev.obs)
-        jobs = facts.jobs_of(rows.values(), now, done)
-        stays = facts.with_stays_failed(rows, jobs.values())
+
+        def jobs_by_scope() -> tuple[dict[tuple[int, str], facts.Job], dict[tuple[int, str], facts.Job]]:
+            # ci's jobs alone give group results (K, F, R, W); build states
+            # are read for ci only.
+            ci = facts.jobs_of((r for r in rows.values() if not config.is_perf(r.pool)), now, done)
+            perf = facts.jobs_of((r for r in rows.values() if config.is_perf(r.pool)), now, {})
+            return ci, perf
+
+        jobs, perf_jobs = jobs_by_scope()
+        stays = facts.with_stays_failed(rows, [*jobs.values(), *perf_jobs.values()])
         rows.update(stays)
         changed.update(stays)
         if stays:
-            jobs = facts.jobs_of(rows.values(), now, done)
+            jobs, perf_jobs = jobs_by_scope()
         group_failures = facts.group_failures(jobs.values())
         stored = {(g.grp, g.build_number, g.result): g for g in ev.state.group_results}
         relevant = {f.grp for f in group_failures.values()} | {
@@ -339,6 +364,7 @@ class RocmRules:
             failures=group_failures,
             results=dict(results),
             group_rows=new_rows,
+            perf_jobs=perf_jobs,
         )
         self._cache = (ev, recorded)
         return recorded
@@ -410,6 +436,8 @@ class RocmRules:
         last_log = now if log_ok else (state.last_log_read_ok_at or since)
         reasons = []
         events = [h for h in ev.obs.health if h.name == "events" and not h.deferred]
+        # A perf-eval queue that cannot be scanned is not the monitor down:
+        # ci is still checked, and `queues.scan_lines` says so in a P2 line.
         for kind, ok, failed in (
             (
                 "log",
@@ -514,10 +542,11 @@ class RocmRules:
             for number, at in _builds_done(ev.state, ev.obs).items()
             if at >= horizon
         }
+        ci_rows, perf_rows = rec.split()
         ctx = Context(
             now=ev.now,
             p=self.params,
-            rows=rec.rows,
+            rows=ci_rows,
             jobs=rec.jobs,
             failures=rec.failures,
             results=rec.results,
@@ -528,20 +557,26 @@ class RocmRules:
             state=ev.state,
             track=track,
             unreadable_checks=unreadable_checks(ev.state.episodes),
+            perf_rows=perf_rows,
+            perf_jobs=rec.perf_jobs,
         )
+        remember_retries(ctx)
         found = self.findings(ctx)
+        # The first evaluation only seeds the lines' memory.
+        unread, read_again = queues.scan_lines(ctx)
+        updates = [*infra.agents_updates(ctx), *read_again]
+        day_lines = [
+            *failures.gate_lines(ctx, silent=ev.bootstrap),
+            *failures.flaky_lines(ctx),
+            *failures.new_lines(ctx),
+            *infra.infra_lines(ctx, silent=ev.bootstrap),
+            *unread,
+        ]
         if not ev.bootstrap:
-            for line_id, line in [
-                *failures.gate_lines(ctx),
-                *failures.flaky_lines(ctx),
-                *failures.new_lines(ctx),
-                *infra.infra_lines(ctx),
-            ]:
+            for line_id, line in day_lines:
                 board.day_line(line_id, line)
-        else:
-            failures.new_lines(ctx)
-            infra.infra_lines(ctx)
-            failures.flaky_lines(ctx)
+            for line_id, line in updates:
+                board.day_line(line_id, line, update=True)
         failed_on: dict[int, set[str]] = defaultdict(set)
         for f in rec.failures.values():
             if f.is_main and f.tests_ran and not f.amd_cpu:
@@ -573,7 +608,7 @@ class RocmRules:
             *queues.h_findings(ctx),
             *queues.s_findings(ctx, starts),
             *queues.sp_findings(ctx, waiting, starts),
-            *queues.capacity_findings(ctx, waiting),
+            *queues.capacity_findings(ctx, waiting, starts),
         ]
 
 

@@ -2,8 +2,10 @@
 
 The only place ROCm text becomes mrkdwn. Every Buildkite or pull-request
 string is escaped, so `<!channel>`, `<!subteam^…>`, `<@U…>` or `<https://…|…>` inside a job
-label, branch or log line shows as text; links are built only from build
-numbers, job uuids and pull-request numbers. The group mention
+label, branch or log line shows as text, and sections are verbatim, so Slack
+neither links a bare URL nor parses a name there; links are built only from
+build numbers, job uuids, pull-request numbers and the slugs of `ci` and
+`perf-eval`. The group mention
 (@rocm-ci-maintainers) and the owner mention are added here and nowhere else, at the start of `text` (what Slack
 notifies with) and of the first section; a header cannot mention.
 """
@@ -39,7 +41,13 @@ SOURCE = "ROCM"
 UNSET_DESTINATION = "unset"
 CODE_LIMIT = 200
 TITLE_LIMIT = 300
+# Slack refuses a message whose blocks hold more than about 12,000
+# characters of text in all (`msg_blocks_too_long`, not documented); the
+# body stops at the last whole line under this.
+BODY_LIMIT = 10_000
 _ICONS = {Tier.P0: "🚨", Tier.P1: "⚠️", Tier.P2: "🔹"}
+# Links go only to builds of these pipelines.
+_PIPELINES = frozenset({config.PIPELINE, config.PERF_PIPELINE})
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SLACK_USER = re.compile(r"^[UW][A-Z0-9]{2,}$")
 _SLACK_GROUP = re.compile(r"^S[A-Z0-9]{2,}$")
@@ -60,10 +68,13 @@ def segment(part: Segment) -> str:
         return f"`{body}`"
     if isinstance(part, BuildLink):
         number = int(part.build_number)
-        url = f"https://buildkite.com/{config.ORGANIZATION}/{config.PIPELINE}/builds/{number}"
+        label = _slack_label(_one_line(part.label, TITLE_LIMIT))
+        if part.pipeline not in _PIPELINES:
+            return label
+        url = f"https://buildkite.com/{config.ORGANIZATION}/{part.pipeline}/builds/{number}"
         if part.job_uuid is not None and _UUID.match(part.job_uuid):
             url += f"#{part.job_uuid}"
-        return f"<{url}|{_slack_label(_one_line(part.label, TITLE_LIMIT))}>"
+        return f"<{url}|{label}>"
     if not isinstance(part, PullLink):
         raise TypeError(f"unknown segment {type(part).__name__}")
     number = int(part.number)
@@ -76,6 +87,33 @@ def segment(part: Segment) -> str:
 
 def line(parts: Line) -> str:
     return "".join(segment(part) for part in parts)
+
+
+def plain(parts: Line) -> str:
+    """A line as it reads in Slack, without formatting or link targets."""
+    out = []
+    for part in parts:
+        if isinstance(part, (Text, Strong)):
+            out.append(part.text)
+        elif isinstance(part, Code):
+            out.append(f"`{_one_line(part.text, CODE_LIMIT)}`")
+        elif isinstance(part, BuildLink):
+            out.append(part.label)
+        elif isinstance(part, PullLink):
+            out.append(part.label if part.label is not None else f"#{part.number}")
+    return "".join(out)
+
+
+def _fit(lines: list[str], limit: int) -> str:
+    kept: list[str] = []
+    size = 0
+    for index, text in enumerate(lines):
+        size += len(text) + 1
+        if size > limit:
+            kept.append(f"… {len(lines) - index} more lines not shown")
+            break
+        kept.append(text)
+    return "\n".join(kept)
 
 
 def _mention(message: Message, owner: str | None, group: str | None) -> str | None:
@@ -102,7 +140,7 @@ def render(
     else:
         icon = _ICONS[message.tier] if message.tier is not None else "📋"
     title = _slack_label(_one_line(message.title, TITLE_LIMIT))
-    body = "\n".join(line(parts) for parts in message.lines)
+    body = _fit([line(parts) for parts in message.lines], BODY_LIMIT - len(title))
     first = f"{source} · {title}"
     header = f"{icon} {source} · {_one_line(message.title, TITLE_LIMIT)}"
     section_text = body
@@ -118,6 +156,11 @@ def render(
             sections[0]["text"]["text"] = f"{mention} {sections[0]['text']['text']}"
         else:
             sections = [{"type": "section", "text": {"type": "mrkdwn", "text": mention}}]
+    for section in sections:
+        # Slack links bare URLs and parses names in block text unless it is
+        # verbatim; links and the mention here are written out, so nothing
+        # from Buildkite can become one.
+        section["text"]["verbatim"] = True
     return {"text": text, "blocks": [header_block(header), *sections]}
 
 

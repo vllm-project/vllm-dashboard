@@ -14,6 +14,8 @@ from datetime import date, datetime
 from enum import Enum, StrEnum
 from typing import Any
 
+from alerting.rocm import config
+
 JsonObject = Mapping[str, Any]
 
 
@@ -394,7 +396,8 @@ class Observations:
 
 @dataclass(frozen=True)
 class AttemptRow:
-    """Ledger row of one failed or never-started ROCm attempt of `ci`."""
+    """Ledger row of one failed or never-started ROCm attempt of `ci`, or of
+    perf-eval on a perf-eval queue (its pool says which)."""
 
     attempt: JobAttempt
     unit: str
@@ -475,10 +478,14 @@ class EpisodeRow:
 
 @dataclass(frozen=True)
 class DayMessageRow:
+    """One UTC day's message. Each line starts with the time it was first
+    written (`Text("HH:MM ")`); rows written before lines had segments hold
+    plain strings, which load as one `Text`."""
+
     day: date
     root_delivery_id: str
     root_mode: str
-    lines: tuple[str, ...] = ()
+    lines: tuple[Line, ...] = ()
     summary: JsonObject | None = None
     edit_seq: int = 0
 
@@ -553,11 +560,12 @@ class Code:
 
 @dataclass(frozen=True)
 class BuildLink:
-    """A link to a `ci` build, or to one job of it."""
+    """A link to a build of `ci` (or of `perf-eval`), or to one job of it."""
 
     build_number: int
     label: str
     job_uuid: str | None = None
+    pipeline: str = config.PIPELINE
 
 
 @dataclass(frozen=True)

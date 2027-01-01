@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from itertools import count
 
-from alerting.rocm import logscan, signatures
+from alerting.rocm import config, logscan, render, signatures
 from alerting.rocm.config import Config, Params
 from alerting.rocm.engine import step
 from alerting.rocm.model import (
@@ -31,6 +31,7 @@ from alerting.rocm.model import (
     PassCheck,
     PoolAgents,
     Post,
+    ReadStatus,
     Reply,
     RetryRule,
     SourceHealth,
@@ -74,11 +75,12 @@ def job(
     rules: tuple[RetryRule, ...] | None = None,
     job_uuid: str | None = None,
     runnable: datetime | None = None,
+    pipeline: str = "ci",
 ) -> JobAttempt:
     started = None if seconds is None else finished - timedelta(seconds=seconds)
     return JobAttempt(
         job_uuid=job_uuid or uuid(),
-        pipeline="ci",
+        pipeline=pipeline,
         build_number=build if build is not None else 100000 + next(_ids),
         branch=branch,
         queue=queue,
@@ -165,6 +167,13 @@ class World:
     failing_checks: set[int] = field(default_factory=set)
     # Builds that finished or were canceled: build number -> time.
     builds_done: dict[int, datetime] = field(default_factory=dict)
+    # Queues whose waiting scan fails, or is deferred for the point budget
+    # (required unless perf-eval, as in `sources.gather`).
+    failed_scans: set[str] = field(default_factory=set)
+    deferred_scans: set[str] = field(default_factory=set)
+    # Read the logs still pending on every tick, as the follow-up phase
+    # does (else a log is read once, when its attempt arrives).
+    reread: bool = False
     bad: bool = False
     actions: list[tuple[datetime, Action]] = field(default_factory=list)
 
@@ -194,7 +203,12 @@ class World:
             if a.finished_at and since < self.arrivals.get(a.job_uuid, a.finished_at) <= now
         ]
         logs = []
-        for a in new:
+        pending = [
+            row.attempt
+            for row in self.state.attempts
+            if self.reread and row.read_status is ReadStatus.PENDING and row.job_uuid not in {a.job_uuid for a in new}
+        ]
+        for a in [*new, *pending]:
             if a.started_at is None or not a.failed or a.signal_reason == "PROCESS_RUN_ERROR":
                 continue
             if a.job_uuid in self.unreadable:
@@ -204,7 +218,16 @@ class World:
             logs.append(LogRead(a.job_uuid, a.build_number, True, logscan.scan(["\n".join(lines).encode() + b"\n"], keep=signatures.KEEP_PATTERNS)))
         events = [JobEvents(a.job_uuid, self.events[a.job_uuid]) for a in new if a.job_uuid in self.events]
         scans = []
+        health = [SourceHealth("otel", not self.bad, True, newest_at=now, error="down" if self.bad else None)]
         for q in sorted({w.job.queue for w in self.waiting} | {"amd-cpu"}):
+            required = not config.is_perf_queue(q)
+            if q in self.failed_scans:
+                health.append(SourceHealth(f"waiting:{q}", False, required, error="SourceError: 502"))
+                continue
+            if q in self.deferred_scans:
+                error = "GraphQL budget: 1900 of 2000 points spent this evaluation"
+                health.append(SourceHealth(f"waiting:{q}", not required, required, deferred=True, error=error))
+                continue
             jobs = tuple(w.job for w in self.waiting if w.job.queue == q and w.job.runnable_at and w.job.runnable_at <= now < w.until)
             scans.append(WaitingScan(q, now, jobs, True))
         obs = Observations(
@@ -219,7 +242,7 @@ class World:
             logs=tuple(logs),
             events=tuple(events),
             gate_stats=self.gate_stats,
-            health=(SourceHealth("otel", not self.bad, True, newest_at=now, error="down" if self.bad else None),),
+            health=tuple(health),
             otel_through=now,
         )
         state = self._load()
@@ -232,13 +255,23 @@ class World:
 
     def _as_of(self, a: JobAttempt, now: datetime) -> JobAttempt | None:
         """An attempt as Buildkite shows it at `now`: running until it
-        finishes, absent before it starts."""
+        finishes, absent before it starts, and not retried before it ends."""
         if a.finished_at is not None and a.finished_at <= now:
             return a
         if a.started_at is not None and a.started_at <= now:
-            return replace(a, state=JobState.RUNNING, finished_at=None, exit_status=None)
+            return replace(
+                a, state=JobState.RUNNING, finished_at=None, exit_status=None, retried=False, retry_type=None
+            )
         if a.created_at is not None and a.created_at <= now:
-            return replace(a, state=JobState.WAITING, started_at=None, finished_at=None, exit_status=None)
+            return replace(
+                a,
+                state=JobState.WAITING,
+                started_at=None,
+                finished_at=None,
+                exit_status=None,
+                retried=False,
+                retry_type=None,
+            )
         return None
 
     def _follow_up(self, state: EngineState, obs: Observations) -> Observations:
@@ -291,7 +324,9 @@ class World:
             state=s.state,
             attempts=tuple(r for r in s.attempts if r.attempt.finished_at and r.attempt.finished_at >= since),
             group_results=tuple(r for r in s.group_results if r.at >= since),
-            threads=tuple(t for t in s.threads if t.status is ThreadStatus.OPEN or (t.resolved_at and t.resolved_at >= hist)),
+            threads=tuple(
+                t for t in s.threads if t.status is ThreadStatus.OPEN or (t.resolved_at and t.resolved_at >= now - self.cfg.thread_history)
+            ),
             episodes=tuple(e for e in s.episodes if e.status == "open" or (e.ended_at and e.ended_at >= hist)),
             days=tuple(d for d in s.days if d.day >= (now - timedelta(days=1)).date()),
         )
@@ -332,7 +367,12 @@ class World:
         return [(t, key) for t, kind, key, flags, tier, title in self.slack() if "@" in flags]
 
     def day_lines(self) -> list[str]:
-        return [line for d in self.state.days for line in d.lines]
+        """Every day line as it reads in Slack (`render.plain`)."""
+        return [render.plain(line) for d in sorted(self.state.days, key=lambda d: d.day) for line in d.lines]
+
+    def day_mrkdwn(self) -> list[str]:
+        """Every day line as the mrkdwn Slack gets."""
+        return [render.line(line) for d in sorted(self.state.days, key=lambda d: d.day) for line in d.lines]
 
     def thread(self, key: str) -> list[object]:
         return [t for t in self.state.threads if t.thread_key == key]

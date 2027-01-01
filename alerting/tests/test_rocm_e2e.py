@@ -13,6 +13,7 @@ line the study read, or the line the replay assumed for an unread log.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -192,6 +193,22 @@ class OrderedSlack(RecordingSlackPort):
 
 
 def run_case(case: str) -> list[tuple[str, str, str, str, str]]:
+    roots: dict[str, str] = {}
+    out = []
+    for at, method, payload, ts in slack_calls(case):
+        first = payload["text"].split("\n", 1)[0]
+        if method == "post":
+            roots[ts or ""] = f"T{len(roots) + 1}"
+            thread = roots[ts or ""]
+        else:
+            thread = roots.get(payload.get("thread_ts") or ts or "", "?")
+        flags = ("B" if payload.get("reply_broadcast") else "") + ("@" if "<!subteam^S0ROCMCI>" in payload["text"] else "")
+        out.append((at.strftime("%m-%d %H:%M"), method, thread, flags, first[:110]))
+    return out
+
+
+def slack_calls(case: str) -> list[tuple[datetime, str, dict[str, Any], str | None]]:
+    """Every Slack call of one window: (time, post|reply|update, payload, ts)."""
     sources = FixtureSources(case)
     assert sources.start is not None and sources.end is not None
     clock = FixedClock(sources.start)
@@ -210,25 +227,14 @@ def run_case(case: str) -> list[tuple[str, str, str, str, str]]:
         runtime.process_command(ScheduledCommand(command_type="rocm_evaluate", target_time=clock.now()))
         runtime.dispatch_due_notifications()
         clock.advance(minutes=2)
-    roots: dict[str, str] = {}
-    out = []
-    for at, method, payload, ts in slack.calls:
-        first = payload["text"].split("\n", 1)[0]
-        if method == "post":
-            roots[ts or ""] = f"T{len(roots) + 1}"
-            thread = roots[ts or ""]
-        else:
-            thread = roots.get(payload.get("thread_ts") or ts or "", "?")
-        flags = ("B" if payload.get("reply_broadcast") else "") + ("@" if "<!subteam^S0ROCMCI>" in payload["text"] else "")
-        out.append((at.strftime("%m-%d %H:%M"), method, thread, flags, first[:110]))
-    return out
+    return slack.calls
 
 
 def calls(case: str, *, updates: bool = False) -> list[tuple[str, str, str, str, str]]:
     return [c for c in run_case(case) if updates or c[1] != "update"]
 
 
-CREDENTIALS = "ROCM P1 · look at the pipeline: credentials, the agent token lacks the permission write_build_metadata (cluste"
+CREDENTIALS = "ROCM P1 · look at the pipeline: the agent token lacks the permission write_build_metadata (cluster or queue to"
 GATE_COUNT = "look at the pipeline or the image build: :docker: Ensure ROCm stack + runtime failed on "
 
 
@@ -272,7 +278,7 @@ def test_one_dpx_collision_incident() -> None:
     arrive and recover, and the resolve 60 minutes after the last matching
     job. No page: 25 attempts from 9 builds, 4 jobs stayed failed."""
     got = calls("dpx_collision_1008")
-    hardware = "look at the hardware: hardware, the node gave GPU partition /dev/dri/renderD160 to two CI jobs at on"
+    hardware = "look at the hardware: MI355 DPX, the node gave GPU partition /dev/dri/renderD160 to two CI jobs at o"
     assert got == [
         ("10-08 16:51", "post", "T1", "", "ROCM · daily message 2026-10-08: 0 P2 lines"),
         ("10-08 17:05", "post", "T2", "", "ROCM P2 · " + hardware),
@@ -299,8 +305,8 @@ def test_the_12_04_gate_queue_stall() -> None:
       edited "recovered by retry").
     """
     got = calls("gate_queue_stall_1204")
-    pods = "look at the pool's Kubernetes nodes or the image: pods, no node could take the pod (capacity, taints"
-    docker = "look at the pipeline: docker-hub, the builder cannot reach Docker Hub"
+    pods = "look at the pool's Kubernetes nodes or the image: amd-cpu, no node could take the pod (capacity, tai"
+    docker = "look at the pipeline: the builder cannot reach Docker Hub"
     assert got == [
         ("12-03 23:31", "post", "T1", "", "ROCM P1 · look at the pool's capacity: MI250, 1 ci job waited 90+ min; the longest 241 min (amd_mi250)"),
         ("12-03 23:31", "post", "T2", "", "ROCM · daily message 2026-12-03: 0 P2 lines"),
@@ -312,7 +318,7 @@ def test_the_12_04_gate_queue_stall() -> None:
         ("12-04 04:37", "post", "T5", "", "ROCM P2 · " + pods),
         ("12-04 04:59", "post", "T6", "", "ROCM P2 · " + docker),
         ("12-04 05:01", "reply", "T6", "B", "ROCM P1 · " + docker),
-        ("12-04 05:11", "post", "T7", "", "ROCM P2 · look at the pipeline: credentials, GitHub refused the anonymous clone (rate limit or outage), or the"),
+        ("12-04 05:11", "post", "T7", "", "ROCM P2 · look at the pipeline: GitHub refused the anonymous clone (rate limit or outage), or the node's mirro"),
         ("12-04 06:13", "reply", "T6", "", "ROCM · Resolved after 1 h 14 min; peak P1; ended: 30 minutes without a matching job"),
         ("12-04 06:13", "reply", "T5", "B", "ROCM P2 · " + pods),
         ("12-04 06:33", "reply", "T7", "", "ROCM · Resolved after 1 h 22 min; peak P2; ended: recovered by retry"),
@@ -334,3 +340,44 @@ def test_a_pull_request_failing_its_own_tests_on_12_pushes_gets_nothing() -> Non
     ]
     builds = {a["build"] for a in json.loads((FIXTURES / "pr_own_tests_61582.json").read_text())["attempts"]}
     assert len(builds) == 12
+
+
+def test_every_alert_says_where_first_with_a_link_and_no_internal_key() -> None:
+    """Owner feedback (2026-12-25): the first body line of an alert says what
+    happened and where, with a link to the job (or build) that triggered
+    it, and no message names a thread key such as `pool:MI355-DPX`."""
+    seen = 0
+    for case in ("gate_outage_1208", "dpx_collision_1008", "gate_queue_stall_1204"):
+        for _, method, payload, _ in slack_calls(case):
+            text = payload["text"]
+            lines = text.split("\n")
+            if method == "update" or "daily message" in lines[0] or len(lines) < 2:
+                continue
+            assert not re.search(r"(?:pool|capacity):\S", text), text
+            if lines[1].startswith("Longest wait: a job · bucket job"):
+                # A wait the fixture rebuilt from ci.vllm.ai counts: no job
+                # or build behind it (scans always carry both).
+                continue
+            seen += 1
+            assert "<https://buildkite.com/vllm/ci/builds/" in lines[1], lines[:2]
+    assert seen >= 12
+
+
+def test_thread_messages_use_plain_words_and_show_each_job_once() -> None:
+    """Pilot feedback (2026-12-25): thread messages read like the daily
+    lines. No internal term ("unit", "counted jobs", "the line"), no class
+    key leading the title, and no job shown twice in one message."""
+    jargon = re.compile(r"\bunits?\b|counted jobs|with the line|without the line|no log read yet")
+    class_key = re.compile(r": (?:credentials|docker-hub|dns|hardware|pods|hugging-face), ")
+    seen = 0
+    for case in ("gate_outage_1208", "dpx_collision_1008", "gate_queue_stall_1204"):
+        for _, _, payload, _ in slack_calls(case):
+            text = payload["text"]
+            if "daily message" in text.split("\n", 1)[0]:
+                continue
+            assert not jargon.search(text), text
+            assert not class_key.search(text.split("\n", 1)[0]), text
+            jobs = re.findall(r"/builds/\d+#([0-9a-f-]{36})\|", text)
+            assert len(jobs) == len(set(jobs)), text
+            seen += 1
+    assert seen >= 30

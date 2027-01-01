@@ -119,3 +119,42 @@ def test_classes_and_tests_never_ran() -> None:
     assert signatures.tests_never_ran("dpx_gpu_collision")
     assert not signatures.tests_never_ran("pre_test_stop")
     assert not signatures.tests_never_ran("hf_hub_rate_limit")
+
+
+def _hint(job: JobAttempt, lines: list[str]) -> str | None:
+    excerpt = logscan.scan([("\n".join(lines) + "\n").encode()], keep=signatures.KEEP_PATTERNS)
+    return signatures.hint(excerpt, signatures.match_log(job, excerpt))
+
+
+def test_a_hint_is_the_steps_own_error_line_never_a_signature_name() -> None:
+    """Main build 112903: the image's smoke test printed a GPU line on a CPU
+    builder; `gpu_no_device` is a GPU-queue signature, so it is not the hint.
+    The step's last error line before Buildkite's end marker is."""
+    gpu = "#38 5.543    Error: 'Failed to get device count: no ROCm-capable device is detected (error code: 100)'"
+    pip = 'ERROR: target test-smoke: failed to solve: process "/bin/bash -c pip install amd-kernels" did not complete successfully: exit code: 1'
+    tail = ["~~~ Running commands", gpu, pip, "^^^ +++", END.format(1), "user command error: exit status 1", "no pre-exit hooks to execute"]
+    assert _hint(attempt("amd-cpu"), tail) == pip
+    # On a GPU queue the supporting line is the hint, as the line alone.
+    assert _hint(attempt("amd_mi300_1"), tail) == gpu
+    # No error line: the last line before the end marker.
+    assert _hint(attempt("amd-cpu"), ["~~~ Running commands", "building", "done?", END.format(1), "after"]) == "done?"
+
+
+def test_a_hint_keeps_pytests_reason_for_one_failed_test_and_never_reads_a_log_line_as_a_test() -> None:
+    """Main build 113237 (2026-12-26): one test failed, and its reason says
+    what broke. vLLM's own `ERROR <date>` log lines are not tests."""
+    one = "FAILED tests/v1/worker/test_late_interaction_runner.py::test_score_flash_matches_fp64_oracle - KeyError: torch.float64"
+    vllm_error = "ERROR 12-26 06:07:11 [multiproc_executor.py:1295] RuntimeError: rank 0 failed on attempt1"
+    assert _hint(attempt(), ["~~~ Running commands", vllm_error, one, END.format(1)]) == (
+        "failed: tests/v1/worker/test_late_interaction_runner.py::test_score_flash_matches_fp64_oracle"
+        " - KeyError: torch.float64"
+    )
+    two = ["FAILED tests/a.py::t1 - AssertionError", "FAILED tests/b.py::t2 - KeyError: x"]
+    assert _hint(attempt(), ["~~~ Running commands", *two, END.format(1)]) == "failed: tests/a.py::t1, tests/b.py::t2"
+    assert _hint(attempt(), ["~~~ Running commands", vllm_error, END.format(1)]) == vllm_error
+
+
+def test_a_stored_hint_loses_the_signature_name_it_was_written_with() -> None:
+    assert signatures.without_name("gpu_no_device: #38 5.543 Error: x") == "#38 5.543 Error: x"
+    assert signatures.without_name("failed: tests/test_x.py::test_y") == "failed: tests/test_x.py::test_y"
+    assert signatures.without_name(None) is None

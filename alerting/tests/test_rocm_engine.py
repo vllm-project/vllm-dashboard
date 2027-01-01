@@ -160,6 +160,8 @@ def test_an_empty_state_reads_the_whole_look_back_and_every_queue() -> None:
     assert plan.fivetran_since == NOW - timedelta(hours=96)
     assert plan.scan_queues[0] == "amd-cpu"
     assert set(config.GPU_QUEUES) <= set(plan.scan_queues)
+    # The perf-eval queues after ci's, so ci's scans come first in the budget.
+    assert plan.scan_queues[1 + len(config.GPU_QUEUES) :] == ("mi355_perf_eval", "mi300_perf_eval")
     assert plan.gate_stats
 
 
@@ -291,6 +293,62 @@ def test_out_of_scope_jobs_never_enter_the_ledger() -> None:
     )
 
     assert ingest(EngineState(), obs(attempts=others), CFG) == {}
+
+
+def _perf(
+    uuid: str,
+    queue: str = "mi355_perf_eval",
+    *,
+    source: AttemptSource = AttemptSource.OTEL,
+    started: bool = True,
+    finished: datetime = NOW - timedelta(minutes=3),
+    exit_status: int | None = None,
+) -> JobAttempt:
+    made = attempt(
+        uuid,
+        queue=queue,
+        label=":amd: kimi_k3-mi355x",
+        source=source,
+        started=started,
+        finished=finished,
+        step_key=None,
+    )
+    return replace(made, pipeline="perf-eval", exit_status=exit_status)
+
+
+def test_perf_eval_jobs_enter_the_ledger_on_their_own_pools_and_are_never_read() -> None:
+    """Only perf-eval's jobs on its queues: fields and job events decide
+    their rules, so no log is read."""
+    ran = _perf("7" * 8 + "-0000-0000-0000-000000000001", exit_status=1)
+    never = _perf("7" * 8 + "-0000-0000-0000-000000000002", queue="mi300_perf_eval", started=False, exit_status=-1)
+    elsewhere = _perf("7" * 8 + "-0000-0000-0000-000000000003", queue="amd_mi355_4")
+    ci_on_perf = attempt("7" * 8 + "-0000-0000-0000-000000000004", queue="mi355_perf_eval")
+    seen = obs(attempts=(ran, never, elsewhere, ci_on_perf))
+
+    rows = ingest(EngineState(), seen, CFG)
+    plan = plan_followups(EngineState(), seen, CFG, ReadHints())
+
+    assert {u: (r.pool, r.unit, r.read_status) for u, r in rows.items()} == {
+        ran.job_uuid: ("MI355-PERF", "main:109251", ReadStatus.NONE),
+        never.job_uuid: ("MI300-PERF", "main:109251", ReadStatus.NONE),
+    }
+    assert set(plan.enrich) == {ran.job_uuid, never.job_uuid}
+    assert plan.logs == () and plan.events == (never.job_uuid,)
+
+
+def test_a_perf_eval_finish_never_makes_the_evaluation_stale() -> None:
+    """Freshness is ci's: a newer perf-eval finish without its span does not
+    stop the ci rules."""
+    quiet = (
+        SourceHealth("otel", ok=True, required=True, newest_at=None),
+        *[h for h in healthy() if h.name != "otel"],
+    )
+    state = EngineState(
+        state=StateRow(health={"otel_newest_finished": (NOW - timedelta(hours=1)).isoformat()})
+    )
+    perf = _perf("8" * 8 + "-0000-0000-0000-000000000001", source=AttemptSource.GRAPHQL, finished=NOW - timedelta(minutes=10))
+
+    assert step(state, obs(health=quiet, enrichments=(perf,)), CFG, NoRules(), live=False).good
 
 
 def _row(a: JobAttempt, **fields: object) -> AttemptRow:
@@ -445,11 +503,21 @@ def test_the_waiting_set_keeps_unscanned_queues_and_marks_the_gpu_scan() -> None
     )
     other = replace(job, job_uuid="6" * 8 + "-0000-0000-0000-000000000001", pipeline="amd-ci")
     scan = WaitingScan("amd-cpu", NOW, (job, other), complete=True)
+    perf = replace(job, job_uuid="6" * 8 + "-0000-0000-0000-000000000002", pipeline="perf-eval", queue="mi355_perf_eval")
+    perf_scan = WaitingScan("mi355_perf_eval", NOW, (perf, replace(perf, job_uuid="x", pipeline="ci")), complete=True)
 
     row = step(state, obs(waiting=(scan,)), CFG, NoRules(), live=False).delta.state
+    with_perf = step(state, obs(waiting=(scan, perf_scan)), CFG, NoRules(), live=False).delta.state
 
     assert set(row.waiting["jobs"]) == {kept, job.job_uuid}
-    assert row.waiting["jobs"][job.job_uuid] == ["amd-cpu", (NOW - timedelta(minutes=65)).isoformat()]
+    # Perf-eval's jobs on its queues are watched too, and nothing else there.
+    assert set(with_perf.waiting["jobs"]) == {kept, job.job_uuid, perf.job_uuid}
+    # Build, branch and label are kept so a later message can name and link
+    # a job from this scan.
+    assert row.waiting["jobs"][job.job_uuid] == [
+        "amd-cpu", (NOW - timedelta(minutes=65)).isoformat(), 1, "main", "Build ROCm test image"
+    ]
+    assert row.waiting["jobs"][kept] == ["amd_mi355_1", None]
     assert "gpu_scanned_at" not in row.waiting
 
 

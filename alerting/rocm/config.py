@@ -48,6 +48,14 @@ GPU_QUEUES = (
 GATE_POOL = "amd-cpu"
 OTHER_POOL = "other"
 
+# The perf-eval pipeline (nightly and release-candidate benchmarks) has
+# queues of its own, one Kubernetes pod per job, so they show no agents when
+# idle. Its jobs on them form pools of their own, seen only by the pool rules
+# (A, S per pool, U, and rule I's pods lines); no ci count includes them.
+PERF_PIPELINE = "perf-eval"
+PERF_QUEUES = {"mi355_perf_eval": "MI355-PERF", "mi300_perf_eval": "MI300-PERF"}
+PERF_POOLS = frozenset(PERF_QUEUES.values())
+
 # "Shard 2/4" or "Shard 2", at the end or before a size tag ("Shard 1 (mi355_2)").
 _SHARD_SUFFIX = re.compile(r"(?i)\s+shard\s+\d+(?:/\d+)?(?=\s|$)")
 
@@ -72,6 +80,9 @@ class Config:
     lookback: timedelta = timedelta(hours=96)
     # Recent history loaded with the state (resolved threads, ended episodes).
     history: timedelta = timedelta(hours=24)
+    # Resolved threads are loaded this long, so a perf-eval pool's thread
+    # can reopen (`Params.perf_reopen`).
+    thread_history: timedelta = timedelta(hours=48)
     gpu_scan_interval: timedelta = timedelta(minutes=10)
     gate_stats_interval: timedelta = timedelta(hours=1)
     # GraphQL complexity points: per evaluation, and per rolling window.
@@ -97,8 +108,44 @@ def is_rocm_queue(queue: str | None) -> bool:
     return queue == GATE_QUEUE or queue.startswith("amd_")
 
 
+def is_perf_queue(queue: str | None) -> bool:
+    return queue in PERF_QUEUES
+
+
+def is_perf(pool: str | None) -> bool:
+    """A perf-eval pool."""
+    return pool in PERF_POOLS
+
+
+def in_perf_scope(*, pipeline: str, queue: str | None) -> bool:
+    """A perf-eval job on a perf-eval queue."""
+    return pipeline == PERF_PIPELINE and is_perf_queue(queue)
+
+
+def watched(*, pipeline: str, queue: str | None) -> bool:
+    """A job the pool rules see waiting: a `ci` job on a ROCm queue, or a
+    perf-eval job on a perf-eval queue."""
+    return (pipeline == PIPELINE and is_rocm_queue(queue)) or in_perf_scope(
+        pipeline=pipeline, queue=queue
+    )
+
+
+def is_gpu_queue(queue: str | None) -> bool:
+    """A queue of a GPU pool: a ROCm `amd_` queue, or a perf-eval queue."""
+    if not queue:
+        return False
+    return (queue.startswith("amd_") and is_rocm_queue(queue)) or is_perf_queue(queue)
+
+
+def pipeline_of(queue: str) -> str:
+    """The pipeline of a ledger row's job: perf-eval on its queues, else ci."""
+    return PERF_PIPELINE if is_perf_queue(queue) else PIPELINE
+
+
 def pool_of(queue: str) -> str:
     """The pool a ROCm queue draws on; `other` for an unlisted `amd_` queue."""
+    if queue in PERF_QUEUES:
+        return PERF_QUEUES[queue]
     if queue == GATE_QUEUE:
         return GATE_POOL
     if queue.startswith("amd_mi250"):
@@ -112,6 +159,16 @@ def pool_of(queue: str) -> str:
     if queue.startswith("amd_mi355"):
         return "MI355"
     return OTHER_POOL
+
+
+def pool_name(pool: str, queue: str | None = None) -> str:
+    """How messages name a pool: `MI355 DPX` as job labels write it,
+    `MI355 perf-eval`, the queue for an unlisted `amd_` queue."""
+    if pool == OTHER_POOL:
+        return queue or "another AMD queue"
+    if pool in PERF_POOLS:
+        return pool.removesuffix("-PERF") + " perf-eval"
+    return pool.replace("-", " ") if pool.endswith("-DPX") else pool
 
 
 def group_of(*, label: str, queue: str, step_key: str | None) -> str:
@@ -142,8 +199,8 @@ def unit_of(*, branch: str, build_number: int, pull_request: int | None) -> str:
 
 
 def in_scope(*, pipeline: str, queue: str | None, step_key: str | None) -> bool:
-    """A command job the ROCm rules count: pipeline `ci`, a ROCm queue, and
-    not an ignored step."""
+    """A command job the ci rules count: pipeline `ci`, a ROCm queue, and
+    not an ignored step. Perf-eval jobs are `in_perf_scope`."""
     return (
         pipeline == PIPELINE
         and is_rocm_queue(queue)
@@ -171,6 +228,9 @@ class Params:
     w_groups: int = 10
     # Rule I: incidents and the ladder.
     quiet: timedelta = timedelta(minutes=30)
+    # On a perf-eval pool, attempts this far apart are one incident (the
+    # research replayed 6 hours: one incident per failed build and pool).
+    perf_quiet: timedelta = timedelta(hours=6)
     ladder_jobs: int = 10
     ladder_units: int = 2
     ladder_groups: int = 2
@@ -205,6 +265,9 @@ class Params:
     capacity_quiet_scans: int = 2
     # Threads.
     reopen: timedelta = timedelta(hours=6)
+    # A perf-eval pool's thread (rule I's too) reopens this long after it
+    # resolved: its problems come back with each nightly build.
+    perf_reopen: timedelta = timedelta(hours=48)
     join: timedelta = timedelta(hours=2)
     # Rule M.
     monitor_after: timedelta = timedelta(minutes=60)

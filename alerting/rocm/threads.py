@@ -12,7 +12,9 @@ sections 9 and 10:
   after it resolves and reopens at P0; every thread decides this alone;
 - a thread resolves 30 quiet minutes after its last episode ended, and
   reopens (same key; for tests, the same group) within 6 hours, except
-  rule-I threads, which never reopen;
+  rule-I threads, which never reopen; a perf-eval pool's thread, rule I's
+  too, reopens within 48 hours (its problems come back with each nightly
+  build);
 - P2 lines go to one daily message per UTC day, posted with the day's first
   line or at 00:05, and edited as lines arrive.
 """
@@ -27,7 +29,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from alerting.rocm.config import Params
+from alerting.rocm.config import Params, is_perf
 from alerting.rocm.findings import (
     RULE_ORDER,
     Finding,
@@ -35,6 +37,7 @@ from alerting.rocm.findings import (
     lines_from,
     lines_json,
     parse,
+    plural,
     text,
 )
 from alerting.rocm.model import (
@@ -47,6 +50,8 @@ from alerting.rocm.model import (
     Message,
     Post,
     Reply,
+    Strong,
+    Text,
     ThreadRow,
     ThreadStatus,
     Tier,
@@ -56,11 +61,20 @@ from alerting.rocm.model import (
     reply_delivery_id,
     root_delivery_id,
 )
+from alerting.rocm.render import line as render_line
 
 TRACK_RULES = frozenset({"T", "M"})
 _REPLY_LINES = 4
 _ROOT_MEMBER_LINES = 6
 _HARDWARE = re.compile(r"^:amd:\s*")
+_STAMP = re.compile(r"^(\d{2}:\d{2})(?: |$)")
+# The daily message shows its newest lines: at most this many, and only as
+# many as fit this much mrkdwn, under the body limit of `render` (a line
+# with three linked jobs runs to about 600 characters).
+DAY_LINES_SHOWN = 60
+DAY_BODY_LIMIT = 9_000
+# Line ids kept per day in the summary (posted once, rewritten by id).
+DAY_IDS_KEPT = 500
 
 
 def test_name(group: str) -> str:
@@ -93,6 +107,25 @@ def _p2_lines(n: int) -> str:
     return f"{n} P2 line" + ("" if n == 1 else "s")
 
 
+def _clipped(title: str, limit: int = 100) -> str:
+    return title if len(title) <= limit else title[: limit - 1] + "…"
+
+
+def _split_stamp(line: Line) -> tuple[str, Line]:
+    """A stored day line's `HH:MM` and the rest; an old plain-text line is
+    one `Text` that starts with its time."""
+    if line and isinstance(line[0], Text):
+        found = _STAMP.match(line[0].text)
+        if found:
+            rest = line[0].text[found.end() :]
+            return found.group(1), ((Text(rest),) if rest else ()) + line[1:]
+    return "", line
+
+
+def _stamped(stamp: str, line: Line) -> Line:
+    return ((Text(f"{stamp} "),) if stamp else ()) + line
+
+
 class Board:
     """Mutable working copy of one evaluation's threads, episodes and day
     message; `outcome()` returns the rows to upsert and the actions."""
@@ -121,11 +154,10 @@ class Board:
         self._days_changed: set[date] = set()
         self._touched: set[str] = set()
         self._seen: set[str] = set()
-        self._day_lines: list[tuple[str, str]] = []
-        # Day lines already posted whose text changed (a pods line's count,
-        # "recovered by retry at").
-        self._day_updates: list[tuple[str, str]] = []
-        self._day_edited = False
+        # P2 lines offered on this evaluation: new ones, and posted ones whose
+        # text may have changed (a pods line's jobs, a retry that passed).
+        # An update of a line whose day is no longer loaded is dropped.
+        self._day_offers: list[tuple[str, Line, bool]] = []
         self._last_uid = ""
 
     # ------------------------------------------------------------------
@@ -238,15 +270,16 @@ class Board:
             notes.append(note.id)
             if thread is not None and not silent:
                 self._reply(thread, Message(title=note.text, tier=thread.tier, lines=note.lines))
-        day_text: dict[str, str] = dict(d.get("day_text", {}))
+        day_text: dict[str, Any] = dict(d.get("day_text", {}))
         for line_id, line in f.day_lines:
+            stored = lines_json([line])[0]
             if line_id not in day_ids:
                 day_ids.append(line_id)
                 if not silent:
-                    self._day_lines.append((line_id, line))
-            elif day_text.get(line_id, line) != line and not silent:
-                self._day_updates.append((line_id, line))
-            day_text[line_id] = line
+                    self._day_offers.append((line_id, line, False))
+            elif day_text.get(line_id) != stored and not silent:
+                self._day_offers.append((line_id, line, True))
+            day_text[line_id] = stored
         d["notes"], d["day"], d["day_text"] = notes, day_ids, day_text
         tier = _tier(d.get("announced"))
         ep = replace(
@@ -370,7 +403,9 @@ class Board:
         current = self._open_by_key(key)
         if current:
             return current[0], "join", key
-        if "/" not in key and key != "hub":
+        perf = is_perf(f.pool)
+        if perf or ("/" not in key and key != "hub"):
+            within = self.p.perf_reopen if perf else self.p.reopen
             resolved = sorted(
                 (
                     t
@@ -378,7 +413,7 @@ class Board:
                     if t.thread_key == key
                     and t.status is ThreadStatus.RESOLVED
                     and t.resolved_at is not None
-                    and now - t.resolved_at <= self.p.reopen
+                    and now - t.resolved_at <= within
                 ),
                 key=lambda t: t.resolved_at,  # type: ignore[arg-type, return-value]
             )
@@ -397,10 +432,11 @@ class Board:
         if f.rule == "K" and tier is Tier.P2:
             target = thread or self._holding_thread(f)
             if target is None:
-                self._day_lines.append(
+                self._day_offers.append(
                     (
                         f"count:{ep.episode_uid}:{f.streak}",
-                        str(f.details.get("count_line") or f"count: {f.subject}"),
+                        f.count_line or (Strong("Count"), Text(f" · {f.subject}")),
+                        False,
                     )
                 )
                 return ep
@@ -541,9 +577,12 @@ class Board:
         ]
         if not others:
             return None
+        # Each by what its root says, not by its key.
         return text(
             "Other open threads: "
-            + ", ".join(f"{t.thread_key} (since {hhmm(t.opened_at)}, {t.tier.value})" for t in others[:5])
+            + "; ".join(
+                f"{_clipped(self._root_message(t).title)} ({t.tier.value}, since {hhmm(t.opened_at)})" for t in others[:5]
+            )
         )
 
     def _earlier(self, key: str) -> Line | None:
@@ -692,31 +731,10 @@ class Board:
     # Daily message
     # ------------------------------------------------------------------
 
-    def day_line(self, line_id: str, line: str) -> None:
-        self._day_lines.append((line_id, line))
-
-    def _update_day_lines(self, today: date) -> None:
-        """Rewrite posted day lines in place, on whichever loaded day holds
-        them; the time they were first written stays."""
-        for line_id, line in self._day_updates:
-            for day in sorted(self.days, reverse=True):
-                row = self.days[day]
-                summary = dict(row.summary or {})
-                at = dict(summary.get("at", {}))
-                index = at.get(line_id)
-                if not isinstance(index, int) or not 0 <= index < len(row.lines):
-                    continue
-                lines = list(row.lines)
-                stamp = lines[index].split(" ", 1)[0]
-                new = f"{stamp} {line}"
-                if lines[index] != new:
-                    lines[index] = new
-                    if day == today:
-                        self.days[day] = replace(row, lines=tuple(lines))
-                        self._day_edited = True
-                    else:
-                        self._write_day(replace(row, lines=tuple(lines)), dict(row.summary or {}))
-                break
+    def day_line(self, line_id: str, line: Line, *, update: bool = False) -> None:
+        """Offer a P2 line. An `update` rewrites a posted line and is
+        dropped once the day that holds it is no longer loaded."""
+        self._day_offers.append((line_id, line, update))
 
     def _write_day(self, row: DayMessageRow, summary: dict[str, Any], *, new: bool = False) -> None:
         message = self._day_message(row.day, list(row.lines), summary)
@@ -732,33 +750,67 @@ class Board:
         self.days[row.day] = replace(row, summary=summary)
         self._days_changed.add(row.day)
 
+    def _home(self, line_id: str) -> date | None:
+        """The loaded day (today or yesterday) whose message has the line:
+        a line id offered again on either day is not posted again."""
+        for day in sorted(self.days, reverse=True):
+            if line_id in (self.days[day].summary or {}).get("ids", ()):
+                return day
+        return None
+
     def _flush_day(self) -> None:
         today = self.now.date()
-        self._day_edited = False
-        self._update_day_lines(today)
-        row = self.days.get(today)
         start = datetime(today.year, today.month, today.day, tzinfo=self.now.tzinfo)
         due = self.now >= start + self.p.day_post
-        summary = dict(row.summary or {}) if row else {}
-        ids: list[str] = list(summary.get("ids", []))
-        at: dict[str, int] = dict(summary.get("at", {}))
-        lines = list(row.lines) if row else []
-        added = self._day_edited
-        for line_id, line in self._day_lines:
-            if line_id in ids:
+        work: dict[date, tuple[list[Line], dict[str, Any]]] = {}
+
+        def working(day: date) -> tuple[list[Line], dict[str, Any]]:
+            """A day's lines and summary, copied once for this flush."""
+            if day not in work:
+                row = self.days.get(day)
+                work[day] = (list(row.lines) if row else [], dict(row.summary or {}) if row else {})
+            return work[day]
+
+        changed: set[date] = set()
+        offered: set[str] = set()
+        for line_id, line, update in self._day_offers:
+            if line_id in offered:
                 continue
-            ids.append(line_id)
-            at[line_id] = len(lines)
-            lines.append(f"{self.now:%H:%M} {line}")
-            added = True
+            offered.add(line_id)
+            home = self._home(line_id)
+            if home is None and update:
+                # Posted on a day no longer loaded: not posted again today.
+                continue
+            if home is None:
+                lines, summary = working(today)
+                summary["ids"] = [*summary.get("ids", []), line_id]
+                summary["at"] = {**summary.get("at", {}), line_id: len(lines)}
+                lines.append(_stamped(f"{self.now:%H:%M}", line))
+                changed.add(today)
+                continue
+            # Posted already: rewrite it in place when its text changed; the
+            # time it was first written stays.
+            lines, summary = working(home)
+            index = summary.get("at", {}).get(line_id)
+            if not isinstance(index, int) or not 0 <= index < len(lines):
+                continue
+            stamp, old = _split_stamp(lines[index])
+            if lines_json([old]) != lines_json([line]):
+                lines[index] = _stamped(stamp, line)
+                changed.add(home)
+        for day in sorted(changed - {today}):
+            lines, summary = work[day]
+            self._write_day(replace(self.days[day], lines=tuple(lines)), summary)
+        row = self.days.get(today)
+        lines, summary = working(today)
         need_summary = due and "yesterday" not in summary
         if need_summary:
             summary["yesterday"] = self._yesterday(today)
         promote = self.live and row is not None and row.root_mode == "shadow"
-        if not added and not need_summary and not promote:
+        if today not in changed and not need_summary and not promote:
             return
-        summary["ids"] = ids[-500:]
-        summary["at"] = {k: v for k, v in at.items() if k in set(summary["ids"])}
+        summary["ids"] = list(summary.get("ids", []))[-DAY_IDS_KEPT:]
+        summary["at"] = {k: v for k, v in summary.get("at", {}).items() if k in set(summary["ids"])}
         if row is None:
             row = DayMessageRow(
                 day=today,
@@ -782,18 +834,28 @@ class Board:
             "lines": len(prior.lines) if prior else 0,
         }
 
-    def _day_message(self, today: date, lines: list[str], summary: dict[str, Any]) -> Message:
+    def _day_message(self, today: date, lines: list[Line], summary: dict[str, Any]) -> Message:
         body: list[Line] = []
         y = summary.get("yesterday")
         if isinstance(y, dict):
             body.append(
                 text(
-                    f"Yesterday ({y.get('day')}): {y.get('threads', 0)} new threads"
-                    f" ({y.get('p0', 0)} P0, {y.get('p1', 0)} P1), {y.get('pages', 0)} pages,"
+                    f"Yesterday ({y.get('day')}): {plural(int(y.get('threads', 0)), 'new thread')}"
+                    f" ({y.get('p0', 0)} P0, {y.get('p1', 0)} P1), {plural(int(y.get('pages', 0)), 'page')},"
                     f" {_p2_lines(y.get('lines', 0))}. Monitor ok."
                 )
             )
-        body += [text(line) for line in lines[-60:]]
+        # The newest lines that fit; the count of the others leads them.
+        shown: list[Line] = []
+        size = 0
+        for line in reversed(lines[-DAY_LINES_SHOWN:]):
+            size += len(render_line(line)) + 1
+            if shown and size > DAY_BODY_LIMIT:
+                break
+            shown.append(line)
+        if len(shown) < len(lines):
+            body.append(text(f"{len(lines) - len(shown)} earlier lines are not shown; the newest {len(shown)} are."))
+        body += reversed(shown)
         if not lines:
             body.append(text("No P2 lines yet."))
         return Message(title=f"daily message {today.isoformat()}: {_p2_lines(len(lines))}", tier=None, lines=tuple(body))

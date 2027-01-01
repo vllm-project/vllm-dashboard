@@ -375,3 +375,166 @@ def test_b_skips_mixed_size_queues() -> None:
         w.wait(scan_job("amd_mi300", T - m(31 + i)), T + m(60))
     w.run(T + m(1))
     assert w.slack() == []
+
+
+# ---------------------------------------------------------------------------
+# Perf-eval pools
+# ---------------------------------------------------------------------------
+
+PERF = "mi355_perf_eval"
+PERF_URL = "https://buildkite.com/vllm/perf-eval/builds"
+
+
+def perf_job(runnable, *, build: int = 1001, label: str = ":amd: kimi_k3-mi355x"):  # type: ignore[no-untyped-def]
+    return scan_job(PERF, runnable, build=build, label=label, pipeline="perf-eval")
+
+
+def test_a_perf_eval_stall_is_one_p1_thread_and_never_pages() -> None:
+    """The 2026-12-24 shape: 12 MI355 jobs of perf-eval build 1001 runnable
+    at 09:40 and no pod starts. No agents while they wait 30 minutes is P1;
+    the pool stop at 2 hours joins that thread; nothing pages."""
+    from alerting.rocm import render
+    from alerting.rocm.model import Post
+
+    w = World(at("2026-12-24T09:01:00"))
+    w.starts.append(JobStart(PERF, "perf-eval", at("2026-12-24T09:03:00")))
+    w.agents = [PoolAgents(PERF, 0, 0, 0, 30, w.now)]
+    jobs = [perf_job(at("2026-12-24T09:40:00"), label=f":amd: w{i}-mi355x") for i in range(12)]
+    for j in jobs:
+        w.wait(j, at("2026-12-25T14:11:00"))
+    w.run(at("2026-12-24T12:00:00"))
+
+    assert [s[:5] for s in w.slack()] == [
+        ("12-24 10:11", "post", "pool:MI355-PERF", "", "P1"),
+        ("12-24 11:41", "reply", "pool:MI355-PERF", "", "P1"),
+    ]
+    assert w.slack()[0][5] == "look at the pool's capacity: MI355 perf-eval, no agents while 12 perf-eval jobs waited 30+ min"
+    assert "MI355 perf-eval stopped taking work" in w.slack()[1][5]
+    post = next(a for _, a in w.actions if isinstance(a, Post) and ":day:" not in a.delivery_id)
+    assert render.line(post.message.lines[0]).startswith(
+        f"Longest wait: <{PERF_URL}/1001#{jobs[0].job_uuid}|perf-eval build 1001> · :amd: w0-mi355x · {PERF}"
+    )
+
+
+def test_perf_eval_jobs_queueing_behind_running_jobs_raise_nothing() -> None:
+    """A normal night: 12 jobs share the slots and wait for hours while
+    others start, so the long-wait rule (C) does not apply to these pools."""
+    w = World(T)
+    w.agents = [PoolAgents(PERF, 3, 3, 3, 30, T)]
+    w.starts += [JobStart(PERF, "perf-eval", T + m(1 + 40 * i)) for i in range(10)]
+    for i in range(12):
+        w.wait(perf_job(T + m(5), label=f":amd: w{i}-mi355x"), T + m(5 + 30 * i))
+    w.run(T + m(400))
+    assert w.slack() == []
+
+
+def test_perf_eval_starts_never_count_for_a_ci_pool() -> None:
+    """MI355 perf-eval runs on its own pool: its jobs starting do not mean
+    the ci MI355 pool takes work."""
+    w = World(T)
+    w.starts.append(JobStart("amd_mi355_4", "ci", T + m(1)))
+    w.wait(scan_job("amd_mi355_4", T + m(5)), T + m(500))
+    w.starts += [JobStart(PERF, "perf-eval", T + m(10 + 20 * i)) for i in range(8)]
+    w.run(T + m(126))
+    assert w.pages() == [("12-04 02:07", "pool:MI355")]
+
+
+def test_a_failing_perf_eval_scan_neither_ages_old_waits_into_an_alert_nor_holds_back_ci() -> None:
+    """Perf-eval scans are not required reads. While mi355_perf_eval's scan
+    fails, the 12 jobs kept from its last scan (canceled since) must not
+    age into a perf-eval alert, and ci's gate queue still alerts."""
+    w = World(at("2026-12-24T09:01:00"))
+    w.agents = [PoolAgents(PERF, 0, 0, 0, 30, w.now)]
+    for i in range(12):
+        w.wait(perf_job(at("2026-12-24T09:40:00"), label=f":amd: w{i}-mi355x"), at("2026-12-24T09:50:00"))
+    w.wait(scan_job("amd-cpu", at("2026-12-24T09:05:00"), build=112903), at("2026-12-24T13:00:00"))
+    w.run(at("2026-12-24T09:45:00"))
+    w.failed_scans.add(PERF)
+    w.run(at("2026-12-24T12:00:00"))
+    assert [s[1:5] for s in w.slack()] == [("post", "pipeline", "", "P1"), ("reply", "pipeline", "B@", "P0")]
+    # The scan has failed for over 60 minutes: a P2 line says so, not rule M.
+    assert [line[:38] for line in w.day_lines()] == ["10:47 Unread queue · MI355 perf-eval ·"]
+
+
+def test_an_open_perf_eval_stall_holds_as_it_stands_while_its_scan_fails() -> None:
+    """The stall was posted; then the queue's scan fails while its jobs are
+    canceled. The pool-stop reply must not come from jobs kept from the last
+    scan, and the thread must not end until the queue is scanned again."""
+    w = World(at("2026-12-24T09:01:00"))
+    w.agents = [PoolAgents(PERF, 0, 0, 0, 30, w.now)]
+    for i in range(12):
+        w.wait(perf_job(at("2026-12-24T09:40:00"), label=f":amd: w{i}-mi355x"), at("2026-12-24T10:20:00"))
+    w.run(at("2026-12-24T10:15:00"))
+    posted = [("12-24 10:11", "post", "pool:MI355-PERF", "", "P1")]
+    assert [s[:5] for s in w.slack()] == posted
+    w.failed_scans.add(PERF)
+    w.run(at("2026-12-24T12:30:00"))
+    stall = [s for s in w.slack() if s[2] == "pool:MI355-PERF"]
+    assert [s[:5] for s in stall] == posted
+    w.failed_scans.clear()
+    w.run(at("2026-12-24T13:30:00"))
+    stall = [s for s in w.slack() if s[2] == "pool:MI355-PERF"]
+    assert stall[-1][:2] == ("12-24 13:03", "reply")
+    assert "ended: no perf-eval job waits 30+ minutes at two scans in a row" in stall[-1][5]
+
+
+def test_a_perf_eval_stall_ends_when_a_job_starts_not_when_the_queue_drains() -> None:
+    """2026-12-05: build 879's 12 MI355 jobs waited with no pod from 09:20,
+    pods came back at 10:40, and the jobs then queued for hours as on any
+    night. The thread ends when the first job starts, not hours later when
+    no job has waited 30 minutes for two scans."""
+    w = World(at("2026-12-05T09:01:00"))
+    w.agents = [PoolAgents(PERF, 0, 0, 0, 30, w.now)]
+    back = at("2026-12-05T10:40:00")
+    for i in range(12):
+        w.wait(perf_job(at("2026-12-05T09:20:00"), build=879, label=f":amd: w{i}-mi355x"), back + m(40 * i))
+        w.starts.append(JobStart(PERF, "perf-eval", back + m(40 * i)))
+    w.run(back - m(1))
+    w.agents = [PoolAgents(PERF, 1, 1, 1, 30, back)]
+    w.run(at("2026-12-05T18:00:00"))
+    assert [s[:5] for s in w.slack()] == [
+        ("12-05 09:51", "post", "pool:MI355-PERF", "", "P1"),
+        ("12-05 11:11", "reply", "pool:MI355-PERF", "", None),
+    ]
+    assert w.slack()[-1][5] == "Resolved after 1 h 20 min; peak P1; ended: a job started on MI355 perf-eval"
+
+
+def test_the_first_line_says_longest_wait_only_when_it_is_the_longest_wait() -> None:
+    """gate_queue_stall_1204 at 01:53: a wait kept from before builds were
+    stored has no build to link. The first line then links the oldest wait
+    that has one and says so; the next line gives the longest wait."""
+    from alerting.rocm import render
+    from alerting.rocm.model import Post
+
+    w = World(T)
+    w.wait(scan_job("amd-cpu", T - m(90), build=0, label="bucket job"), T + m(60))
+    w.wait(scan_job("amd-cpu", T - m(70), build=107940, branch="author-08:topic"), T + m(60))
+    w.run(T)
+    post = next(a for _, a in w.actions if isinstance(a, Post) and ":day:" not in a.delivery_id)
+    first, second = (render.plain(line) for line in post.message.lines[:2])
+    assert first == "Oldest linked wait: build 107940 · author-08:topic · job · amd-cpu · waiting 70 min (runnable since 12-03 22:51)"
+    assert second.startswith("2 ci jobs on amd-cpu waiting over 60 min; the longest has waited 90 min.")
+
+
+def test_a_wait_kept_from_an_earlier_scan_keeps_its_branch_and_label() -> None:
+    """Between GPU scans a waiting alert names its job from the last scan as
+    a fresh scan does; an entry kept before branches and labels were stored
+    still reads."""
+    from alerting.rocm import queues, render
+    from alerting.rocm.config import Params
+    from alerting.rocm.context import Context
+    from alerting.rocm.model import EngineState, Observations, StateRow
+
+    runnable = (T - m(31)).isoformat()
+    stored = {
+        "jobs": {
+            "a": ["amd_mi355_1", runnable, 107940, "main", ":amd: (MI355) LoRA"],
+            "b": ["amd_mi355_1", runnable, 107941],
+        }
+    }
+    ctx = Context(now=T, p=Params(), rows={}, jobs={}, failures={}, results={}, open={}, episodes=(), threads=(),
+                  obs=Observations(now=T), state=EngineState(state=StateRow(waiting=stored)), track={})
+    assert sorted(render.plain(queues.waiting_ref(w, T)) for w in queues.waiting_now(ctx)) == [
+        "build 107941 · amd_mi355_1 · waiting 31 min (runnable since 12-03 23:30)",
+        "main build 107940 · :amd: (MI355) LoRA · amd_mi355_1 · waiting 31 min (runnable since 12-03 23:30)",
+    ]

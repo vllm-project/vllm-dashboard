@@ -1,17 +1,26 @@
 """Rules on waiting and starting: Q (gate queue), H (main held), S (nothing
-starts), S per pool (pool stopped), and A, B, C (GPU capacity) (pure)."""
+starts), S per pool (pool stopped), and A, B, C (GPU capacity) (pure).
+
+The perf-eval pools (`config.PERF_POOLS`) get S per pool and A only, at P1,
+both in one `pool:<pool>` thread: their jobs wait hours on a normal night,
+so B and C do not apply, and no merge waits on them. Their scans are not
+required reads: when one fails, their A and S per pool hold as they stand
+until the queue is scanned completely again, and a queue that cannot be
+scanned for 60 minutes is a P2 line (`scan_lines`)."""
 
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 from alerting.rocm import config, pools
-from alerting.rocm.context import Context
-from alerting.rocm.findings import Finding, hhmm, minutes, parse, plural, text
-from alerting.rocm.model import BuildLink, JobAttempt, JobState, Line, Tier
+from alerting.rocm.context import CODE_LIMIT, Context, build_link, clip, daily, utc
+from alerting.rocm.engine import scan_outcomes
+from alerting.rocm.findings import Finding, hhmm, iso, lines_from, minutes, parse, plural, text
+from alerting.rocm.model import BuildLink, Code, JobAttempt, JobState, Line, Segment, Text, Tier
 
 _REFRESH = "refresh-rocm-base-amd"
 _LIMIT_MINUTES = 540
@@ -28,13 +37,14 @@ class Waiting:
 
 
 def waiting_now(ctx: Context) -> list[Waiting]:
-    """`ci` jobs waiting on ROCm queues: this evaluation's scans, and the last
-    scan of queues not scanned now."""
+    """`ci` jobs waiting on ROCm queues and perf-eval jobs on perf-eval
+    queues: this evaluation's scans, and the last scan of queues not scanned
+    now (entries kept before builds, branches and labels were have none)."""
     scanned = {scan.queue for scan in ctx.obs.waiting}
     out = []
     for scan in ctx.obs.waiting:
         for job in scan.jobs:
-            if job.pipeline == config.PIPELINE and config.is_rocm_queue(job.queue) and job.runnable_at:
+            if config.watched(pipeline=job.pipeline, queue=job.queue) and job.runnable_at:
                 out.append(
                     Waiting(job.job_uuid, job.queue, job.runnable_at, job.build_number, job.branch, job.label)
                 )
@@ -45,13 +55,100 @@ def waiting_now(ctx: Context) -> list[Waiting]:
                 continue
             runnable = parse(entry[1])
             if runnable is not None:
-                out.append(Waiting(uuid, str(entry[0]), runnable))
+                build, branch, label = [*entry[2:5], None, None, None][:3]
+                out.append(
+                    Waiting(
+                        uuid,
+                        str(entry[0]),
+                        runnable,
+                        build if isinstance(build, int) else None,
+                        branch if isinstance(branch, str) else None,
+                        label if isinstance(label, str) else None,
+                    )
+                )
     return out
+
+
+def current_queues(ctx: Context) -> set[str]:
+    """Queues whose last scan, on this evaluation or an earlier one (GPU
+    queues are scanned every 10 minutes), was complete: not failed, not
+    deferred and not cut by the page cap. On a good evaluation only a
+    perf-eval scan can have failed or been deferred."""
+    stored = ctx.state.state.waiting.get("complete")
+    complete = dict(stored) if isinstance(stored, dict) else {}
+    complete.update(scan_outcomes(ctx.obs))
+    return {queue for queue, ok in complete.items() if ok is True}
+
+
+def _stale(pool: str, current: set[str]) -> bool:
+    """A perf-eval pool whose queue was not scanned completely last time:
+    the jobs kept from an earlier scan would keep ageing."""
+    return config.is_perf(pool) and any(
+        queue not in current for queue, of in config.PERF_QUEUES.items() if of == pool
+    )
+
+
+def _as_they_stand(ctx: Context, rules: Iterable[str], pool: str) -> list[Finding]:
+    """The pool's open episodes of these rules, unchanged: nothing fires,
+    rises, ends or is reworded until its queue is scanned completely."""
+    out = []
+    for rule in rules:
+        ep = ctx.open.get((rule, pool))
+        if ep is None:
+            continue
+        out.append(
+            Finding(
+                rule=rule,
+                subject=pool,
+                key=str(ep.details.get("key") or f"pool:{pool}"),
+                tier=ep.tier,
+                at=ep.last_evidence_at,
+                holds=True,
+                started_at=ep.started_at,
+                title=str(ep.details.get("title") or ""),
+                lines=lines_from(ep.details.get("lines")),
+                pool=pool,
+            )
+        )
+    return out
+
+
+def linkable(waits: list[Waiting]) -> Waiting:
+    """The first of `waits` (oldest first) whose build is known, so the
+    message can link it; else the first."""
+    return next((w for w in waits if w.build_number), waits[0])
+
+
+def lead_wait(lead: Waiting, oldest: Waiting, now: datetime) -> Line:
+    """The first line of a waiting alert. `lead` is the oldest wait whose
+    build is known; a wait kept from before builds were stored has none, so
+    when it is not the longest wait the line says so."""
+    label = "Longest wait: " if lead is oldest else "Oldest linked wait: "
+    return text(label, *waiting_ref(lead, now))
+
+
+def waiting_ref(w: Waiting, now: datetime) -> Line:
+    """A waiting job: its build (linked to the job when the build is known),
+    branch and label when known, queue, and how long it has waited."""
+    parts: list[Segment] = []
+    if w.build_number:
+        main = w.branch is not None and config.is_main(w.branch)
+        parts.append(build_link(w.build_number, main=main, job_uuid=w.job_uuid, queue=w.queue))
+        if w.branch and not main:
+            parts.append(Text(f" · {clip(w.branch, 60)}"))
+    else:
+        parts.append(Text("a job"))
+    if w.label:
+        parts.append(Text(f" · {clip(w.label)}"))
+    parts.append(
+        Text(f" · {w.queue} · waiting {minutes(now - w.runnable_at)} min (runnable since {hhmm(w.runnable_at)})")
+    )
+    return tuple(parts)
 
 
 def update_starts(ctx: Context) -> dict[str, Any]:
     """The last job start per pool (any pipeline) and the last ROCm GPU start
-    of `ci`, kept between evaluations."""
+    of `ci` (never one on a perf-eval queue), kept between evaluations."""
     track: dict[str, Any] = ctx.track.setdefault("starts", {})
     track.setdefault("since", ctx.now.isoformat())
     pools_last: dict[str, Any] = track.setdefault("pools", {})
@@ -62,16 +159,16 @@ def update_starts(ctx: Context) -> dict[str, Any]:
         before = parse(pools_last.get(pool))
         if before is None or at > before:
             pools_last[pool] = at.isoformat()
-        if pipeline == config.PIPELINE:
+        if pipeline == config.PIPELINE and not config.is_perf(pool):
             before = parse(track.get("ci_gpu"))
             if before is None or at > before:
                 track["ci_gpu"] = at.isoformat()
 
     for start in ctx.obs.starts:
-        if start.queue.startswith("amd_") and config.is_rocm_queue(start.queue):
+        if config.is_gpu_queue(start.queue):
             seen(config.pool_of(start.queue), start.started_at, start.pipeline)
     for agent in ctx.obs.running:
-        gpu = [q for q in agent.queues if q.startswith("amd_") and config.is_rocm_queue(q)]
+        gpu = [q for q in agent.queues if config.is_gpu_queue(q)]
         if gpu:
             seen(config.pool_of(gpu[0]), agent.first_seen, agent.pipeline)
     return track
@@ -101,6 +198,8 @@ def q_findings(ctx: Context, waiting: list[Waiting]) -> list[Finding]:
         at = oldest.runnable_at + (p.q_p0 if tier is Tier.P0 else p.q_p1)
     lines: list[Line] = []
     if oldest is not None:
+        lead = linkable(long)
+        lines.append(lead_wait(lead, oldest, now))
         lines.append(
             text(
                 f"{plural(len(long), 'ci job')} on amd-cpu waiting over {minutes(p.q_p1)} min;"
@@ -108,15 +207,7 @@ def q_findings(ctx: Context, waiting: list[Waiting]) -> list[Finding]:
                 " No gate agent is taking work: bring the gate agents back."
             )
         )
-        for w in long[:5]:
-            lines.append(
-                text(
-                    BuildLink(w.build_number, f"build {w.build_number}", w.job_uuid)
-                    if w.build_number
-                    else "a job",
-                    f" · {w.branch or '?'} · {w.label or '?'} · runnable since {hhmm(w.runnable_at)}",
-                )
-            )
+        lines += [waiting_ref(w, now) for w in long[:5] if w is not lead][:4]
     return [
         Finding(
             rule="Q",
@@ -199,6 +290,15 @@ def h_findings(ctx: Context) -> list[Finding]:
     if held:
         created, build, attempts = held[0]
         probably = _probably(ctx, build, attempts, gate, seen_log)
+        job = min(attempts, key=lambda a: (a.created_at or created, a.job_uuid))
+        lines.append(
+            text(
+                "Main build ",
+                BuildLink(build, f"{build}", job.job_uuid),
+                f"'s gate job ({clip(job.label)}) has not finished {minutes(now - created)} min after it was"
+                f" created at {hhmm(created)}.",
+            )
+        )
         lines.append(text(f"Probably: {probably}"))
         lines.append(
             text(
@@ -206,7 +306,6 @@ def h_findings(ctx: Context) -> list[Finding]:
                 + ", ".join(f"build {b} ({minutes(now - c)} min)" for c, b, _ in held[:10])
             )
         )
-        lines.append(text("Main build ", BuildLink(build, f"{build}"), "'s gate job was created ", hhmm(created)))
     return [
         Finding(
             rule="H",
@@ -381,7 +480,8 @@ def s_findings(ctx: Context, starts: dict[str, Any]) -> list[Finding]:
                 text(
                     f"No ROCm GPU job of ci has started for {minutes(gap)} min (since {hhmm(last)});"
                     f" {plural(len(builds), 'build')} with ROCm jobs created since are each over"
-                    f" {minutes(p.s_build_age)} min old."
+                    f" {minutes(p.s_build_age)} min old",
+                    *((", the oldest ", BuildLink(builds[0][1], f"build {builds[0][1]}"), ".") if builds else (".",)),
                 ),
             ),
             end_at=None if holds else now,
@@ -399,8 +499,12 @@ def sp_findings(ctx: Context, waiting: list[Waiting], starts: dict[str, Any]) ->
         if w.queue != config.GATE_QUEUE:
             by_pool[config.pool_of(w.queue)].append(w)
     subjects = set(by_pool) | {s for (rule, s) in ctx.open if rule == "SP"}
+    current = current_queues(ctx)
     out = []
     for pool in sorted(subjects):
+        if _stale(pool, current):
+            out += _as_they_stand(ctx, ("SP",), pool)
+            continue
         last = parse(last_by_pool.get(pool)) or since
         stuck = sorted(
             (w for w in by_pool.get(pool, []) if now - w.runnable_at >= p.sp_wait and last < w.runnable_at),
@@ -410,12 +514,14 @@ def sp_findings(ctx: Context, waiting: list[Waiting], starts: dict[str, Any]) ->
         holds = bool(stuck) or (ep is not None and last < ep.started_at)
         if not holds and ep is None:
             continue
+        name = config.pool_name(pool, stuck[0].queue if stuck else None)
         lines: list[Line] = []
         if stuck:
+            lines.append(lead_wait(linkable(stuck), stuck[0], now))
             lines.append(
                 text(
-                    f"{plural(len(stuck), 'ci job')} of {pool} waited {minutes(now - stuck[0].runnable_at)} min at most,"
-                    f" and no job of any pipeline has started on {pool} since {hhmm(last)}."
+                    f"{plural(len(stuck), _jobs(pool))} of {name} waited {minutes(now - stuck[0].runnable_at)} min at most,"
+                    f" and no job of any pipeline has started on {name} since {hhmm(last)}."
                 )
             )
         out.append(
@@ -423,11 +529,11 @@ def sp_findings(ctx: Context, waiting: list[Waiting], starts: dict[str, Any]) ->
                 rule="SP",
                 subject=pool,
                 key=f"pool:{pool}",
-                tier=Tier.P0,
+                tier=Tier.P1 if config.is_perf(pool) else Tier.P0,
                 at=stuck[0].runnable_at + p.sp_wait if stuck else now,
                 holds=holds,
                 started_at=now if ep is None else ep.started_at,
-                title=f"look at the pool's agents and nodes: {pool} stopped taking work",
+                title=f"look at the pool's agents and nodes: {name} stopped taking work",
                 lines=tuple(lines),
                 pool=pool,
                 end_at=None if holds else now,
@@ -437,12 +543,87 @@ def sp_findings(ctx: Context, waiting: list[Waiting], starts: dict[str, Any]) ->
     return out
 
 
+def _jobs(pool: str) -> str:
+    """What waits on the pool: perf-eval jobs on a perf-eval pool."""
+    return "perf-eval job" if config.is_perf(pool) else "ci job"
+
+
+# ---------------------------------------------------------------------------
+# Perf-eval queues that cannot be scanned
+# ---------------------------------------------------------------------------
+
+_SCAN_CAUSES = {
+    "failed": "failed",
+    "deferred": "was deferred (GraphQL point budget)",
+    "cut": "was cut off (too many waiting jobs)",
+}
+
+
+def scan_lines(ctx: Context) -> tuple[list[tuple[str, Line]], list[tuple[str, Line]]]:
+    """New and rewritten P2 lines for perf-eval queues whose waiting scan has
+    not read them for `monitor_after` (60 minutes, 2+ scans): failed,
+    deferred or cut off every time. ci is still checked (these scans are not
+    required reads), so this is not rule M. A new line each UTC day it
+    lasts; the last one is rewritten when a scan reads the queue again."""
+    now = ctx.now
+    track: dict[str, Any] = ctx.track.setdefault("perf_scans", {})
+    for queue in [q for q in track if q not in config.PERF_QUEUES]:
+        del track[queue]
+    health = {h.name.removeprefix("waiting:"): h for h in ctx.obs.health if h.name.startswith("waiting:")}
+    scans = {scan.queue: scan for scan in ctx.obs.waiting}
+    new: list[tuple[str, Line]] = []
+    updates: list[tuple[str, Line]] = []
+    for queue, pool in config.PERF_QUEUES.items():
+        entry = track.get(queue)
+        scan, read = scans.get(queue), health.get(queue)
+        if scan is not None and scan.complete:
+            if isinstance(entry, dict) and entry.get("line"):
+                updates.append((str(entry["line"]), _scan_line(entry, pool, read_at=now)))
+            track.pop(queue, None)
+            continue
+        if scan is None and read is None:
+            continue
+        cause = "cut" if scan is not None else "deferred" if read is not None and read.deferred else "failed"
+        entry = dict(entry) if isinstance(entry, dict) else {"since": iso(now), "tries": 0}
+        entry["tries"] = int(entry.get("tries", 0)) + 1
+        causes = list(entry.get("causes", ()))
+        entry["causes"] = causes if cause in causes else [*causes, cause]
+        # The first error stays, so the line is not rewritten on every scan.
+        if cause == "failed" and not entry.get("error") and read is not None and read.error:
+            entry["error"] = clip(read.error, CODE_LIMIT)
+        track[queue] = entry
+        since = parse(entry.get("since")) or now
+        if entry["tries"] >= 2 and now - since >= ctx.p.monitor_after:
+            line_id = f"scan:{queue}:{iso(since)}:{now.date().isoformat()}"
+            if entry.get("line") != line_id:
+                entry["line"], entry["at"] = line_id, iso(now)
+            new.append((line_id, _scan_line(entry, pool)))
+    return new, updates
+
+
+def _scan_line(entry: dict[str, Any], pool: str, *, read_at: datetime | None = None) -> Line:
+    """`Unread queue · MI355 perf-eval · every waiting scan since 20:01 UTC
+    failed · `<error>` · ci is still checked; ...`, and how it ended once a
+    scan reads the queue again."""
+    since, at = parse(entry.get("since")), parse(entry.get("at"))
+    causes = " or ".join(_SCAN_CAUSES[c] for c in entry.get("causes", ()) if c in _SCAN_CAUSES)
+    error = entry.get("error")
+    return daily(
+        "Unread queue",
+        config.pool_name(pool),
+        f"every waiting scan since {utc(since, at)} {causes or 'failed'}",
+        (Code(str(error)),) if error else None,
+        "ci is still checked; this pool's no-agents and pool-stopped alerts hold until it is read",
+        f"read again at {utc(read_at, at)}" if read_at is not None else None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # A, B, C
 # ---------------------------------------------------------------------------
 
 
-def capacity_findings(ctx: Context, waiting: list[Waiting]) -> list[Finding]:
+def capacity_findings(ctx: Context, waiting: list[Waiting], starts: dict[str, Any]) -> list[Finding]:
     p, now = ctx.p, ctx.now
     scanned = {scan.queue for scan in ctx.obs.waiting if scan.queue != config.GATE_QUEUE}
     by_queue: dict[str, list[Waiting]] = defaultdict(list)
@@ -453,17 +634,34 @@ def capacity_findings(ctx: Context, waiting: list[Waiting]) -> list[Finding]:
     pools_seen = {config.pool_of(q) for q in by_queue} | {
         s for (rule, s) in ctx.open if rule in ("A", "B", "C")
     }
+    last_by_pool = starts.get("pools", {})
+    current = current_queues(ctx)
     out = []
     for pool in sorted(pools_seen):
+        perf = config.is_perf(pool)
+        if _stale(pool, current):
+            out += _as_they_stand(ctx, ("A",), pool)
+            continue
         queues = sorted(q for q in by_queue if config.pool_of(q) == pool)
         waits = [w for q in queues for w in by_queue[q]]
+        name = config.pool_name(pool, queues[0] if queues else None)
         long30 = [w for w in waits if now - w.runnable_at >= p.ab_wait]
-        long90 = [w for w in waits if now - w.runnable_at >= p.c_wait]
+        long90 = [] if perf else [w for w in waits if now - w.runnable_at >= p.c_wait]
         candidates: dict[str, tuple[Tier, str]] = {}
-        pool_agents = [agents[q] for q in queues if q in agents]
-        if long30 and pool_agents and sum(a.agents_total_peak for a in pool_agents) == 0:
-            candidates["A"] = (Tier.P0, f"no agents on {pool} while {plural(len(long30), 'ci job')} waited 30+ min")
-        for q in queues:
+        # A perf-eval pool's agents are its queue's, waiting jobs or not.
+        agent_queues = [q for q, of in config.PERF_QUEUES.items() if of == pool] if perf else queues
+        pool_agents = [agents[q] for q in agent_queues if q in agents]
+        peak = sum(a.agents_total_peak for a in pool_agents) if pool_agents else None
+        last_start = parse(last_by_pool.get(pool))
+        # On a perf-eval pool (one pod per job) a job that started in the
+        # last 30 minutes ran on an agent, whatever the snapshots show.
+        started_lately = perf and last_start is not None and now - last_start < p.ab_wait
+        if long30 and peak == 0 and not started_lately:
+            candidates["A"] = (
+                Tier.P1 if perf else Tier.P0,
+                f"no agents while {plural(len(long30), _jobs(pool))} waited 30+ min",
+            )
+        for q in () if perf else queues:
             limit = pools.queue_limit(q)
             a = agents.get(q)
             if limit is None or a is None or pools.mixed_size(q):
@@ -483,7 +681,7 @@ def capacity_findings(ctx: Context, waiting: list[Waiting]) -> list[Finding]:
                 Tier.P1,
                 f"{plural(len(long90), 'ci job')} waited 90+ min; the longest {minutes(now - oldest.runnable_at)} min ({oldest.queue})",
             )
-        for rule in ("A", "B", "C"):
+        for rule in ("A",) if perf else ("A", "B", "C"):
             ep = ctx.open.get((rule, pool))
             cand = candidates.get(rule)
             quiet_scans = int(ep.details.get("quiet_scans", 0)) if ep else 0
@@ -492,25 +690,42 @@ def capacity_findings(ctx: Context, waiting: list[Waiting]) -> list[Finding]:
                 quiet_scans += 1
             elif long30:
                 quiet_scans = 0
-            holds = cand is not None or (ep is not None and quiet_scans < p.capacity_quiet_scans)
+            details: dict[str, Any] = {"quiet_scans": quiet_scans}
+            ended = quiet_scans >= p.capacity_quiet_scans
+            end_reason = f"no {_jobs(pool)} waits 30+ minutes at two scans in a row"
+            if perf and ep is not None:
+                # Its jobs queue for hours on a normal night, so A also ends
+                # when the pool runs jobs again.
+                back = int(ep.details.get("agents_back", 0))
+                if pool_scanned:
+                    back = back + 1 if peak else 0
+                details["agents_back"] = back
+                if last_start is not None and last_start > ep.started_at:
+                    ended, end_reason = True, f"a job started on {name}"
+                elif back >= p.capacity_quiet_scans:
+                    ended, end_reason = True, f"{name} has agents again at two scans in a row"
+            holds = cand is not None or (ep is not None and not ended)
             if not holds and ep is None:
                 continue
             tier, what = cand if cand else (ep.tier if ep and ep.tier else Tier.P1, "")
+            # The title says what holds; the body where.
+            ordered = sorted(waits, key=lambda w: (w.runnable_at, w.job_uuid))
+            lines: list[Line] = [lead_wait(linkable(ordered), ordered[0], now)] if ordered and what else []
             out.append(
                 Finding(
                     rule=rule,
                     subject=pool,
-                    key=f"capacity:{pool}",
+                    key=f"pool:{pool}" if perf else f"capacity:{pool}",
                     tier=tier,
                     at=now,
                     holds=holds,
                     started_at=now if ep is None else ep.started_at,
-                    title=f"look at the pool's capacity: {pool}" + (f", {what}" if what else ""),
-                    lines=(text(what),) if what else (),
+                    title=f"look at the pool's capacity: {name}" + (f", {what}" if what else ""),
+                    lines=tuple(lines),
                     pool=pool,
                     end_at=None if holds else now,
-                    end_reason=None if holds else "no ci job waits 30+ minutes at two scans in a row",
-                    details={"quiet_scans": quiet_scans},
+                    end_reason=None if holds else end_reason,
+                    details=details,
                 )
             )
     return out

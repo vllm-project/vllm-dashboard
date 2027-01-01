@@ -3,8 +3,11 @@ engine (docs/rocm-rules.md, "What Slack shows")."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import timedelta
+
+import pytest
 
 from alerting.rocm.simulator import END, World, at, gate, job, passed, pr_branch, scan_job
 
@@ -417,3 +420,93 @@ def test_rule_m_keeps_its_reasons_when_it_resolves() -> None:
     edit = [a for _, a in w.actions if isinstance(a, Edit) and "monitor" in a.delivery_id][-1]
     lines = [str(line) for line in edit.message.lines]
     assert "Resolved after" in lines[0] and any("It was: no good evaluation since" in line for line in lines[1:])
+
+
+def test_a_long_day_shows_its_newest_lines_within_slack_limits() -> None:
+    """Slack refuses a message whose blocks hold more than about 12,000
+    characters of text. With every line linked, a busy day shows the newest
+    lines that fit and says how many it leaves out."""
+    start = at("2026-12-09T00:01:00")
+    w = World(start)
+    for i in range(80):
+        w.add(gate(start + m(10 + 10 * i), build=700000 + i, rules=()))
+    w.run(start + h(15))
+    day = [a for _, a in w.actions if ":day:" in a.delivery_id][-1]
+    payload = render.render(day.message)
+    sections = [block["text"]["text"] for block in payload["blocks"][1:]]
+    body = "\n".join(sections)
+
+    stored = w.state.days[0].lines
+    assert len(stored) > 80 and day.message.title == f"daily message 2026-12-09: {len(stored)} P2 lines"
+    assert sum(len(text) for text in sections) < 10_000 and len(payload["blocks"]) < 50
+    hidden = re.search(r"(\d+) earlier lines are not shown; the newest (\d+) are\.", body)
+    assert hidden is not None and int(hidden.group(1)) + int(hidden.group(2)) == len(stored)
+    assert body.splitlines()[-1] == render.line(stored[-1])
+
+
+def test_a_line_rewritten_after_its_day_is_no_longer_loaded_is_not_posted_again() -> None:
+    """A pods line posted on 12-25 whose jobs settle on 12-27: the store
+    loads only yesterday and today, so the update is dropped instead of
+    becoming a new line in the 12-27 message."""
+    from datetime import date
+
+    from alerting.rocm.findings import Finding, lines_json
+    from alerting.rocm.model import DayMessageRow, EpisodeRow, Strong, Text
+    from alerting.rocm.threads import Board
+
+    now, started = at("2026-12-27T09:00:00"), at("2026-12-25T22:00:00")
+    posted = (Strong("Pods"), Text(" · MI355 perf-eval · waiting for its automatic retry"))
+    settled = (Strong("Pods"), Text(" · MI355 perf-eval · recovered by retry at 08:58 UTC"))
+    ep = EpisodeRow("I:x", "I", "x", "open", started, started, details={"day": ["pods:x"], "day_text": {"pods:x": lines_json([posted])[0]}})
+    yesterday = DayMessageRow(date(2026, 12, 26), "r26", "live", (), {"ids": [], "at": {}})
+    board = Board(now=now, threads=[], episodes=[ep], days=[yesterday], params=Params(), live=True, bootstrap=False)
+    finding = Finding(rule="I", subject="x", key="pool:MI355-PERF/pods", tier=Tier.P2, at=now, holds=True, started_at=started,
+                      title="t", day_lines=(("pods:x", settled),), day_only=True, pool="MI355-PERF", cls="pods")
+    board.apply([finding])
+    assert [render.plain(line) for day in board.days.values() for line in day.lines] == []
+
+
+@pytest.mark.parametrize("how", ["fails", "is deferred"])
+def test_a_perf_eval_queue_that_cannot_be_scanned_is_a_quiet_day_line_not_rule_m(how: str) -> None:
+    """Perf-eval scans are not required reads, so ci is still checked: a
+    perf-eval queue that cannot be scanned for 60 minutes is a P2 line
+    saying so and why, never rule M's "nothing is being checked" and never
+    a mention; the line says when a scan reads the queue again."""
+    w = World(T)
+    w.wait(scan_job("mi355_perf_eval", T + m(500), pipeline="perf-eval"), T + m(600))
+    (w.failed_scans if how == "fails" else w.deferred_scans).add("mi355_perf_eval")
+    w.run(T + m(58))
+    assert w.day_lines() == []
+    w.run(T + m(90))
+    w.failed_scans.clear()
+    w.deferred_scans.clear()
+    w.run(T + m(100))
+
+    assert w.slack() == []
+    assert {a.message.mention for _, a in w.actions} == {Mention.NONE}
+    why = "failed · `SourceError: 502`" if how == "fails" else "was deferred (GraphQL point budget)"
+    assert w.day_lines() == [
+        f"22:01 Unread queue · MI355 perf-eval · every waiting scan since 21:01 UTC {why} · ci is still"
+        " checked; this pool's no-agents and pool-stopped alerts hold until it is read · read again at 22:33 UTC"
+    ]
+
+
+def test_a_perf_eval_queue_unread_past_midnight_is_said_again_the_next_day() -> None:
+    """A queue that stays unread gets a line in each day's message, so a
+    lasting failure is not said once and forgotten; only the newest line
+    says when a scan read it again."""
+    start = at("2026-12-08T22:31:00")
+    w = World(start)
+    w.wait(scan_job("mi355_perf_eval", start + h(50), pipeline="perf-eval"), start + h(60))
+    w.failed_scans.add("mi355_perf_eval")
+    w.run(start + m(120))
+    w.failed_scans.clear()
+    w.run(start + m(130))
+
+    days = sorted(w.state.days, key=lambda d: d.day)
+    lines = [(d.day.isoformat(), render.plain(line)) for d in days for line in d.lines]
+    assert [(day, line.split(" failed")[0]) for day, line in lines] == [
+        ("2026-12-08", "23:31 Unread queue · MI355 perf-eval · every waiting scan since 22:31 UTC"),
+        ("2026-12-09", "00:01 Unread queue · MI355 perf-eval · every waiting scan since 12-08 22:31 UTC"),
+    ]
+    assert lines[0][1].endswith("hold until it is read") and lines[1][1].endswith("read again at 00:33 UTC")
