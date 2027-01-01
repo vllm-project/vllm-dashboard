@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from alerting.rocm import config
 from alerting.rocm.model import (
     BuildLink,
     Code,
@@ -60,9 +61,12 @@ class Finding:
     end_at: datetime | None = None
     end_reason: str | None = None
     notes: tuple[Note, ...] = ()
-    day_lines: tuple[tuple[str, str], ...] = ()
+    # P2 lines of the daily message, by line id.
+    day_lines: tuple[tuple[str, Line], ...] = ()
     # Visible only as a day line (a pods incident on one build).
     day_only: bool = False
+    # Rule K at P2 with no thread holding the group: its daily line.
+    count_line: Line = ()
     # A new streak inside an episode that is still held (rule K).
     streak: str | None = None
     details: Mapping[str, Any] = field(default_factory=dict)
@@ -113,7 +117,10 @@ def segment_json(part: Segment) -> list[Any]:
     if isinstance(part, Code):
         return ["c", part.text]
     if isinstance(part, BuildLink):
-        return ["b", part.build_number, part.label, part.job_uuid]
+        # The pipeline only when it is not ci: stored ci lines and root
+        # hashes stay as they were.
+        out: list[Any] = ["b", part.build_number, part.label, part.job_uuid]
+        return out if part.pipeline == config.PIPELINE else [*out, part.pipeline]
     return ["p", part.number, part.label]
 
 
@@ -127,7 +134,8 @@ def segment_from(raw: Sequence[Any]) -> Segment | None:
         if kind == "c":
             return Code(str(raw[1]))
         if kind == "b":
-            return BuildLink(int(raw[1]), str(raw[2]), raw[3] if isinstance(raw[3], str) else None)
+            pipeline = raw[4] if len(raw) > 4 and isinstance(raw[4], str) else config.PIPELINE
+            return BuildLink(int(raw[1]), str(raw[2]), raw[3] if isinstance(raw[3], str) else None, pipeline)
         if kind == "p":
             return PullLink(int(raw[1]), raw[2] if isinstance(raw[2], str) else None)
     except (IndexError, TypeError, ValueError):
@@ -140,11 +148,15 @@ def lines_json(lines: Iterable[Line]) -> list[list[list[Any]]]:
 
 
 def lines_from(raw: Any) -> tuple[Line, ...]:
-    if not isinstance(raw, list):
+    """Stored lines: JSON segment lists, or plain strings (daily lines
+    written before they had segments), which read as text."""
+    if not isinstance(raw, (list, tuple)):
         return ()
-    out = []
+    out: list[Line] = []
     for line in raw:
-        if isinstance(line, list):
+        if isinstance(line, str):
+            out.append((Text(line),))
+        elif isinstance(line, list):
             parts = tuple(p for p in (segment_from(x) for x in line if isinstance(x, list)) if p)
             out.append(parts)
     return tuple(out)

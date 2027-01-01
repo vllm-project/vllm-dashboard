@@ -3,6 +3,7 @@ evaluation, the version fence, and outbox rows with their dependencies."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -11,6 +12,7 @@ import pytest
 
 from alerting.commands import ScheduledCommand
 from alerting.ports import AlertPath, DeliveryMode, DestinationMode, NotificationIntent
+from alerting.rocm import render
 from alerting.rocm import store as rocm_store
 from alerting.rocm.config import Config
 from alerting.rocm.model import (
@@ -227,7 +229,10 @@ def test_load_reads_the_look_back_and_maps_rows() -> None:
     assert attempt.attempt.retry_rules == (RetryRule("75", "*", 2),)
     assert attempt.read_status is ReadStatus.READ
     assert connection.params[1] == (NOW - timedelta(hours=96),)
-    assert connection.params[3] == (NOW - timedelta(hours=24),)
+    # Resolved threads for 48 hours (a perf-eval thread reopens within 48),
+    # ended episodes for 24.
+    assert connection.params[3] == (NOW - timedelta(hours=48),)
+    assert connection.params[4] == (NOW - timedelta(hours=24),)
 
 
 def test_the_runtime_factory_builds_without_touching_the_network(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -264,6 +269,42 @@ def test_a_loaded_pull_request_attempt_keeps_its_unit_on_a_re_read() -> None:
     assert row.attempt.pull_request == 4242 and row.unit == "pr:4242"
 
 
+def test_a_loaded_perf_eval_attempt_stays_in_the_ledger_on_a_re_read() -> None:
+    """The table has no pipeline column; the queue gives it, so a re-read
+    span keeps a perf-eval row a perf-eval candidate."""
+    from alerting.rocm.engine import ingest
+    from alerting.rocm.model import EngineState, Observations
+
+    values = (
+        "00000000-0000-4000-8000-000000000010", 911, "main", "main:911", True,
+        "graphql", None, ":amd: kimi_k3-mi355x", ":amd: kimi_k3-mi355x", "mi355_perf_eval", "MI355-PERF",
+        None, None, NOW, NOW, "failed", -1, "PROCESS_RUN_ERROR",
+        False, False, None, None, None, None,
+        True, None, NOW, "none", 0, False, "containers_never_connected", "pods", None, None, None, NOW,
+    )
+    row = rocm_store._attempt_row(values)
+    reread = replace(row.attempt, source=AttemptSource.OTEL, signal_reason=None)
+
+    changed = ingest(EngineState(attempts=(row,)), Observations(now=NOW, attempts=(reread,)), Config())
+
+    assert row.attempt.pipeline == "perf-eval"
+    assert changed[row.job_uuid].read_status is ReadStatus.NONE
+    assert changed[row.job_uuid].attempt.signal_reason == "PROCESS_RUN_ERROR"
+
+
+def test_a_loaded_hint_written_with_a_signature_name_reads_without_it() -> None:
+    """Rows written before hints left out the signature's name still show
+    no internal key."""
+    values = (
+        "00000000-0000-4000-8000-000000000011", 112903, "main", "main:112903", True,
+        "graphql", "image-build-amd", ":docker: Build ROCm test image", "image-build-amd", "amd-cpu", "amd-cpu",
+        None, None, NOW, NOW, "failed", 1, None,
+        False, False, None, None, None, None,
+        True, None, NOW, "read", 1, False, None, None, "gpu_no_device: #38 5.543 Error: x", None, None, NOW,
+    )
+    assert rocm_store._attempt_row(values).line == "#38 5.543 Error: x"
+
+
 def test_nul_bytes_are_stripped_from_every_value_written() -> None:
     connection = Connection()
     store = PostgresRocmStore(lambda: connection)
@@ -285,3 +326,36 @@ def test_nul_bytes_are_stripped_from_every_value_written() -> None:
 
     written = [value for _, params in connection.calls for value in params if isinstance(value, str)]
     assert written and not any("\x00" in value or "\\u0000" in value for value in written)
+
+
+class DayConnection(LoadConnection):
+    """A load that finds one daily message with the given stored lines."""
+
+    def __init__(self, lines: list[Any]) -> None:
+        super().__init__()
+        self.lines = lines
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Result:
+        if "FROM alerting_rocm_day_messages" in sql:
+            self.params.append(params)
+            return Result((NOW.date(), "rocm:day:2026-12-08:root", "live", self.lines, {"ids": ["a", "b"]}, 3))
+        return super().execute(sql, params)
+
+
+def test_day_lines_load_old_strings_and_segment_lists_and_are_written_as_segment_lists() -> None:
+    """Live rows written before day lines had segments hold plain strings:
+    they load as text and render as it. New lines are JSON segment lists."""
+    old = "00:01 gate: image-build-amd ended failed on main build 112903, exit 1, no known line"
+    new = [["t", "19:33 "], ["s", "Pods"], ["t", " · MI355 DPX · "], ["b", 113163, "main build 113163", None]]
+    day = PostgresRocmStore(lambda: DayConnection([old, new])).load(now=NOW, cfg=Config()).days[0]
+
+    assert [render.line(line) for line in day.lines] == [
+        old,
+        "19:33 *Pods* · MI355 DPX · <https://buildkite.com/vllm/ci/builds/113163|main build 113163>",
+    ]
+    connection = Connection()
+    PostgresRocmStore(lambda: connection).commit(
+        command=COMMAND, delta=StateDelta(state=StateRow(version=4), days=(day,)), intents=(), expected_version=3, now=NOW
+    )
+    written = next(params for sql, params in connection.calls if sql.startswith("INSERT INTO alerting_rocm_day_messages"))
+    assert json.loads(written[3]) == [[["t", old]], new]

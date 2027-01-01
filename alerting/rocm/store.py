@@ -18,7 +18,9 @@ from alerting.commands import ScheduledCommand
 from alerting.ports import Clock, NotificationIntent, SlackPort
 from alerting.postgres import PostgresAlertStore, _executemany
 from alerting.runtime import AlertingRuntime
+from alerting.rocm import config, signatures
 from alerting.rocm.config import Config
+from alerting.rocm.findings import lines_from, lines_json
 from alerting.rocm.model import (
     AttemptRow,
     AttemptSource,
@@ -40,6 +42,8 @@ from alerting.rocm.model import (
 )
 
 _PIPELINE_FROM_URL = re.compile(r"^https://buildkite\.com/[^/]+/([^/]+)/builds/")
+# The queues the snapshot reads cover: ROCm's, and perf-eval's.
+_PERF_QUEUES = list(config.PERF_QUEUES)
 
 
 class StaleStateError(RuntimeError):
@@ -145,7 +149,9 @@ def _attempt_row(row: Sequence[Any]) -> AttemptRow:
     ) = row
     attempt = JobAttempt(
         job_uuid=job_uuid,
-        pipeline="ci",
+        # No column of its own: only perf-eval's jobs on its queues and ci's
+        # enter the ledger.
+        pipeline=config.pipeline_of(queue),
         build_number=int(build_number),
         branch=branch,
         queue=queue,
@@ -183,7 +189,8 @@ def _attempt_row(row: Sequence[Any]) -> AttemptRow:
         events_read=bool(events_read),
         signature=signature,
         signature_class=signature_class,
-        line=line,
+        # Hints written before they left out the signature's name.
+        line=signatures.without_name(line) if signature in (None, signatures.PRE_TEST_STOP) else line,
         event_text=event_text,
         recovered_at=recovered_at,
         observed_at=observed_at,
@@ -301,7 +308,7 @@ class PostgresRocmStore:
                 WHERE status = 'open' OR resolved_at >= %s
                 ORDER BY opened_at, thread_uid
                 """,
-                (history,),
+                (now - cfg.thread_history,),
             ).fetchall()
             episodes = connection.execute(
                 f"""
@@ -342,7 +349,7 @@ class PostgresRocmStore:
                     day=row[0],
                     root_delivery_id=row[1],
                     root_mode=row[2],
-                    lines=tuple(row[3] or ()),
+                    lines=lines_from(row[3] or []),
                     summary=dict(row[4]) if row[4] is not None else None,
                     edit_seq=int(row[5]),
                 )
@@ -446,7 +453,7 @@ class PostgresRocmStore:
                         """,
                         [
                             (
-                                d.day, d.root_delivery_id, d.root_mode, _json(list(d.lines)),
+                                d.day, d.root_delivery_id, d.root_mode, _json(lines_json(d.lines)),
                                 _json(dict(d.summary)) if d.summary is not None else None,
                                 d.edit_seq, now,
                             )
@@ -504,11 +511,11 @@ class PostgresRocmStore:
                        count(*), max(polled_at)
                 FROM queue_snapshots
                 WHERE polled_at >= %s
-                  AND (queue = 'amd-cpu' OR starts_with(queue, 'amd_'))
+                  AND (queue = 'amd-cpu' OR starts_with(queue, 'amd_') OR queue = ANY(%s))
                 GROUP BY queue
                 ORDER BY queue
                 """,
-                (since,),
+                (since, _PERF_QUEUES),
             ).fetchall()
         return [
             PoolAgents(
@@ -533,12 +540,12 @@ class PostgresRocmStore:
                   AND job_url IS NOT NULL
                   AND EXISTS (
                       SELECT 1 FROM unnest(queues) AS q
-                      WHERE q = 'amd-cpu' OR starts_with(q, 'amd_')
+                      WHERE q = 'amd-cpu' OR starts_with(q, 'amd_') OR q = ANY(%s)
                   )
                 GROUP BY agent_name, queues, job_url, build_number, job_label
                 ORDER BY min(polled_at), agent_name
                 """,
-                (since,),
+                (since, _PERF_QUEUES),
             ).fetchall()
         agents = []
         for row in rows:

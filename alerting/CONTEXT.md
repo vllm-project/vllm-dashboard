@@ -118,16 +118,25 @@ _Avoid_: Coverage alert
 
 **ROCm Evaluation**:
 One two-minute pass of the ROCm path: it reads every branch of `ci` for ROCm
-jobs, merges what it read into the ROCm attempts ledger, and runs the rules.
+jobs (and the perf-eval queues), merges what it read into the ROCm attempts
+ledger, and runs the rules.
 It is good when every required read returned completely and the job data is
-fresh; only a good one can fire, rise or resolve an alert.
+fresh (the perf-eval queue scans are not required); only a good one can
+fire, rise or resolve an alert.
 _Avoid_: Scan, poll
 
 **ROCm Attempt**:
-One Buildkite job id of a ROCm job of `ci` (on `amd-cpu` or an `amd_` queue)
-that failed, not soft-failed, or ended without starting. An automatic retry
-is a new attempt.
+One Buildkite job id of a ROCm job of `ci` (on `amd-cpu` or an `amd_` queue),
+or of a perf-eval job on a Perf-eval Pool's queue, that failed, not
+soft-failed, or ended without starting. An automatic retry is a new attempt.
 _Avoid_: Job failure, run
+
+**Perf-eval Pool**:
+`MI355-PERF` or `MI300-PERF`: the `perf-eval` pipeline's queues
+(`mi355_perf_eval`, `mi300_perf_eval`), one pod per job. Only the pool rules
+(no agents, pool stopped, pods) see its jobs, at P1 at most; no `ci` count
+includes them.
+_Avoid_: Perf queue, benchmark pool
 
 **Unit**:
 What ROCm counts treat as one: a main build, a pull request with all its
@@ -152,9 +161,19 @@ from the job's own retry rules. A job whose automatic retry passed is
 recovered by retry; a pass after a manual retry is not.
 _Avoid_: Hard failure, final failure
 
+**Group Pass**:
+A build on which every job of a ROCm Group finished and none stands failed:
+from a pass check, or from pass spans (the group's job passed, or all N
+shards of a `Shard k/N` group did) when no job of the group on the build
+stands failed. The pass memory keeps each group's newest Group Pass and
+newest main one, so messages name the real last pass.
+_Avoid_: Green build, passing shard
+
 **ROCm Incident**:
 Jobs whose logs or fields show one infrastructure class (credentials,
 Docker Hub, DNS, hardware, pods, Hugging Face) on one thread key, with gaps
-of at most 30 minutes between them. One incident is one ROCm Alert Thread
-(`<key>/<class>`), which never reopens once resolved.
+of at most 30 minutes between them (6 hours on a Perf-eval Pool). One
+incident is one ROCm Alert Thread
+(`<key>/<class>`), which never reopens once resolved; on a Perf-eval Pool a
+later incident within 48 hours reopens it.
 _Avoid_: Outage, cluster

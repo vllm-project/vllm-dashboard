@@ -5,12 +5,27 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from alerting.rocm.simulator import World, at, gate, job, passed, pr_branch, scan_job
+from dataclasses import replace
 
-from alerting.rocm.model import RetryRule
+from alerting.rocm.simulator import END, World, at, gate, job, passed, pr_branch, scan_job
+
+from alerting.rocm import render
+from alerting.rocm.model import Post, RetryRule
 
 T = at("2026-11-02T00:01:00")
 GROUP = ":amd: (MI300) LoRA"
+BK = "https://buildkite.com/vllm/ci/builds"
+GH = "https://github.com/vllm-project/vllm/pull"
+
+
+def uid(n: int) -> str:
+    """A job uuid the simulator's own counter never makes."""
+    return f"11111111-0000-4000-8000-{n:012d}"
+
+
+def kind(line: str) -> str:
+    """The kind of a day line as it reads: `Count` in `01:11 Count · ...`."""
+    return line.split(" ", 1)[1].split(" · ", 1)[0]
 
 
 def h(n: float) -> timedelta:
@@ -48,19 +63,27 @@ def test_a_pull_request_failing_its_own_tests_on_many_rebuilds_never_alerts() ->
 
 def test_k_gives_a_p2_line_at_3_a_p1_thread_at_5_and_a_plain_count_reply_at_10() -> None:
     w = World(T)
-    w.add(fail(T + m(10)), fail(T + m(20), unit=7))
+    w.add(fail(T + m(10), build=500001, job_uuid=uid(1)), fail(T + m(20), unit=7, build=500002, job_uuid=uid(2)))
     run(w, 1)
     assert w.day_lines() == []
-    w.add(fail(T + h(1) + m(10), unit=8))
+    w.add(fail(T + h(1) + m(10), unit=8, build=500003, job_uuid=uid(3)))
     run(w, 2)
-    assert [line.split(" ", 1)[1] for line in w.day_lines()] == [
-        f"count: {GROUP} failed on 3 pull requests or main builds since its last pass"
+    assert w.day_mrkdwn() == [
+        f"01:11 *Count* · {GROUP} · MI300 · failed its tests on 3 pull requests or main builds since its last"
+        f" pass (96 h at most) · <{BK}/500003#{uid(3)}|build 500003> (<{GH}/90008|PR #90008>), <{BK}/500002#{uid(2)}|build"
+        f" 500002> (<{GH}/90007|PR #90007>), <{BK}/500001#{uid(1)}|main build 500001>"
+        " · newest: exit 1 after 10 min · `failed: tests/test_x.py::test_y - AssertionError`"
     ]
     assert w.slack() == []
     w.add(fail(T + h(2) + m(10), unit=1), fail(T + h(2) + m(30), unit=2))
     run(w, 3)
     assert w.slack() == [
         ("11-02 02:31", "post", "tests", "", "P1", f"look at {GROUP}: failed its tests on 5 pull requests or main builds"),
+    ]
+    root = next(a for _, a in w.actions if isinstance(a, Post) and ":day:" not in a.delivery_id)
+    # 10 adds a reply, not a tier.
+    assert "Count 5 (P2 at 3, P1 at 5, a P1 reply at 10); a P1 reply needs 5 more" in [
+        render.plain(line) for line in root.message.lines
     ]
     for i in range(5):
         w.add(fail(T + h(3) + m(10 * i + 5), unit=10 + i))
@@ -96,6 +119,14 @@ def test_a_pass_on_any_branch_resets_the_count() -> None:
     w.add(fail(T + m(30), unit=2), fail(T + m(40), unit=3))
     run(w, 2)
     assert w.day_lines() == []
+    # Three more after the pass: counted since it, which the line names.
+    w.add(fail(T + h(2) + m(10), unit=4))
+    run(w, 3)
+    [line] = w.day_mrkdwn()
+    assert (
+        f" · failed its tests on 3 pull requests or main builds since <{BK}/555|build 555> passed it at 00:26 UTC · "
+        in line
+    )
 
 
 def test_a_failed_build_counts_for_96_hours() -> None:
@@ -120,7 +151,7 @@ def test_jobs_whose_tests_never_ran_do_not_count_for_a_gpu_group() -> None:
     dpx = fail(T + m(40), queue="amd_mi355_dpx", group=GROUP, seconds=20)
     w.add(dpx, log=["~~~ Running commands", "DPX GPU collision: /dev/dri/renderD128 (e2-a0) is already locked", "🚨 Error: The command exited with status 1"])
     run(w, 2)
-    assert not any(line.split(" ", 2)[1] == "count:" for line in w.day_lines())
+    assert not any(kind(line) == "Count" for line in w.day_lines())
 
 
 def test_never_started_gate_jobs_count_for_the_gate_step() -> None:
@@ -140,7 +171,7 @@ def test_a_runner_stop_without_a_known_line_counts_for_k() -> None:
     for i in range(3):
         w.add(fail(T + m(10 + 10 * i), seconds=30), log=stop)
     run(w, 1)
-    assert any("count:" in line for line in w.day_lines())
+    assert any(kind(line) == "Count" for line in w.day_lines())
 
 
 def test_a_job_recovered_by_its_automatic_retry_is_not_a_failure() -> None:
@@ -319,7 +350,7 @@ def test_a_streak_does_not_restart_when_its_pass_leaves_the_look_back() -> None:
     run(w, 4 * 24 + 2)
     posts = [s for s in w.slack() if s[1] == "post"]
     assert len(posts) == 1
-    assert sum(1 for line in w.day_lines() if "count:" in line) == 1
+    assert sum(1 for line in w.day_lines() if kind(line) == "Count") == 1
 
 
 def test_an_open_f_episode_is_not_ended_by_a_many_groups_thread_on_its_main_build() -> None:
@@ -442,6 +473,23 @@ def test_a_pass_check_with_a_shard_running_or_failed_is_no_pass_of_its_group() -
     assert any("red on main" in s[5] for s in w.slack())
 
 
+def test_a_pass_check_sees_a_running_shard_as_not_retried_yet() -> None:
+    """Build 113236 (2026-12-26): shard 1/2 passed while shard 2/2 still ran.
+    Buildkite marks a job retried only once it failed, so the check sees 2/2
+    running, no pass, and the main builds around it are three red in a row."""
+    w = World(T, followups=True)
+    w.add(job(T + m(10), group=SHARD.format(2), build=400000, step_key="lora-2"))
+    one = job(T + h(1) + m(10), group=SHARD.format(1), build=400001, step_key="lora-1")
+    w.passes.append(passed(one, T + h(1) + m(10)))
+    two = job(T + h(1) + m(25), group=SHARD.format(2), build=400001, step_key="lora-2", seconds=1500,
+              retried=True, retry_type="automatic")
+    again = job(T + h(1) + m(40), group=SHARD.format(2), build=400001, step_key="lora-2", seconds=900)
+    w.add(two, replace(again, retry_source=two.job_uuid))
+    w.add(job(T + h(2) + m(10), group=SHARD.format(2), build=400002, step_key="lora-2"))
+    run(w, 3)
+    assert any("red on main" in s[5] for s in w.slack())
+
+
 def test_a_pass_check_where_every_shard_passed_resets_red_on_main() -> None:
     w = World(T, followups=True)
     w.add(job(T + m(10), group=SHARD.format(2), build=400000, step_key="lora-2"))
@@ -454,7 +502,9 @@ def test_a_pass_check_where_every_shard_passed_resets_red_on_main() -> None:
     assert not any("red on main" in s[5] for s in w.slack())
 
 
-def test_a_ledger_pass_seen_on_a_bad_evaluation_is_not_stored() -> None:
+def test_a_pass_seen_on_a_bad_evaluation_is_stored_by_the_next_good_one() -> None:
+    """A bad evaluation's ledger may miss rows, so it stores no pass; the
+    span is read only once, so the pass waits for the next good one."""
     w = World(T)
     f = fail(T + m(10))
     w.add(f)
@@ -466,7 +516,10 @@ def test_a_ledger_pass_seen_on_a_bad_evaluation_is_not_stored() -> None:
     w.bad = False
     w.passes.append(passed(f, T + m(26), build=f.build_number + 2))
     w.run(T + m(28))
-    assert [g.build_number for g in w.state.group_results if g.result == "passed"] == [f.build_number + 2]
+    assert [g.build_number for g in w.state.group_results if g.result == "passed"] == [
+        f.build_number + 1,
+        f.build_number + 2,
+    ]
 
 
 def _red_on_main_with_a_sharded_main_pass(w: World, noise: int) -> None:
@@ -551,6 +604,21 @@ def test_a_pass_check_that_keeps_failing_stops_being_required_after_3_tries() ->
 
 
 def test_a_pass_check_that_keeps_failing_is_named_in_the_group_ledger() -> None:
+    """Only a check can tell whether main build 400001 passed the group:
+    one of its two shards' spans was never read."""
+    w = World(T, followups=True, failing_checks={400001})
+    w.add(job(T + m(10), group=SHARD.format(1), build=400000, step_key="lora"))
+    w.passes.append(passed(job(T + h(1), group=SHARD.format(1), build=400001, step_key="lora"), T + h(1) + m(1)))
+    w.add(job(T + h(2), group=SHARD.format(1), build=400002, step_key="lora"))
+    w.add(job(T + h(3), group=SHARD.format(1), build=400003, step_key="lora"))
+    run(w, 4)
+    red = [a for _, a in w.actions if "red on main" in a.message.title]
+    assert red and "Pass check of build 400001 failed to load" in str(red[0].message.lines)
+
+
+def test_a_sharded_pass_is_known_from_its_shards_spans_when_its_check_fails() -> None:
+    """Both shards of main build 400001 passed: that is the group's pass, so
+    main is not red three builds in a row, though the check never loads."""
     w = World(T, followups=True, failing_checks={400001})
     w.add(job(T + m(10), group=SHARD.format(1), build=400000, step_key="lora"))
     for k in (1, 2):
@@ -558,8 +626,8 @@ def test_a_pass_check_that_keeps_failing_is_named_in_the_group_ledger() -> None:
     w.add(job(T + h(2), group=SHARD.format(1), build=400002, step_key="lora"))
     w.add(job(T + h(3), group=SHARD.format(1), build=400003, step_key="lora"))
     run(w, 4)
-    red = [a for _, a in w.actions if "red on main" in a.message.title]
-    assert red and "Pass check of build 400001 failed to load" in str(red[0].message.lines)
+    assert not [a for _, a in w.actions if "red on main" in a.message.title]
+    assert [(g.build_number, g.is_main) for g in w.state.group_results if g.result == "passed"] == [(400001, True)]
 
 
 def test_a_main_failure_after_mains_last_pass_asks_for_a_sharded_main_check() -> None:
@@ -592,31 +660,220 @@ def test_r_ends_when_its_last_main_failure_leaves_the_look_back() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Passes from pass spans (facts.remember_passes)
+# ---------------------------------------------------------------------------
+
+
+def _shards_pass(w: World, when, build: int, unit: int | None = None) -> None:  # type: ignore[no-untyped-def]
+    for k in (1, 2):
+        shard = job(when, group=SHARD.format(k), build=build, step_key="lora",
+                    branch=pr_branch(unit) if unit else "main", pr=90000 + unit if unit else None)
+        w.passes.append(passed(shard, when))
+
+
+def _shard_fails(when, build: int, unit: int | None = None):  # type: ignore[no-untyped-def]
+    return job(when, group=SHARD.format(2), build=build, step_key="lora",
+               branch=pr_branch(unit) if unit else "main", pr=90000 + unit if unit else None)
+
+
+def _root_lines(w: World, rule_title: str) -> list[str]:
+    root = next(a for _, a in w.actions if isinstance(a, Post) and rule_title in a.message.title)
+    return [render.plain(line) for line in root.message.lines]
+
+
+def test_a_sharded_groups_thread_names_its_newest_pass_and_mains() -> None:
+    """Every pass of a `Shard k/N` group counts once all N shards passed,
+    not only the first pass a check found after a failure."""
+    w = World(T, followups=True)
+    w.add(_shard_fails(T + m(10), 500001, unit=1))
+    _shards_pass(w, T + h(1), 500002)
+    _shards_pass(w, T + h(3), 500003)
+    _shards_pass(w, T + h(4), 500004, unit=9)
+    w.add(*(_shard_fails(T + h(5) + m(10 * i), 500011 + i, unit=2 + i) for i in range(5)))
+    run(w, 7)
+    lines = _root_lines(w, "failed its tests on 5")
+    assert "Last pass: build 500004 at 11-02 04:01" in lines
+    assert "Main's last pass: main build 500003 at 11-02 03:01" in lines
+
+
+def test_a_pass_before_a_groups_first_failure_is_its_last_pass() -> None:
+    """The group had no failure when main passed it, so that pass was not
+    stored then; the thread still names it, and the Count line too."""
+    w = World(T)
+    w.passes.append(passed(fail(T + h(1)), T + h(1)))
+    w.add(*(fail(T + h(2) + m(10 * i), unit=1 + i) for i in range(5)))
+    run(w, 4)
+    lines = _root_lines(w, "failed its tests on 5")
+    assert any(line.startswith("Last pass: main build ") and line.endswith(" at 11-02 01:01") for line in lines)
+    assert "since main build" in w.day_lines()[0]
+
+
+def test_a_pass_read_before_its_groups_failure_settles_still_counts() -> None:
+    """Pull request 6 fails at 00:11, but its log cannot be read yet; main
+    passes the group at 00:12. Once the failure settles, that pass ends its
+    count, so two later failures are a count of 2: no Count line."""
+    w = World(T, followups=True, reread=True)
+    first = _shard_fails(T + m(10), 700301, unit=6)
+    w.add(first)
+    w.unreadable.add(first.job_uuid)
+    _shards_pass(w, T + m(11), 700302)
+    w.add(_shard_fails(T + m(30), 700303, unit=7), _shard_fails(T + m(50), 700304, unit=8))
+    w.run(T + m(12))
+    w.unreadable.clear()
+    run(w, 2)
+    assert w.day_lines() == []
+
+
+def test_f_counts_every_main_pass_of_a_sharded_group() -> None:
+    w = World(T, followups=True)
+    for i, (hour, unit) in enumerate(((0, 1), (3, None), (5, 2), (8, None), (10, 3))):
+        w.add(_shard_fails(T + h(hour) + m(10), 600101 + 10 * i, unit=unit))
+    for i, hour in enumerate((1, 2, 4, 6, 7, 9)):
+        _shards_pass(w, T + h(hour) + m(20), 600200 + i)
+    run(w, 11)
+    root = _root_lines(w, "failing often")
+    assert any("main passed it 6 times in between" in line for line in root)
+
+
+def test_a_thread_says_since_when_no_pass_was_seen_while_the_memory_is_new() -> None:
+    w = World(T)
+    w.add(*(fail(T + m(10 + 10 * i), unit=1 + i) for i in range(5)))
+    run(w, 2)
+    assert "Last pass: none since 11-02 00:01" in _root_lines(w, "failed its tests on 5")
+
+
+def test_the_pass_memory_completes_a_build_only_when_every_shard_passed() -> None:
+    from alerting.rocm.facts import SHARDS_KEEP, remember_passes
+
+    def span(label: str, minute: int):  # type: ignore[no-untyped-def]
+        return passed(job(T, group=label, build=800001, step_key="lora"), T + m(minute))
+
+    memory, done = remember_passes({}, [span(SHARD.format(1), 1)], T + m(2), h(96), good=True)
+    assert done == [] and list(memory["seen"]) == [f"{GROUP}|800001"]
+    memory, done = remember_passes(memory, [span(SHARD.format(2), 3), span(f"{GROUP} Shard 3", 3)], T + m(4), h(96), good=False)
+    assert [(p.build_number, p.at) for p in done] == [(800001, T + m(3))] and memory["seen"]
+    memory, done = remember_passes(memory, [], T + m(6), h(96), good=True)
+    assert len(done) == 1 and memory["seen"] == {}
+    assert memory["newest"][GROUP] == {"pass": [800001, (T + m(3)).isoformat(), "main:800001"], "main": [800001, (T + m(3)).isoformat(), "main:800001"]}
+    # The span read overlaps the last one: a shard of a build taken is skipped.
+    memory, done = remember_passes(memory, [span(SHARD.format(2), 3)], T + m(8), h(96), good=True)
+    assert done == [] and memory["seen"] == {}
+    # A lone shard waits SHARDS_KEEP from when it was read.
+    lone = passed(job(T, group=SHARD.format(1), build=800002, step_key="lora"), T + m(9))
+    memory, _ = remember_passes(memory, [lone], T + m(10), h(96), good=True)
+    memory, _ = remember_passes(memory, [], T + m(10) + SHARDS_KEEP + m(1), h(96), good=True)
+    assert memory["seen"] == {}
+
+
+def test_a_catch_up_read_of_old_passes_still_counts_them() -> None:
+    """After an outage the first read holds hours of spans: passes are taken
+    however old (within the look-back), and a new memory begins at the
+    oldest one it read."""
+    from alerting.rocm.facts import remember_passes
+
+    old = [
+        passed(fail(T), T - h(7)),
+        *(passed(job(T, group=SHARD.format(k), build=800003, step_key="lora"), T - h(7) + m(k)) for k in (1, 2)),
+    ]
+    memory, done = remember_passes({}, old, T, h(96), good=True)
+    assert sorted(p.at for p in done) == [T - h(7), T - h(7) + m(2)]
+    assert memory["since"] == (T - h(7)).isoformat()
+    assert memory["newest"][GROUP]["pass"][1] == (T - h(7) + m(2)).isoformat()
+
+
+def test_a_later_retry_that_passes_moves_the_builds_pass() -> None:
+    """Main build 800001 passes at 01:01, a manual retry fails at 02:01 and
+    the next passes at 03:01: the build's pass is at 03:01, so the failure
+    in between is no red on main."""
+    w = World(T, followups=True)
+    w.add(fail(T + m(10), build=800000))
+    first = fail(T + h(1), build=800001)
+    w.passes.append(passed(first, T + h(1)))
+    again = fail(T + h(2), build=800001, retried=True, retry_type="manual")
+    w.add(again)
+    w.passes.append(passed(again, T + h(3), retry_of=True))
+    w.add(fail(T + h(4), build=800002), fail(T + h(5), build=800003))
+    run(w, 6)
+    assert sorted((g.at, g.result) for g in w.state.group_results if g.build_number == 800001) == [
+        (T + h(2), "failed"),
+        (T + h(3), "passed"),
+    ]
+    assert not [s for s in w.slack() if "red on main" in s[5]]
+
+
+def test_a_check_is_no_longer_asked_for_once_the_shards_spans_gave_the_pass() -> None:
+    """Both shards of main build 400001 passed, so its pass is stored; its
+    check never loads, but the thread does not say the pass is missing."""
+    w = World(T, followups=True, failing_checks={400001})
+    w.add(job(T + m(10), group=SHARD.format(2), build=400000, step_key="lora"))
+    _shards_pass(w, T + h(1), 400001)
+    w.add(*(_shard_fails(T + h(2) + m(10 * i), 400011 + i, unit=1 + i) for i in range(5)))
+    run(w, 4)
+    lines = _root_lines(w, "failed its tests on 5")
+    assert "Last pass: main build 400001 at 11-02 01:01" in lines
+    assert not any("failed to load" in line for line in lines)
+
+
+def test_a_pass_check_counts_for_a_group_whose_failure_is_not_settled() -> None:
+    """Labels without a shard total: only a check tells the group's pass.
+    It is read while pull request 6's failure is still unread, and counts."""
+    w = World(T, followups=True, reread=True)
+    label = ":amd: (MI300) LoRA Shard {}"
+    first = job(T + m(10), group=label.format(2), build=700301, step_key="lora", branch=pr_branch(6), pr=90006)
+    w.add(first)
+    w.unreadable.add(first.job_uuid)
+    for k in (1, 2):
+        w.passes.append(passed(job(T + m(11), group=label.format(k), build=700302, step_key="lora"), T + m(11)))
+    for i, unit in enumerate((7, 8)):
+        w.add(job(T + m(30 + 20 * i), group=label.format(2), build=700303 + i, step_key="lora",
+                  branch=pr_branch(unit), pr=90000 + unit))
+    w.run(T + m(14))
+    w.unreadable.clear()
+    run(w, 2)
+    assert w.day_lines() == []
+
+
+def test_a_parallel_siblings_pass_is_no_pass_of_a_group_with_a_failed_job() -> None:
+    """A nightly step of parallel jobs sharing one label: one job fails (not
+    retried) while another passes. That build did not pass the group, so
+    three such nightlies are red on main."""
+    w = World(T, followups=True)
+    pp = ":amd: (MI300) [Nightly] PP Equivalence"
+    for i in range(3):
+        start = T + h(8 * i)
+        w.add(job(start + m(10), group=pp, queue="amd_mi300_4", build=900001 + i, step_key="amd-pp-equivalence"))
+        sibling = job(start + m(20), group=pp, queue="amd_mi300_4", build=900001 + i, step_key="amd-pp-equivalence")
+        w.passes.append(passed(sibling, start + m(20)))
+    run(w, 18)
+    assert not [g for g in w.state.group_results if g.result == "passed"]
+    assert any("red on main" in s[5] for s in w.slack())
+
+
+# ---------------------------------------------------------------------------
 # P2 lines (docs/rocm-rules.md)
 # ---------------------------------------------------------------------------
 
 
-def _day(w: World, kind: str) -> list[str]:
-    return [line.split(" ", 1)[1] for line in w.day_lines() if line.split(" ", 2)[1] == f"{kind}:"]
+def _day(w: World, of: str) -> list[str]:
+    """The day lines of one kind as they read, without their time."""
+    return [line.split(" ", 1)[1] for line in w.day_lines() if kind(line) == of]
 
 
 def test_the_flaky_line_needs_5_builds_recovered_by_retry_in_3_hours() -> None:
-    for builds, lines in ((4, []), (5, [f"flaky: {GROUP} failed then passed on retry on 5 builds in 3 h"])):
+    for builds in (4, 5):
         w = World(T)
         for i in range(builds):
-            f = fail(T + m(10 + i), unit=i, retried=True, retry_type="automatic")
+            f = fail(T + m(10 + i), unit=i, retried=True, retry_type="automatic", build=510000 + i, job_uuid=uid(10 + i))
             w.add(f)
             w.passes.append(passed(f, T + m(30 + i), retry_of=True))
         run(w, 2)
-        assert _day(w, "flaky") == lines
-
-
-def test_the_gate_line_is_a_main_gate_failure_without_a_known_line() -> None:
-    w = World(T)
-    w.add(gate(T + m(5), build=650001, rules=()))
-    w.add(gate(T + m(7), build=650002, rules=()), log=["~~~ Running commands", _PERMISSION, "exit 1"])
-    run(w, 1)
-    assert _day(w, "gate") == ["gate: refresh-rocm-base-amd ended failed on main build 650001, exit 1, no known line"]
+        golden = (
+            f"00:35 *Flaky* · {GROUP} · MI300 · failed, then passed on an automatic retry, on 5 builds in 3 h"
+            f" · <{BK}/510004#{uid(14)}|build 510004> (<{GH}/90004|PR #90004>), <{BK}/510003#{uid(13)}|build 510003>"
+            f" (<{GH}/90003|PR #90003>), <{BK}/510002#{uid(12)}|build 510002> (<{GH}/90002|PR #90002>) and 2 earlier"
+            " builds · exit 1 ×5 · `failed: tests/test_x.py::test_y - AssertionError`"
+        )
+        assert w.day_mrkdwn() == ([] if builds == 4 else [golden])
 
 
 _PERMISSION = (
@@ -625,11 +882,108 @@ _PERMISSION = (
 )
 
 
+def test_the_gate_line_is_a_main_gate_failure_without_a_known_line() -> None:
+    w = World(T)
+    w.add(gate(T + m(5), build=650001, rules=()))
+    w.add(gate(T + m(7), build=650002, rules=()), log=["~~~ Running commands", _PERMISSION, "exit 1"])
+    run(w, 1)
+    assert [line.split(" · ")[3] for line in _day(w, "Gate")] == ["main build 650001"]
+
+
+# The end of main build 112903's `image-build-amd` log (2026-12-24, both
+# attempts). The GPU check of the image's smoke test prints the first line on
+# a CPU builder; the step failed on the pip install.
+_SMOKE_GPU = "#38 5.543    Error: 'Failed to get device count: no ROCm-capable device is detected (error code: 100)'"
+_SMOKE_PIP = (
+    'ERROR: target test-smoke: failed to solve: process "/bin/bash -c pip install --no-cache-dir --no-deps --root /out'
+    '     \\"amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}\\"" did not complete successfully: exit code: 1'
+)
+_IMAGE_TAIL = [
+    "~~~ Running commands",
+    _SMOKE_GPU,
+    _SMOKE_PIP,
+    "^^^ +++",
+    END.format(1),
+    "^^^ +++",
+    "user command error: exit status 1",
+    "~~~ Running agent pre-exit hook",
+    "$ /workspace/hooks/pre-exit",
+    "no pre-exit hooks to execute",
+]
+
+
+def test_the_gate_line_links_the_job_and_says_what_its_log_showed_and_how_it_ended() -> None:
+    """Main build 112903 (2026-12-24): `image-build-amd` failed, its automatic
+    retry failed too, and the log had no infrastructure line. The line
+    quotes the step's own error, not the smoke test's GPU check (a GPU-queue
+    signature), and never a signature's name."""
+    image = {"step_key": "image-build-amd", "group": ":docker: Build ROCm test image", "build": 112903, "rules": ()}
+    w = World(at("2026-12-24T05:01:00"))
+    w.add(gate(at("2026-12-24T05:16:34"), seconds=391, retried=True, retry_type="automatic", job_uuid=uid(20), **image), log=_IMAGE_TAIL)
+    w.add(gate(at("2026-12-24T05:23:35"), seconds=417, job_uuid=uid(21), **image), log=_IMAGE_TAIL)
+    w.run(at("2026-12-24T05:40:00"))
+    assert w.day_mrkdwn() == [
+        f"05:25 *Gate* · :docker: Build ROCm test image · amd-cpu · <{BK}/112903#{uid(21)}|main build 112903>"
+        " · exit 1 after 6 min · no known infrastructure line, log: `ERROR: target test-smoke: failed to solve: process"
+        ' "/bin/bash -c pip install --no-cache-dir --no-deps --root /out \\"amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}\\""'
+        " did not complete succes…` · stayed failed after 1 automatic retry"
+    ]
+
+
+def test_a_gate_line_quoting_a_supporting_line_does_not_say_no_known_line() -> None:
+    """A supporting line (here the registry refusing a pull) hints at
+    infrastructure without being unmistakable: the line only quotes it."""
+    w = World(T)
+    refused = "ERROR: failed to solve: rocm/vllm-ci:base: toomanyrequests: You have reached your pull rate limit"
+    w.add(gate(T + m(5), build=650001, rules=()), log=["~~~ Running commands", refused, END.format(1)])
+    run(w, 1)
+    assert _day(w, "Gate")[0].endswith(f" · exit 1 after 2 min · log: `{refused}` · stayed failed")
+
+
+def test_a_gate_failure_seen_before_and_after_midnight_is_in_one_daily_message_only() -> None:
+    """2026-12-24/25: a gate line is offered while its failure is under 24
+    hours old, so main build 112903's line was posted on 12-24 and again in
+    the message of 12-25. A line id is posted once, across days."""
+    w = World(at("2026-12-24T12:41:00"))
+    w.add(gate(at("2026-12-24T12:45:00"), build=112903, rules=()))
+    w.run(at("2026-12-25T01:00:00"))
+    assert {d.day.isoformat(): len(d.lines) for d in w.state.days} == {"2026-12-24": 1, "2026-12-25": 0}
+
+
+def test_a_gate_line_waits_for_the_builds_earliest_gate_failure() -> None:
+    """Both gate steps failed on main build 650001 and the earlier one's log
+    read failed once. The line waits for it rather than describing the
+    later step first and changing subject once the earlier log is read."""
+    w = World(T, reread=True)
+    early = gate(T + m(5), build=650001, rules=(), job_uuid=uid(50))
+    late = gate(T + m(6), build=650001, rules=(), job_uuid=uid(51), step_key="image-build-amd", group=":docker: Build ROCm test image")
+    w.add(early, late)
+    w.unreadable.add(early.job_uuid)
+    w.run(T + m(6))
+    assert _day(w, "Gate") == []
+    w.unreadable.clear()
+    w.run(T + m(10))
+    assert [line.split(" · ")[1] for line in _day(w, "Gate")] == [":docker: Ensure ROCm stack + runtime"]
+
+
+def test_a_retry_that_passes_later_is_written_into_the_posted_gate_line() -> None:
+    w = World(T)
+    failed = gate(T + m(5), build=650001, rules=(), job_uuid=uid(30))
+    w.add(failed)
+    w.passes.append(replace(passed(failed, T + h(2), retry_of=True), job_uuid=uid(31)))
+    run(w, 3)
+    assert len(w.day_lines()) == 1
+    assert w.day_mrkdwn()[0].endswith(f" · passed on a <{BK}/650001#{uid(31)}|retry> at 02:01 UTC")
+
+
 def test_the_new_line_names_an_exit_status_unseen_for_14_days_once_seeded() -> None:
     from alerting.rocm.model import EngineState, EpisodeRow
 
     seeded = {"since": (T - timedelta(days=15)).isoformat(), "seen": {"1|None": (T - h(1)).isoformat()}}
     w = World(T, state=EngineState(episodes=(EpisodeRow("T:track", "T", "track", "open", T, T, details={"new": seeded}),)))
-    w.add(fail(T + m(10)), fail(T + m(20), exit_status=137, signal="OOM"))
+    w.add(fail(T + m(10)), fail(T + m(20), exit_status=137, signal="OOM", build=520001, job_uuid=uid(40)))
     run(w, 1)
-    assert _day(w, "new") == [f"new: exit 137, signal reason OOM on {GROUP}"]
+    assert w.day_mrkdwn() == [
+        "00:21 *New exit* · exit 137, signal reason OOM, not seen on ROCm jobs in the 14 days before"
+        f" · {GROUP} · MI300 · <{BK}/520001#{uid(40)}|main build 520001> · `failed: tests/test_x.py::test_y - AssertionError`"
+    ]

@@ -13,7 +13,8 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from alerting.rocm import config, signatures
 from alerting.rocm.model import (
@@ -37,6 +38,14 @@ RETRY_WAIT = timedelta(minutes=10)
 # retried. A retry that fails later still joins the job as its last attempt.
 RETRY_SETTLE = timedelta(minutes=15)
 RETRY_UNSEEN = timedelta(hours=12)
+# From when a build's passes were first read, they wait this long for the
+# build's other shards (a group's shards end within 15 minutes of each other)
+# or for a good evaluation to take them.
+SHARDS_KEEP = timedelta(hours=2)
+# A sharded build already taken is skipped this long: the span read overlaps
+# the previous one by 10 minutes, and a shard read again alone would wait.
+DONE_KEEP = timedelta(minutes=15)
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # A job counted for rule I without a read (a stand-in) ends this fast.
 STAND_IN_SECONDS = 45
 GPU_FAULT_EXITS = frozenset({134, 135, 139})
@@ -361,7 +370,10 @@ def annotate(rows: Mapping[str, AttemptRow], obs: Observations) -> dict[str, Att
             earlier = [
                 r
                 for r in by_job.get((passed.build_number, passed.label), ())
+                # A job Buildkite shows as not retried was not recovered: the
+                # pass is a parallel sibling's (one label, several jobs).
                 if r.attempt.finished_at is not None and r.attempt.finished_at <= passed.finished_at
+                and r.attempt.retried is not False
             ]
             target = max(earlier, key=lambda r: r.attempt.finished_at or passed.finished_at, default=None)  # type: ignore[arg-type, return-value]
         if target is not None and target.recovered_at is None:
@@ -470,6 +482,129 @@ def failure_rows(failures: Iterable[GroupFailure]) -> list[GroupResultRow]:
     ]
 
 
+@dataclass(frozen=True)
+class SeenPass:
+    """A group's pass on one build, from its jobs' pass spans: every shard
+    of a `Shard k/N` group passed, or the one job of any other group."""
+
+    grp: str
+    build_number: int
+    unit: str
+    is_main: bool
+    at: datetime
+
+
+def _time(value: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def remember_passes(
+    memory: Mapping[str, Any],
+    passes: Iterable[JobAttempt],
+    now: datetime,
+    look_back: timedelta,
+    *,
+    good: bool,
+) -> tuple[dict[str, Any], list[SeenPass]]:
+    """The pass spans kept between evaluations (a span is read once, with
+    a short overlap). `seen`: each (group, build)'s passed shards, until all
+    N passed and a good evaluation took the pass, or `SHARDS_KEEP` after
+    they were first read (so a catch-up read of old spans still counts).
+    `newest`: each group's newest pass and newest main pass in the
+    look-back, for every group in scope, failing or not. `done`: sharded
+    builds taken, for `DONE_KEEP`. `since`: the oldest pass the memory has
+    read, or when it began. Returns the memory and the complete passes,
+    which a good evaluation takes out of `seen`."""
+    seen: dict[str, dict[str, Any]] = {
+        k: dict(v) for k, v in dict(memory.get("seen") or {}).items() if isinstance(v, dict)
+    }
+    newest: dict[str, dict[str, Any]] = {
+        k: dict(v) for k, v in dict(memory.get("newest") or {}).items() if isinstance(v, dict)
+    }
+    done = {str(k): str(v) for k, v in dict(memory.get("done") or {}).items()}
+    horizon = now - look_back
+    since = _time(memory.get("since"))
+    for passed in passes:
+        if passed.finished_at is None or not config.in_scope(
+            pipeline=passed.pipeline, queue=passed.queue, step_key=passed.step_key
+        ):
+            continue
+        shard = config.shard_of(passed.label)
+        if shard is None and config.is_shard(passed.label):
+            continue  # "Shard 2" without its total: only a pass check decides.
+        index, total = shard or (1, 1)
+        grp = config.group_of(label=passed.label, queue=passed.queue, step_key=passed.step_key)
+        if f"{grp}|{passed.build_number}" in done or passed.finished_at < horizon:
+            continue
+        if since is None or (not memory.get("since") and passed.finished_at < since):
+            since = min(passed.finished_at, now)
+        entry = seen.setdefault(
+            f"{grp}|{passed.build_number}",
+            {
+                "grp": grp,
+                "build": passed.build_number,
+                "unit": config.unit_of(
+                    branch=passed.branch, build_number=passed.build_number, pull_request=passed.pull_request
+                ),
+                "main": config.is_main(passed.branch),
+                "n": total,
+                "shards": {},
+                "first": now.isoformat(),
+            },
+        )
+        entry["n"] = max(int(entry.get("n") or 1), total)
+        shards = dict(entry.get("shards") or {})
+        at = passed.finished_at.isoformat()
+        shards[str(index)] = max(str(shards.get(str(index)) or at), at)
+        entry["shards"] = shards
+    complete: list[SeenPass] = []
+    for key, entry in list(seen.items()):
+        times = [t for t in (_time(v) for v in dict(entry.get("shards") or {}).values()) if t is not None]
+        if not times or (_time(entry.get("first")) or EPOCH) < now - SHARDS_KEEP:
+            del seen[key]
+            continue
+        if len(times) < int(entry.get("n") or 1):
+            continue
+        got = SeenPass(str(entry["grp"]), int(entry["build"]), str(entry["unit"]), bool(entry["main"]), max(times))
+        complete.append(got)
+        kept = newest.setdefault(got.grp, {})
+        for kind in ("pass", "main") if got.is_main else ("pass",):
+            old = kept.get(kind)
+            if not isinstance(old, list) or (_time(old[1]) or EPOCH) < got.at:
+                kept[kind] = [got.build_number, got.at.isoformat(), got.unit]
+        if good:
+            del seen[key]
+            if int(entry.get("n") or 1) > 1:
+                done[key] = now.isoformat()
+    done = {k: v for k, v in done.items() if (_time(v) or EPOCH) >= now - DONE_KEEP}
+    for grp, kept in list(newest.items()):
+        for kind in ("pass", "main"):
+            old = kept.get(kind)
+            if not isinstance(old, list) or len(old) < 3 or (_time(old[1]) or EPOCH) < horizon:
+                kept.pop(kind, None)
+        if not kept:
+            del newest[grp]
+    began = (since or now).isoformat()
+    return {"seen": seen, "newest": newest, "done": done, "since": began}, complete
+
+
+def newest_passes(newest: Mapping[str, Any], groups: Iterable[str]) -> list[SeenPass]:
+    """The remembered newest pass and newest main pass of `groups`."""
+    out = []
+    for grp in groups:
+        kept = newest.get(grp)
+        for kind in ("pass", "main"):
+            entry = kept.get(kind) if isinstance(kept, dict) else None
+            at = _time(entry[1]) if isinstance(entry, list) and len(entry) >= 3 else None
+            if entry is not None and at is not None:
+                unit = str(entry[2])
+                out.append(SeenPass(grp, int(entry[0]), unit, unit.startswith("main:"), at))
+    return out
+
+
 def pass_results(
     obs: Observations,
     jobs: Mapping[tuple[int, str], Job],
@@ -477,30 +612,30 @@ def pass_results(
     checks: Mapping[int, PassCheck],
     *,
     ledger: bool = True,
+    pending: frozenset[str] = frozenset(),
+    seen: Sequence[SeenPass] = (),
 ) -> list[GroupResultRow]:
     """Passes of groups that have a failure in the look-back. A build passes
     a group when every job of the group on it has finished, at least one
     passed and none stands failed. With a pass check that is read from
     Buildkite, each job by its latest attempt, for every group of the
     checked steps, also when the pass that asked for the check was read on
-    an earlier evaluation. Without one the ledger knows only failed jobs,
-    so it decides only for a group of one job: a passed shard leaves the
-    group's other shards unknown, and its pass waits for a check (the rules
-    keep asking until one is read). `ledger` is False on an evaluation that
-    is not good: its ledger may be missing rows."""
+    an earlier evaluation (and for a group whose failure is not settled
+    yet: `pending`). From pass spans (`seen`, `remember_passes`): a group of
+    one job when it passed, a `Shard k/N` group once all N shards passed,
+    and each group's remembered newest passes, so a pass read before the
+    group's failure counts. `ledger` is False on an evaluation that is not
+    good: its ledger may be missing rows, so only checks count then."""
     out: dict[tuple[str, int], GroupResultRow] = {}
-    checked: set[tuple[str, int]] = set()
 
-    def put(grp: str, of: JobAttempt, at: datetime) -> None:
-        key = (grp, of.build_number)
+    def put(grp: str, build_number: int, unit: str, is_main: bool, at: datetime) -> None:
+        key = (grp, build_number)
         if key not in out or out[key].at < at:
             out[key] = GroupResultRow(
                 grp=grp,
-                build_number=of.build_number,
-                unit=config.unit_of(
-                    branch=of.branch, build_number=of.build_number, pull_request=of.pull_request
-                ),
-                is_main=config.is_main(of.branch),
+                build_number=build_number,
+                unit=unit,
+                is_main=is_main,
                 result="passed",
                 tests_ran=True,
                 at=at,
@@ -515,30 +650,29 @@ def pass_results(
                 continue
             members[config.group_of(label=j.label, queue=j.queue, step_key=j.step_key)].append(j)
         for grp, jobs_of_grp in members.items():
-            if grp not in relevant:
+            if grp not in relevant and grp not in pending:
                 continue
-            checked.add((grp, check.build_number))
             if any(not j.state.terminal or j.failed for j in jobs_of_grp):
                 continue
             done = [j for j in jobs_of_grp if j.state is JobState.PASSED and j.finished_at]
             if done:
-                put(grp, done[0], max(j.finished_at for j in done if j.finished_at))
+                of = done[0]
+                put(
+                    grp,
+                    of.build_number,
+                    config.unit_of(branch=of.branch, build_number=of.build_number, pull_request=of.pull_request),
+                    config.is_main(of.branch),
+                    max(j.finished_at for j in done if j.finished_at),
+                )
+    if not ledger:
+        return list(out.values())
     standing: dict[tuple[str, int], bool] = defaultdict(bool)
     for job in jobs.values():
         if job.stays_failed and not job.passed_later:
             standing[(job.grp, job.build_number)] = True
-    for passed in obs.passes:
-        if passed.finished_at is None or not config.in_scope(
-            pipeline=passed.pipeline, queue=passed.queue, step_key=passed.step_key
-        ):
-            continue
-        grp = config.group_of(label=passed.label, queue=passed.queue, step_key=passed.step_key)
-        key = (grp, passed.build_number)
-        if grp not in relevant or key in checked or not ledger or standing[key]:
-            continue
-        if config.is_shard(passed.label):
-            continue
-        put(grp, passed, passed.finished_at)
+    for p in seen:
+        if p.grp in relevant and not standing[(p.grp, p.build_number)]:
+            put(p.grp, p.build_number, p.unit, p.is_main, p.at)
     return list(out.values())
 
 

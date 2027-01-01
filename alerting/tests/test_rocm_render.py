@@ -2,6 +2,8 @@
 way for a job label, branch or log line to mention or link."""
 
 import json
+import re
+from datetime import timedelta
 
 import pytest
 
@@ -105,9 +107,15 @@ def test_without_a_group_id_the_handle_is_plain_text(group: str | None) -> None:
 
 
 @pytest.mark.parametrize(
-    ("owner", "expected"), [("U0OWNER1", "<@U0OWNER1> "), ("<!channel>", ""), (None, "")]
+    ("owner", "expected"),
+    [
+        ("U0OWNER1", "<@U0OWNER1> "),
+        ("S0CRR5R452R", "<!subteam^S0CRR5R452R> "),
+        ("<!channel>", ""),
+        (None, ""),
+    ],
 )
-def test_the_owner_mention_needs_a_slack_user_id(owner: str | None, expected: str) -> None:
+def test_the_owner_mention_needs_a_slack_user_or_group_id(owner: str | None, expected: str) -> None:
     payload = render.render(
         Message(title="monitor down", tier=Tier.P1, mention=Mention.OWNER), owner=owner
     )
@@ -180,3 +188,47 @@ def test_nothing_is_live_without_both_the_channel_and_live_mode(
 
     assert {i.delivery_mode for i in intents} == {DeliveryMode.SHADOW}
     assert {i.destination for i in intents} == {channel or "unset"}
+
+
+def test_untrusted_text_in_a_daily_line_cannot_mention_or_link() -> None:
+    """A pull request controls its jobs' labels, its branch and what its
+    logs print. In a daily line they stay escaped text in verbatim
+    sections, so Slack neither parses a name nor links a URL there; the
+    only links go to Buildkite and GitHub."""
+    from alerting.rocm.simulator import END, World, at, job
+
+    start = at("2026-11-02T00:01:00")
+    label = ":amd: (MI300) <!channel> @here https://evil.example/a *x*"
+    log = ["~~~ Running commands", "--- Test log", "FAILED t.py::x - <!subteam^S0EVIL> @channel https://evil.example/b", END.format(1)]
+    w = World(start)
+    w.add(job(start + timedelta(minutes=10), group=label, branch="a:topic", pr=70001), log=log)
+    w.add(job(start + timedelta(minutes=11), group=label, branch="b:topic", pr=70002), log=log)
+    w.add(job(start + timedelta(minutes=12), group=label, branch="evil:<@U0EVIL> https://evil.example/c"), log=log)
+    w.run(start + timedelta(hours=1))
+    day = [a for _, a in w.actions if ":day:" in a.delivery_id][-1]
+    payload = render.render(day.message)
+    sections = payload["blocks"][1:]
+    mrkdwn = payload["text"] + "".join(block["text"]["text"] for block in sections)
+
+    assert "*Count* · :amd: (MI300) &lt;!channel&gt; @here https://evil.example/a" in mrkdwn
+    assert "<!" not in mrkdwn and "<@" not in mrkdwn
+    targets = set(re.findall(r"<([^|>]*)\|", mrkdwn))
+    assert targets and all(
+        t.startswith(("https://buildkite.com/vllm/ci/builds/", "https://github.com/vllm-project/vllm/pull/"))
+        for t in targets
+    )
+    assert all(block["text"]["verbatim"] is True for block in sections)
+
+
+def test_a_perf_eval_build_links_to_its_own_pipeline_and_keeps_it_when_stored() -> None:
+    from alerting.rocm.findings import lines_from, lines_json, segment_json
+
+    uuid = "01a26908-1aa4-41f7-815b-ee640a8a0e5d"
+    link = BuildLink(911, "perf-eval build 911", uuid, "perf-eval")
+
+    assert render.segment(link) == f"<https://buildkite.com/vllm/perf-eval/builds/911#{uuid}|perf-eval build 911>"
+    assert lines_from(json.loads(json.dumps(lines_json([(link,)])))) == ((link,),)
+    # A ci link is stored as before, so stored lines and root hashes stay.
+    assert segment_json(BuildLink(5, "build 5", uuid)) == ["b", 5, "build 5", uuid]
+    # Links go to the two pipelines only.
+    assert render.segment(BuildLink(5, "build 5", uuid, "elsewhere")) == "build 5"

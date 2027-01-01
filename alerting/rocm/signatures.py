@@ -474,7 +474,15 @@ KEEP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     s.regex for s in LOG_SIGNATURES if s.where[0] == "any"
 )
 
-_TEST_ID = re.compile(r"^(?:FAILED|ERROR) (\S+)")
+# A pytest result line: `FAILED tests/x.py::test_y[a - b] - KeyError: ...`.
+# The id names a .py file (its parameters may hold spaces) or has `::`, so
+# vLLM's own `ERROR 12-26 06:07:11 [...]` log lines never read as a test.
+_TEST_ID = re.compile(r"^(?:FAILED|ERROR) (\S+?\.py(?:::[^\s\[:]+)*(?:\[[^\]]*\])?|\S+::\S+)(?=\s|$)(?: - (.*\S))?")
+# A command's own error line: `ERROR: ...` (also BuildKit's `#38 5.5 ERROR:`),
+# `fatal: ...`, or a Python exception (`RuntimeError: ...`).
+_ERROR_LINE = re.compile(
+    r"^(?:#\d+ [\d.]+\s+)?(?:(?:ERROR|Error|error|FATAL|Fatal|fatal)\b|[\w.]*(?:Error|Exception):)"
+)
 
 
 @dataclass(frozen=True)
@@ -605,16 +613,58 @@ def failing_tests(excerpt: LogExcerpt, limit: int = 3) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _before_end(excerpt: LogExcerpt) -> list[str]:
+    """The tail's usable lines before Buildkite's end marker, last first."""
+    end = excerpt.end_index
+    return [
+        line
+        for offset, line in reversed(list(enumerate(excerpt.tail)))
+        if (end is None or excerpt.tail_start + offset < end) and usable(line)
+    ]
+
+
 def hint(excerpt: LogExcerpt, matches: Iterable[Match]) -> str | None:
-    """A short "look at" hint of a read log without a posting line: its
-    supporting signature, failing test ids, or its last line."""
-    supporting = next((m for m in matches if not m.posting), None)
+    """What a read log without a posting line shows, as the job's line in
+    messages: a supporting line whose fields agree with the job, failing
+    test ids, the command's last error line, or its last line before
+    Buildkite's end marker. Never a signature's name: messages show it."""
+    supporting = next((m for m in matches if not m.posting and m.fields_ok), None)
     if supporting is not None:
-        return f"{supporting.name}: {supporting.line}"[:300]
+        return supporting.line[:300]
     tests = failing_tests(excerpt)
+    if len(tests) == 1:
+        # One failed test: pytest's reason after its id says what broke.
+        reason = next(
+            (result.group(2) for line in excerpt.tail if (result := _TEST_ID.match(line)) and result.group(2)),
+            None,
+        )
+        return (f"failed: {tests[0]}" + (f" - {reason}" if reason else ""))[:300]
     if tests:
         return ("failed: " + ", ".join(tests))[:300]
+    before = _before_end(excerpt)
+    found = next((line for line in before if _ERROR_LINE.match(line)), None) or next(iter(before), None)
+    if found is not None:
+        return found[:300]
     return excerpt.tail[-1][:300] if excerpt.tail else None
+
+
+def supporting(job: JobAttempt, line: str | None) -> bool:
+    """Whether a job's line is one a supporting signature matches (with its
+    fields): a hint of infrastructure that is not unmistakable."""
+    return bool(line) and any(
+        sig.status not in POSTING and sig.regex.search(line or "") and fields_agree(sig, job)
+        for sig in LOG_SIGNATURES
+    )
+
+
+def without_name(line: str | None) -> str | None:
+    """A hint stored before hints left out the signature's name
+    (`gpu_no_device: #38 ...`): the line alone."""
+    if line:
+        name, sep, rest = line.partition(": ")
+        if sep and name in by_name():
+            return rest
+    return line
 
 
 def is_hugging_face(text: str | None) -> bool:

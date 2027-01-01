@@ -54,6 +54,8 @@ from alerting.rocm.model import (
 # OTel spans reach ClickHouse 1 to 2 seconds after a job finishes.
 _INGEST_SLACK = timedelta(minutes=2)
 _VANISHED_MAX = 200
+# A waiting job's branch and label are kept this long in the state row.
+_WAITING_TEXT_MAX = 90
 _EVENT_TEXT_MAX = 500
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -168,12 +170,15 @@ def _budget_json(budget: Budget) -> dict[str, Any]:
 
 
 def _gpu_queues(state: EngineState) -> tuple[str, ...]:
+    """ci's GPU queues, then other `amd_` queues of ledger rows, then the
+    perf-eval queues. Scans run in this order until the point budget ends, so
+    the perf-eval scans, which are not required, are the first deferred."""
     seen = {
         row.attempt.queue
         for row in state.attempts
         if row.attempt.queue.startswith("amd_") and config.is_rocm_queue(row.attempt.queue)
     }
-    return (*config.GPU_QUEUES, *sorted(seen - set(config.GPU_QUEUES)))
+    return (*config.GPU_QUEUES, *sorted(seen - set(config.GPU_QUEUES)), *config.PERF_QUEUES)
 
 
 def plan_reads(state: EngineState, now: datetime, cfg: Config) -> ReadPlan:
@@ -201,11 +206,14 @@ def plan_reads(state: EngineState, now: datetime, cfg: Config) -> ReadPlan:
 
 
 def _candidate(attempt: JobAttempt) -> bool:
-    """An attempt the ledger keeps: a ROCm job of `ci` that failed or ended
-    without starting."""
+    """An attempt the ledger keeps: a ROCm job of `ci`, or a perf-eval job on
+    a perf-eval queue, that failed or ended without starting."""
     return (
-        config.in_scope(
-            pipeline=attempt.pipeline, queue=attempt.queue, step_key=attempt.step_key
+        (
+            config.in_scope(
+                pipeline=attempt.pipeline, queue=attempt.queue, step_key=attempt.step_key
+            )
+            or config.in_perf_scope(pipeline=attempt.pipeline, queue=attempt.queue)
         )
         and (attempt.failed or attempt.never_started)
         and attempt.finished_at is not None
@@ -213,31 +221,51 @@ def _candidate(attempt: JobAttempt) -> bool:
 
 
 def _needs_read(attempt: JobAttempt) -> bool:
-    """A started failure the Buildkite fields alone do not decide."""
+    """A started failure of ci the Buildkite fields alone do not decide.
+    Perf-eval logs are not read: their rules need only fields and events."""
     return (
         attempt.started_at is not None
         and attempt.failed
         and attempt.signal_reason != "PROCESS_RUN_ERROR"
+        and not config.is_perf_queue(attempt.queue)
     )
 
 
-def _waiting_ci(obs: Observations) -> dict[str, tuple[str, str | None]]:
+def _waiting_watched(obs: Observations) -> dict[str, tuple[str, str | None, int, str, str]]:
+    """Waiting `ci` jobs and perf-eval jobs on perf-eval queues: queue,
+    runnable time, build, branch and label (so a message can name and link
+    a job from an earlier scan)."""
     return {
-        job.job_uuid: (job.queue, _iso(job.runnable_at))
+        job.job_uuid: (
+            job.queue,
+            _iso(job.runnable_at),
+            job.build_number,
+            job.branch[:_WAITING_TEXT_MAX],
+            job.label[:_WAITING_TEXT_MAX],
+        )
         for scan in obs.waiting
         for job in scan.jobs
-        if job.pipeline == config.PIPELINE and config.is_rocm_queue(job.queue)
+        if config.watched(pipeline=job.pipeline, queue=job.queue)
     }
 
 
+def scan_outcomes(obs: Observations) -> dict[str, bool]:
+    """Whether each queue scanned on this evaluation was scanned completely.
+    A failed or deferred scan shows only in `health`; a perf-eval one may on
+    a good evaluation, so its kept jobs must not count as current."""
+    out = {h.name.removeprefix("waiting:"): False for h in obs.health if h.name.startswith("waiting:")}
+    out.update({scan.queue: scan.complete for scan in obs.waiting})
+    return out
+
+
 def vanished_waiting(state: EngineState, obs: Observations) -> tuple[str, ...]:
-    """`ci` jobs that left a scanned queue's waiting set with no span: they
-    started (and are still running) or ended without starting."""
+    """Watched jobs that left a scanned queue's waiting set with no span:
+    they started (and are still running) or ended without starting."""
     previous = state.state.waiting.get("jobs", {})
     if not isinstance(previous, Mapping):
         return ()
     scanned = {scan.queue for scan in obs.waiting if scan.complete}
-    current = _waiting_ci(obs)
+    current = _waiting_watched(obs)
     seen = {attempt.job_uuid for attempt in (*obs.attempts, *obs.passes)}
     seen |= {row.job_uuid for row in state.attempts}
     gone = [
@@ -467,7 +495,9 @@ def assess(
     buildkite_finishes = [
         a.finished_at
         for a in (*obs.gate_jobs, *obs.enrichments)
-        if a.finished_at is not None and a.finished_at <= now - _INGEST_SLACK
+        if a.finished_at is not None
+        and a.finished_at <= now - _INGEST_SLACK
+        and not config.is_perf_queue(a.queue)
     ]
     if newest is None or newest < now - cfg.max_data_age:
         missing = [t for t in buildkite_finishes if newest is None or t > newest]
@@ -566,10 +596,14 @@ def step(
         and entry
         and entry[0] not in {scan.queue for scan in obs.waiting}
     }
-    jobs.update({uuid: list(entry) for uuid, entry in _waiting_ci(obs).items()})
+    jobs.update({uuid: list(entry) for uuid, entry in _waiting_watched(obs).items()})
     waiting["jobs"] = jobs
     if any(scan.queue != config.GATE_QUEUE for scan in obs.waiting):
         waiting["gpu_scanned_at"] = now.isoformat()
+    complete = waiting.get("complete")
+    complete = dict(complete) if isinstance(complete, Mapping) else {}
+    complete.update(scan_outcomes(obs))
+    waiting["complete"] = complete
     log_reads = [read for read in obs.logs if read.ok]
     pending_logs = any(r.read_status is ReadStatus.PENDING for r in merged.values())
     stats = row.gate_stats

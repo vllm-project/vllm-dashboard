@@ -7,19 +7,22 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 
-from alerting.rocm import sources
+from alerting.rocm import config, sources
 from alerting.rocm.config import Config
-from alerting.rocm.engine import assess
+from alerting.rocm.engine import assess, plan_reads
 from alerting.rocm.model import (
+    AttemptRow,
     AttemptSource,
     Budget,
     EngineState,
     FollowupPlan,
+    JobAttempt,
     JobState,
     LogRead,
     LogRequest,
@@ -220,7 +223,7 @@ def test_a_malformed_uuid_is_refused_before_any_request() -> None:
     assert transport.posts == []
 
 
-def _waiting_page(uuids: list[str], next_page: bool) -> HttpResponse:
+def _waiting_page(uuids: list[str], next_page: bool, points: int | None = None) -> HttpResponse:
     return ok(
         {
             "organization": {
@@ -244,7 +247,8 @@ def _waiting_page(uuids: list[str], next_page: bool) -> HttpResponse:
                     ],
                 }
             }
-        }
+        },
+        points=points,
     )
 
 
@@ -424,6 +428,73 @@ def test_fivetran_rows_become_never_started_candidates() -> None:
         (UUID_A, AttemptSource.FIVETRAN, None)
     ]
     assert found[0].never_started
+
+
+def test_perf_eval_spans_of_its_queues_are_attempts_apart_from_cis_freshness() -> None:
+    warehouse = FakeWarehouse(
+        [
+            _span(),
+            _span(
+                job_id=UUID_B,
+                pipeline_slug="perf-eval",
+                agent_queue="mi355_perf_eval",
+                step_key=None,
+                job_label=":amd: kimi_k3-mi355x",
+                build_number="911",
+                job_exit_status="-1",
+                end_time="2026-12-08 21:30:50.000000",
+            ),
+            _span(job_id="other", pipeline_slug="amd-ci", agent_queue="mi355_perf_eval"),
+            _span(job_id="cuda", pipeline_slug="perf-eval", agent_queue="b200-k8s"),
+        ]
+    )
+
+    read = sources.fetch_otel(
+        warehouse, received_after=NOW - timedelta(minutes=12), start_from=NOW - timedelta(hours=12)
+    )
+
+    assert [(a.job_uuid, a.pipeline, a.queue) for a in read.attempts] == [
+        (UUID_A, "ci", "amd-cpu"),
+        (UUID_B, "perf-eval", "mi355_perf_eval"),
+    ]
+    # Starts on the perf-eval queue count for its pool, whatever the pipeline.
+    assert [(s.pipeline, s.queue) for s in read.starts] == [
+        ("perf-eval", "mi355_perf_eval"),
+        ("amd-ci", "mi355_perf_eval"),
+    ]
+    assert read.newest_finished == datetime(2026, 12, 8, 21, 29, 20, tzinfo=timezone.utc)
+    assert "agent_queue IN ('mi355_perf_eval', 'mi300_perf_eval')" in warehouse.queries[0][0]
+
+
+def test_fivetran_rows_of_perf_eval_keep_their_pipeline() -> None:
+    row = {
+        "job_id": UUID_A,
+        "label": ":amd: minimax_m2_5-mi300x",
+        "state": "failed",
+        "soft_failed": False,
+        "runnable_at": "2026-12-07 08:52:00",
+        "finished_at": "2026-12-07 08:53:05",
+        "build_number": 892,
+        "branch": "main",
+        "perf": 1,
+        "queue": "mi300_perf_eval",
+    }
+    warehouse = FakeWarehouse(
+        [
+            row,
+            {**row, "job_id": UUID_B, "queue": "amd_mi300_1"},
+            {**row, "job_id": "ci-on-perf", "perf": 0},
+        ]
+    )
+
+    found = sources.fetch_never_started(
+        warehouse, finished_after=NOW, created_from=NOW - timedelta(days=2)
+    )
+
+    assert [(a.job_uuid, a.pipeline, a.queue) for a in found] == [
+        (UUID_A, "perf-eval", "mi300_perf_eval")
+    ]
+    assert "name IN ('CI', 'perf-eval')" in warehouse.queries[0][0]
 
 
 class FakeSnapshots:
@@ -609,6 +680,80 @@ def test_a_failed_read_is_recorded_and_the_others_still_run() -> None:
     assert health["agents"].newest_at == NOW - timedelta(minutes=3)
     # The newest-jobs feed and main's gate jobs are merged by uuid.
     assert sorted(a.job_uuid for a in obs.gate_jobs) == sorted([UUID_A, UUID_B])
+
+
+@pytest.mark.parametrize("how", ["fails", "is deferred"])
+def test_a_perf_eval_scan_that_fails_or_is_deferred_never_makes_the_evaluation_not_good(how: str) -> None:
+    """Perf-eval never changes ci's alerts: its scans run after ci's, so
+    they are the first reads the point budget defers."""
+    error = HttpResponse(200, {}, json.dumps({"data": None, "errors": [{"message": "boom"}]}).encode())
+    transport = FakeTransport(
+        [
+            ok({"pipeline": {"jobs": {"edges": []}}}, points=200),
+            ok({"pipeline": {"newest": {"edges": [{"node": {"jobs": {"edges": [{"node": MAIN_NEWEST}]}}}]}}}, points=37),
+            ok({"pipeline": {"jobs": {"edges": []}}}, points=3),
+            _waiting_page([], False),
+            *([error] if how == "fails" else []),
+        ]
+    )
+    rocm = RocmSources(
+        warehouse=FakeWarehouse([]),
+        graphql=lambda budget: BuildkiteGraphQLClient(token=TOKEN, budget=budget, transport=transport),
+        logs=FakeLogs(10),
+        snapshots=FakeSnapshots(),
+        cfg=Config(points_per_evaluation=500 if how == "is deferred" else 2000),
+    )
+    plan = replace(_plan(), scan_queues=("amd-cpu", "mi355_perf_eval"))
+
+    obs = rocm.gather(plan, budget=Budget())
+
+    health = {h.name: h for h in obs.health}
+    perf = health["waiting:mi355_perf_eval"]
+    assert not perf.required and perf.deferred == (how == "is deferred")
+    assert health["waiting:amd-cpu"].required and health["waiting:amd-cpu"].ok
+    good, reasons, _ = assess(EngineState(), obs, Config())
+    assert good, reasons
+
+
+def test_the_perf_eval_scans_come_after_every_ci_scan_so_they_are_the_first_deferred() -> None:
+    """A ci job's `amd_` queue that the scan list does not name (learned
+    from the ledger) is a required scan like the listed ones: with room for
+    every ci scan and no more, the perf-eval scans are deferred, not it,
+    and the evaluation stays good."""
+    unlisted = JobAttempt(
+        UUID_A, "ci", 109251, "main", "amd_mi325_1", "(MI325) LoRA", "lora", JobState.FAILED,
+        AttemptSource.OTEL, finished_at=NOW - timedelta(minutes=3),
+    )
+    row = AttemptRow(unlisted, unit="main:109251", is_main=True, grp="(MI325) LoRA", pool="other")
+    plan = plan_reads(EngineState(attempts=(row,)), NOW, Config())
+    ci = [queue for queue in plan.scan_queues if not config.is_perf_queue(queue)]
+    transport = FakeTransport(
+        [
+            ok({"pipeline": {"jobs": {"edges": []}}}, points=200),
+            ok({"pipeline": {"newest": {"edges": [{"node": {"jobs": {"edges": [{"node": MAIN_NEWEST}]}}}]}}}, points=37),
+            ok({"pipeline": {"jobs": {"edges": []}}}, points=3),
+            *(_waiting_page([], False, points=10) for _ in plan.scan_queues),
+        ]
+    )
+    # A page reserves 210 points before it is read: after the gate reads
+    # (240) and every ci scan at 10, no further page fits.
+    room = 240 + 10 * len(ci) + 205
+    rocm = RocmSources(
+        warehouse=FakeWarehouse([]),
+        graphql=lambda budget: BuildkiteGraphQLClient(token=TOKEN, budget=budget, transport=transport),
+        logs=FakeLogs(10),
+        snapshots=FakeSnapshots(),
+        cfg=Config(points_per_evaluation=room),
+    )
+
+    obs = rocm.gather(plan, budget=Budget())
+
+    health = {h.name: h for h in obs.health}
+    scan = health["waiting:amd_mi325_1"]
+    assert scan.required and scan.ok and not scan.deferred
+    assert [q for q in plan.scan_queues if health[f"waiting:{q}"].deferred] == list(config.PERF_QUEUES)
+    good, reasons, _ = assess(EngineState(), obs, Config())
+    assert good, reasons
 
 
 def test_a_required_read_past_the_budget_is_deferred_and_not_ok() -> None:

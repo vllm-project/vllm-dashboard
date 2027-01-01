@@ -208,7 +208,8 @@ def _runtime(
             slack=_slack(),
             clock=clock,
             channel=rocm_slack_channel(),
-            owner=os.environ.get("SLACK_CI_ROCM_OWNER") or None,
+            # The monitor alert pings the maintainers group unless overridden.
+            owner=os.environ.get("SLACK_CI_ROCM_OWNER") or rocm_page_group(),
             group=rocm_page_group(),
             live=delivery_mode is DeliveryMode.LIVE,
         )

@@ -851,9 +851,13 @@ def _attr_text(key: str) -> str:
     return f"nullIf(JSONExtractString(span_attributes, '{key}'), '')"
 
 
-# Job spans of `ci` on ROCm queues (every outcome), plus spans of any
-# pipeline on ROCm GPU queues (their starts, for rule S per pool). The start
-# bound prunes the table; the receive bound is the cursor.
+_PERF_QUEUES_SQL = ", ".join(f"'{queue}'" for queue in config.PERF_QUEUES)
+_PERF_RULES_SQL = ", ".join(f"'queue={queue}'" for queue in config.PERF_QUEUES)
+
+# Job spans of `ci` on ROCm queues and of perf-eval on its queues (every
+# outcome), plus spans of any pipeline on those GPU queues (their starts, for
+# rule S per pool). The start bound prunes the table; the receive bound is
+# the cursor.
 OTEL_ATTEMPTS_SQL = f"""
 SELECT
   job_id, step_key, job_label, build_number, pipeline_slug, agent_queue,
@@ -868,7 +872,8 @@ WHERE span_name = 'buildkite.job'
   AND organization_slug = '{config.ORGANIZATION}'
   AND start_time >= {{start_from:DateTime64(6, 'UTC')}}
   AND received_at > {{received_after:DateTime64(6, 'UTC')}}
-  AND (agent_queue = '{config.GATE_QUEUE}' OR startsWith(agent_queue, 'amd_'))
+  AND (agent_queue = '{config.GATE_QUEUE}' OR startsWith(agent_queue, 'amd_')
+       OR agent_queue IN ({_PERF_QUEUES_SQL}))
 ORDER BY received_at DESC
 LIMIT 1 BY trace_id, span_id
 """
@@ -893,29 +898,35 @@ WHERE job_passed = 'true'
 """
 
 # Jobs that never started have no span; Fivetran lists them 5 to 25 minutes
-# late. Exit status and signal reason come from GraphQL enrichment.
-FIVETRAN_NEVER_STARTED_SQL = """
+# late. Exit status and signal reason come from GraphQL enrichment. Builds of
+# `ci` (pipeline name `CI`) and of perf-eval (name `perf-eval`), which
+# `perf` tells apart.
+FIVETRAN_NEVER_STARTED_SQL = f"""
 SELECT
   j.id AS job_id, j.name AS label, j.state AS state, j.soft_failed AS soft_failed,
   j.runnable_at AS runnable_at, j.finished_at AS finished_at,
-  b.number AS build_number, b.branch AS branch, q.queue AS queue
+  b.number AS build_number, b.branch AS branch, b.perf AS perf, q.queue AS queue
 FROM buildkite.build_job AS j FINAL
 INNER JOIN (
-  SELECT id, number, branch FROM buildkite.build FINAL
+  SELECT id, number, branch,
+    pipeline_id IN (SELECT id FROM buildkite.pipeline FINAL WHERE name = '{config.PERF_PIPELINE}') AS perf
+  FROM buildkite.build FINAL
   WHERE NOT _fivetran_deleted
-    AND pipeline_id IN (SELECT id FROM buildkite.pipeline FINAL WHERE name = 'CI')
-    AND created_at >= {created_from:DateTime64(6, 'UTC')}
+    AND pipeline_id IN (
+      SELECT id FROM buildkite.pipeline FINAL WHERE name IN ('CI', '{config.PERF_PIPELINE}')
+    )
+    AND created_at >= {{created_from:DateTime64(6, 'UTC')}}
 ) AS b ON j.build_id = b.id
 INNER JOIN (
   SELECT build_job_id, substring(rule, 7) AS queue
   FROM buildkite.build_job_agent_query_rule FINAL
-  WHERE startsWith(rule, 'queue=amd')
+  WHERE startsWith(rule, 'queue=amd') OR rule IN ({_PERF_RULES_SQL})
 ) AS q ON q.build_job_id = j.id
 WHERE NOT j._fivetran_deleted
   AND j.type = 'script'
   AND j.started_at IS NULL
   AND j.state IN ('failed', 'timed_out', 'expired')
-  AND j.finished_at > {finished_after:DateTime64(6, 'UTC')}
+  AND j.finished_at > {{finished_after:DateTime64(6, 'UTC')}}
 """
 
 _OTEL_STATES = {
@@ -952,8 +963,10 @@ class OtelRead:
 def fetch_otel(
     warehouse: WarehouseQueryPort, *, received_after: datetime, start_from: datetime
 ) -> OtelRead:
-    """ROCm job spans of `ci` received after the cursor (passes, failures and
-    cancels), and the starts of every pipeline's jobs on ROCm GPU queues."""
+    """ROCm job spans of `ci` and perf-eval's spans on its queues received
+    after the cursor (passes, failures and cancels), and the starts of every
+    pipeline's jobs on GPU queues. `newest_finished` is ci's alone: it
+    decides whether the evaluation's data is fresh."""
     rows = warehouse.query(
         OTEL_ATTEMPTS_SQL,
         {
@@ -972,7 +985,7 @@ def fetch_otel(
         queue = str(row.get("agent_queue") or "")
         pipeline = str(row.get("pipeline_slug") or "")
         started = _row_time(row.get("start_time"))
-        if started is not None and queue.startswith("amd_") and config.is_rocm_queue(queue):
+        if started is not None and config.is_gpu_queue(queue):
             starts.append(
                 JobStart(
                     queue=queue,
@@ -982,7 +995,8 @@ def fetch_otel(
                 )
             )
         number = _int(row.get("build_number"))
-        if pipeline != config.PIPELINE or number is None or not row.get("job_id"):
+        perf = config.in_perf_scope(pipeline=pipeline, queue=queue)
+        if (pipeline != config.PIPELINE and not perf) or number is None or not row.get("job_id"):
             continue
         state_text = str(row.get("job_state") or "")
         if state_text == "finished":
@@ -990,7 +1004,7 @@ def fetch_otel(
         else:
             state = _OTEL_STATES.get(state_text, JobState.UNKNOWN)
         finished = _row_time(row.get("end_time"))
-        if finished is not None and (newest_finished is None or finished > newest_finished):
+        if not perf and finished is not None and (newest_finished is None or finished > newest_finished):
             newest_finished = finished
         attempts.append(
             JobAttempt(
@@ -1023,7 +1037,8 @@ def fetch_otel(
 def fetch_never_started(
     warehouse: WarehouseQueryPort, *, finished_after: datetime, created_from: datetime
 ) -> list[JobAttempt]:
-    """Fivetran's ROCm jobs of `ci` that ended without starting."""
+    """Fivetran's ROCm jobs of `ci`, and perf-eval's on its queues, that
+    ended without starting."""
     rows = warehouse.query(
         FIVETRAN_NEVER_STARTED_SQL,
         {
@@ -1035,12 +1050,13 @@ def fetch_never_started(
     for row in rows:
         number = _int(row.get("build_number"))
         queue = str(row.get("queue") or "")
-        if number is None or not row.get("job_id") or not config.is_rocm_queue(queue):
+        pipeline = config.PERF_PIPELINE if _truthy(row.get("perf")) else config.PIPELINE
+        if number is None or not row.get("job_id") or not config.watched(pipeline=pipeline, queue=queue):
             continue
         attempts.append(
             JobAttempt(
                 job_uuid=str(row["job_id"]),
-                pipeline=config.PIPELINE,
+                pipeline=pipeline,
                 build_number=number,
                 branch=str(row.get("branch") or ""),
                 queue=queue,
@@ -1211,9 +1227,11 @@ class RocmSources:
             obs = replace(obs, gate_jobs=tuple(jobs.values()))
         scans: list[WaitingScan] = []
         for queue in plan.scan_queues:
+            # A perf-eval scan that fails or is deferred never makes the
+            # evaluation not good: perf-eval never changes ci's alerts.
             scan = run(
                 f"waiting:{queue}",
-                True,
+                not config.is_perf_queue(queue),
                 lambda queue=queue: fetch_waiting(client, queue, now=now, cfg=self._cfg),  # type: ignore[misc]
             )
             if isinstance(scan, WaitingScan):

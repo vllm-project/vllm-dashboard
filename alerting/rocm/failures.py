@@ -5,20 +5,31 @@ W (many groups on one main build), and the P2 lines `gate`, `flaky` and
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
-from alerting.rocm import config
+from alerting.rocm import config, signatures
 from alerting.rocm.context import (
+    EPOCH,
     Context,
+    build_ref,
+    clip,
+    daily,
+    ended,
+    exits,
     job_line,
+    job_refs,
     last_main_pass,
     look_hint,
+    read_line,
     red_on_main,
+    retry_ref,
+    utc,
 )
 from alerting.rocm.facts import GroupFailure, Job, Result, kind_of, NEVER_STARTED
 from alerting.rocm.findings import Finding, Note, hhmm, iso, parse, plural, text
-from alerting.rocm.model import BuildLink, Line, Tier
+from alerting.rocm.model import AttemptRow, BuildLink, Line, ReadStatus, Text, Tier
 
 _GATE_LOOK = "no ROCm test can start on these builds: look at the pipeline or the image build"
 _ZEN_LOOK = (
@@ -26,10 +37,31 @@ _ZEN_LOOK = (
     "look at the Zen image build"
 )
 _LEDGER_ROWS = 8
+_GATE_GROUPS = (*config.GATE_STEPS, "ensure-ci-base-amd")
+# Builds the first evaluation saw with a gate failure: kept past the 24
+# hours a gate line can be posted.
+_GATE_SILENT_KEEP = timedelta(hours=48)
 
 
 def _amd_cpu(results: list[Result]) -> bool:
     return any(r.failure is not None and r.failure.amd_cpu for r in results)
+
+
+def _pass_link(r: Result) -> BuildLink:
+    return BuildLink(r.build_number, f"{'main build' if r.is_main else 'build'} {r.build_number}")
+
+
+def _no_pass(ctx: Context) -> str:
+    """No pass remembered: in the look-back, or since the memory began."""
+    since = ctx.passes_since
+    if since is not None and since > ctx.now - ctx.p.look_back:
+        return f"none since {hhmm(since)}"
+    return "none in the look-back"
+
+
+def _pass_words(r: Result | None, ctx: Context) -> tuple[str | BuildLink, ...]:
+    """`main build 113234 at 12-26 17:28`, linked, or why there is none."""
+    return (_pass_link(r), f" at {hhmm(r.at)}") if r is not None else (_no_pass(ctx),)
 
 
 def _jobs(failures: list[Result]) -> list[Job]:
@@ -37,7 +69,8 @@ def _jobs(failures: list[Result]) -> list[Job]:
 
 
 def _ledger(failures: list[Result]) -> tuple[Line, ...]:
-    jobs = _jobs(failures)
+    """The jobs before the newest, which each message's first line shows."""
+    jobs = _jobs(failures)[:-1]
     rows = tuple(job_line(job) for job in jobs[-_LEDGER_ROWS:])
     if len(jobs) > _LEDGER_ROWS:
         rows = (text(f"... and {len(jobs) - _LEDGER_ROWS} earlier jobs"),) + rows
@@ -112,31 +145,25 @@ def k_findings(ctx: Context) -> list[Finding]:
         else:
             title = f"look at {name}: failed its tests on {count} pull requests or main builds"
         lines: list[Line] = []
+        failed = _jobs(window) or _jobs([r for r in results if not r.passed])
+        if failed:
+            lines.append(text("Newest failure: ", *job_line(failed[-1])))
         if amd_cpu:
             lines.append(text(_ZEN_LOOK if grp == "zen-cpu-image" else _GATE_LOOK))
-        nxt = next((lv for lv in (p.k_p2, p.k_p1, p.k_p0) if count < lv), None)
         top = "P0" if amd_cpu else "a P1 reply"
+        levels = ((p.k_p2, "P2"), (p.k_p1, "P1"), (p.k_p0, top))
+        nxt = next(((at, what) for at, what in levels if count < at), None)
         lines.append(
             text(
                 f"Count {count} (P2 at {p.k_p2}, P1 at {p.k_p1}, {top} at {p.k_p0})"
-                + (f"; the next tier needs {nxt - count} more" if nxt else "")
+                + (f"; {nxt[1]} needs {nxt[0] - count} more" if nxt else "")
             )
         )
-        lines.append(
-            text(
-                "Last pass: "
-                + (f"build {last_pass.build_number} at {hhmm(last_pass.at)}" if last_pass else "none in the look-back")
-            )
-        )
+        lines.append(text("Last pass: ", *_pass_words(last_pass, ctx)))
+        main_pass = last_main_pass(results, now)
         if not amd_cpu:
-            main_pass = last_main_pass(results, now)
-            lines.append(
-                text(
-                    "Main's last pass: "
-                    + (f"build {main_pass.build_number} at {hhmm(main_pass.at)}" if main_pass else "none in the look-back")
-                    + (f"; red on main since {hhmm(_red_since(results, now, ctx))}" if red else "")
-                )
-            )
+            red_words = (f"; red on main since {hhmm(_red_since(results, now, ctx))}",) if red else ()
+            lines.append(text("Main's last pass: ", *_pass_words(main_pass, ctx), *red_words))
             hint = look_hint(reversed(_jobs(window)))
             if hint:
                 lines.append(text(f"Look at: {hint}"))
@@ -168,15 +195,53 @@ def k_findings(ctx: Context) -> list[Finding]:
                 end_reason=end_reason,
                 notes=notes,
                 streak=streak_id,
-                details={
-                    "main_seen": main_seen,
-                    "count": count,
-                    "amd_cpu": amd_cpu,
-                    "count_line": f"count: {name} failed on {count} pull requests or main builds since its last pass",
-                },
+                details={"main_seen": main_seen, "count": count, "amd_cpu": amd_cpu},
+                count_line=_count_line(ctx, name, count, window, last_pass, main_pass, amd_cpu=amd_cpu),
             )
         )
     return out
+
+
+def _count_line(
+    ctx: Context,
+    name: str,
+    count: int,
+    window: list[Result],
+    last_pass: Result | None,
+    main_pass: Result | None,
+    *,
+    amd_cpu: bool,
+) -> Line:
+    """Rule K's P2 line: the group, the count since its last pass (linked,
+    with main's when the last was not on main), links to the newest failed
+    jobs, and what the newest one ended with."""
+    hits = [job.hit or job.rows[-1] for job in _jobs(window)]
+    newest = hits[-1] if hits else None
+    ref = newest.attempt.finished_at if newest else ctx.now
+    what = f"failed {'' if amd_cpu else 'its tests '}on {count} pull requests or main builds"
+    if last_pass is not None:
+        since = text(f"{what} since ", _pass_link(last_pass), f" passed it at {utc(last_pass.at, ref)}")
+        if main_pass is not None and not last_pass.is_main:
+            since = (*since, Text("; main last passed it on "), _pass_link(main_pass), Text(f" at {utc(main_pass.at, ref)}"))
+    elif _no_pass(ctx) == "none in the look-back":
+        since = text(f"{what}, with no pass in the last {int(ctx.p.look_back.total_seconds() // 3600)} h")
+    else:
+        # The pass memory is younger than the look-back: a pass may be older.
+        since = text(f"{what} since its last pass ({int(ctx.p.look_back.total_seconds() // 3600)} h at most)")
+    return daily(
+        "Count",
+        clip(name),
+        _pool(hits),
+        since,
+        job_refs(hits),
+        text(f"newest: {ended(newest.attempt)}") if newest else None,
+        read_line(newest) if newest else None,
+    )
+
+
+def _pool(rows: Iterable[AttemptRow]) -> str | None:
+    first = next(iter(rows), None)
+    return config.pool_name(first.pool, first.attempt.queue) if first is not None else None
 
 
 def _red_since(results: list[Result], now: datetime, ctx: Context) -> datetime | None:
@@ -244,10 +309,11 @@ def f_findings(ctx: Context, wide: frozenset[int]) -> list[Finding]:
             1 for r in results if r.passed and r.is_main and fails and fails[0].at <= r.at <= now
         )
         lines: list[Line] = [
+            text("Newest failure: ", *job_line(_jobs(fails)[-1])) if _jobs(fails) else text("No failure in the last 24 h."),
             text(
                 f"Failed its tests on {plural(len(units), 'pull request or main build', 'pull requests or main builds')}"
-                f" ({plural(len(mains), 'main build')}) in the last 24 h; main passed it {main_passes} times in between."
-            )
+                f" ({plural(len(mains), 'main build')}) in the last 24 h; main passed it {plural(main_passes, 'time')} in between."
+            ),
         ]
         hint = look_hint(reversed(_jobs(fails)))
         if hint:
@@ -303,11 +369,12 @@ def r_findings(ctx: Context) -> list[Finding]:
             continue
         at = run[p.r_runs - 1].at if len(run) >= p.r_runs else now
         lines: list[Line] = [
+            text("Newest red main build: ", *job_line(_jobs(run)[-1])) if _jobs(run) else text("No red main build in the look-back."),
             text(
                 f"{plural(len(run), 'main build')} in a row failed its tests"
                 + (f", red on main since {hhmm(run[0].at)}" if run else "")
-                + "; main's last pass: "
-                + (f"build {last_pass.build_number} at {hhmm(last_pass.at)}" if last_pass else "none in the look-back")
+                + "; main's last pass: ",
+                *_pass_words(last_pass, ctx),
             )
         ]
         if run:
@@ -387,7 +454,7 @@ def w_findings(ctx: Context) -> list[Finding]:
             text(
                 BuildLink(build, f"main build {build}"),
                 f": {len(fails)} GPU test groups failed their tests ("
-                + ", ".join(f"{pool} {n}" for pool, n in sorted(pools.items()))
+                + ", ".join(f"{config.pool_name(pool)} {n}" for pool, n in sorted(pools.items()))
                 + f"); {still_red} still red on main.",
             ),
             text("Groups: " + ", ".join(groups[:15]) + (f" and {len(groups) - 15} more" if len(groups) > 15 else "")),
@@ -417,52 +484,117 @@ def w_findings(ctx: Context) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 
-def gate_lines(ctx: Context) -> list[tuple[str, str]]:
-    """A gate step ended failed on a main build with no signature."""
-    out = []
-    for f in ctx.failures.values():
-        if not f.is_main or f.grp not in (*config.GATE_STEPS, "ensure-ci-base-amd"):
+def gate_lines(ctx: Context, *, silent: bool = False) -> list[tuple[str, Line]]:
+    """A gate step ended failed on a main build with no known infrastructure
+    line: one line per build, about its earliest such failure, once that
+    job's log was read (so a later step read first never takes the line
+    and then loses it). It is offered while the failure is under 24 hours
+    old, so a retry that passes later shows in the posted line; the board
+    posts a line id once. `silent` (the first evaluation) records the
+    builds without lines."""
+    now = ctx.now
+    quiet: dict[str, Any] = ctx.track.setdefault("gate_silent", {})
+    for old in [b for b, at in quiet.items() if (parse(at) or now) < now - _GATE_SILENT_KEEP]:
+        del quiet[old]
+    first: dict[int, GroupFailure | None] = {}
+    for f in sorted(ctx.failures.values(), key=lambda f: (f.at, f.grp)):
+        if not f.is_main or f.grp not in _GATE_GROUPS or f.at < now - timedelta(hours=24):
             continue
-        if f.at < ctx.now - timedelta(hours=24):
-            continue
-        if any(row.signature for job in f.jobs for row in job.rows):
+        if f.build_number in first or any(row.signature for job in f.jobs for row in job.rows):
             continue
         hit = f.jobs[0].hit
-        exit_status = hit.attempt.exit_status if hit else None
-        out.append(
-            (
-                f"gate:{f.build_number}",
-                f"gate: {f.grp} ended failed on main build {f.build_number}, exit {exit_status}, no known line",
-            )
-        )
+        # Not settled or not read yet: the build waits for this failure.
+        first[f.build_number] = None if hit is None or hit.read_status is ReadStatus.PENDING else f
+    out = []
+    for build, failure in sorted(first.items()):
+        if failure is None:
+            continue
+        if silent:
+            quiet[str(build)] = now.isoformat()
+        if str(build) not in quiet:
+            out.append((f"gate:{build}", _gate_line(ctx, failure)))
     return out
 
 
-def flaky_lines(ctx: Context) -> list[tuple[str, str]]:
+def _gate_line(ctx: Context, f: GroupFailure) -> Line:
+    job = f.jobs[0]
+    hit = job.hit or job.rows[-1]
+    attempt = hit.attempt
+    if job.passed_later:
+        passed = max(r.recovered_at for r in job.rows if r.recovered_at)
+        outcome: Line = (
+            Text("passed on a "),
+            retry_ref(ctx, job.rows),
+            Text(f" at {utc(passed, attempt.finished_at)}"),
+        )
+    else:
+        retries = job.rows.index(hit) if hit in job.rows else 0
+        outcome = text(
+            "stayed failed"
+            + (f" after {plural(retries, 'automatic retry', 'automatic retries')}" if retries else "")
+        )
+    known = read_line(hit)
+    line: Line = known or text("no known infrastructure line")
+    if hit.read_status is ReadStatus.READ:
+        # A supporting line hints at infrastructure, so only the log is quoted.
+        said = "log: " if signatures.supporting(attempt, hit.line) else "no known infrastructure line, log: "
+        line = (Text(said if known else "no known infrastructure line"), *known)
+    return daily(
+        "Gate",
+        clip(attempt.label or f.grp),
+        config.pool_name(config.GATE_POOL),
+        build_ref(attempt),
+        ended(attempt),
+        line,
+        outcome,
+    )
+
+
+def flaky_lines(ctx: Context) -> list[tuple[str, Line]]:
     """One group failed and then passed on an automatic retry on 5+ builds in
     3 hours (builds, not units); once per 7 days and group."""
     now = ctx.now
     last: dict[str, Any] = ctx.track.setdefault("flaky", {})
-    by: dict[str, set[int]] = defaultdict(set)
+    by: dict[str, list[Job]] = defaultdict(list)
     for job in ctx.jobs.values():
         at = job.recovered_at
         if not job.recovered or at is None or not (now - timedelta(hours=3) < at <= now):
             continue
         if job.first.attempt.queue == config.GATE_QUEUE or any(r.signature for r in job.rows):
             continue
-        by[job.grp].add(job.build_number)
+        by[job.grp].append(job)
     out = []
-    for grp, builds in sorted(by.items()):
+    for grp, jobs in sorted(by.items()):
+        builds = {job.build_number for job in jobs}
         before = parse(last.get(grp))
         if len(builds) >= 5 and (before is None or now - before > timedelta(days=7)):
             last[grp] = now.isoformat()
+            failed = [row for job in jobs for row in job.rows]
+            mains = len({job.build_number for job in jobs if job.is_main})
+            read = [row for row in failed if row.line]
             out.append(
-                (f"flaky:{grp}:{now.isoformat()}", f"flaky: {grp} failed then passed on retry on {len(builds)} builds in 3 h")
+                (
+                    f"flaky:{grp}:{now.isoformat()}",
+                    daily(
+                        "Flaky",
+                        clip(grp),
+                        _pool(failed),
+                        f"failed, then passed on an automatic retry, on {len(builds)} builds in 3 h"
+                        + (f" ({plural(mains, 'main build')})" if mains else ""),
+                        job_refs(failed),
+                        exits(failed),
+                        read_line(max(read, key=_finished)) if read else None,
+                    ),
+                )
             )
     return out
 
 
-def new_lines(ctx: Context) -> list[tuple[str, str]]:
+def _finished(row: AttemptRow) -> tuple[datetime, str]:
+    return (row.attempt.finished_at or EPOCH, row.job_uuid)
+
+
+def new_lines(ctx: Context) -> list[tuple[str, Line]]:
     """An exit status and signal reason pair not seen on ROCm jobs in the
     previous 14 days, once it has appeared on a main build or on 2 units.
     The first 14 days only seed the memory."""
@@ -498,8 +630,20 @@ def new_lines(ctx: Context) -> list[tuple[str, str]]:
             hits = [r for r in items if r.attempt.finished_at >= start]
             if any(r.is_main for r in hits) or len({r.unit for r in hits}) >= 2:
                 exit_status, _, reason = pair.partition("|")
+                what = f"exit {exit_status}" + (f", signal reason {clip(reason, 40)}" if reason != "None" else "")
+                read = [r for r in hits if r.line]
                 out.append(
-                    (f"new:{pair}:{pending[pair]}", f"new: exit {exit_status}, signal reason {reason} on {hits[0].grp}")
+                    (
+                        f"new:{pair}:{pending[pair]}",
+                        daily(
+                            "New exit",
+                            f"{what}, not seen on ROCm jobs in the 14 days before",
+                            clip(hits[0].attempt.label if hits[0].attempt.queue == config.GATE_QUEUE else hits[0].grp),
+                            _pool(hits),
+                            job_refs(hits),
+                            read_line(read[0]) if read else None,
+                        ),
+                    )
                 )
                 del pending[pair]
             elif now - start > timedelta(days=14):
